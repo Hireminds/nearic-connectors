@@ -4,15 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
-	"time"
-)
-
-const (
-	statusExchangeTimeout = 5 * time.Second
-	maxStatusResponseSize = 64 << 10
 )
 
 var (
@@ -59,29 +52,14 @@ type StatusTransport struct {
 // NewStatusTransport uses the supplied client's TLS configuration and limits
 // exchanges to five seconds or the client's shorter timeout.
 func NewStatusTransport(client *http.Client) *StatusTransport {
-	configured := http.Client{}
-	if client != nil {
-		configured = *client
-	}
-	configured.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	if configured.Timeout <= 0 || configured.Timeout > statusExchangeTimeout {
-		configured.Timeout = statusExchangeTimeout
-	}
-	return &StatusTransport{client: &configured}
+	return &StatusTransport{client: newConnectorHTTPClient(client)}
 }
 
 // DoStatus sends a prepared request with its original context. The caller
 // supplies the endpoint and authorization using the connector's trust boundary.
 func (transport *StatusTransport) DoStatus(request *http.Request, requestID string) (StatusResult, error) {
 	if transport == nil || transport.client == nil || requestID == "" ||
-		request == nil || request.Method != http.MethodPost || request.URL == nil {
-		return StatusResult{}, ErrInvalidStatusRequest
-	}
-	endpoint := request.URL
-	if endpoint.Scheme != "https" || endpoint.Hostname() == "" ||
-		endpoint.User != nil || endpoint.Opaque != "" || endpoint.Fragment != "" {
+		request == nil || request.Method != http.MethodPost || !validHTTPSURL(request.URL) {
 		return StatusResult{}, ErrInvalidStatusRequest
 	}
 
@@ -94,12 +72,12 @@ func (transport *StatusTransport) DoStatus(request *http.Request, requestID stri
 	if response.StatusCode < 200 || response.StatusCode >= 300 && response.StatusCode < 400 {
 		return StatusResult{}, fmt.Errorf("%w: unexpected HTTP %d", ErrInvalidStatusResponse, response.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxStatusResponseSize+1))
+	body, err := readConnectorResponse(response.Body)
+	if errors.Is(err, errConnectorResponseTooLarge) {
+		return StatusResult{}, fmt.Errorf("%w: response too large", ErrInvalidStatusResponse)
+	}
 	if err != nil {
 		return StatusResult{}, fmt.Errorf("read Nearic status response: %w", err)
-	}
-	if len(body) > maxStatusResponseSize {
-		return StatusResult{}, fmt.Errorf("%w: response too large", ErrInvalidStatusResponse)
 	}
 
 	return decodeStatusResponse(body, requestID, response.StatusCode)

@@ -108,7 +108,7 @@ func TestStatusTransportRejectsUncorrelatedOrMalformedResults(t *testing.T) {
 
 func TestStatusTransportRejectsOversizedResponse(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, strings.Repeat(" ", maxStatusResponseSize+1))
+		_, _ = fmt.Fprint(w, strings.Repeat(" ", maxConnectorResponseSize+1))
 	}))
 	defer server.Close()
 
