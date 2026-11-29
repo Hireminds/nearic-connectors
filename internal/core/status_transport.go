@@ -32,10 +32,10 @@ const (
 	StatusConfirmationCancelled StatusOutcome = "confirmation_cancelled"
 )
 
-// StatusResult describes a response to the caller's exchange. RequestID is
-// empty when the service rejected the request before looking up the operation.
-// FirmwareVersion and UptimeMS describe an OK result. RetryAfterMS describes
-// a pending result.
+// StatusResult describes a status outcome. DoStatus may leave RequestID empty
+// after an early rejection. WaitStatus retains the accepted operation's ID.
+// FirmwareVersion and UptimeMS describe an OK result. RetryAfterMS describes a
+// pending result.
 type StatusResult struct {
 	RequestID       string
 	Outcome         StatusOutcome
@@ -44,7 +44,7 @@ type StatusResult struct {
 	RetryAfterMS    uint64
 }
 
-// StatusTransport executes a single exchange with Nearic Service.
+// StatusTransport exchanges prepared status requests with Nearic Service.
 type StatusTransport struct {
 	client *http.Client
 }
