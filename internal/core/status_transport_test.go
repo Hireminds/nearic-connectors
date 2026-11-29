@@ -59,6 +59,16 @@ func TestStatusTransportHTTPSResults(t *testing.T) {
 			payload: `{"requestId":"req-1","outcome":"binding_required"}`,
 			want:    StatusResult{RequestID: "req-1", Outcome: StatusBindingRequired},
 		},
+		{
+			name: "unbound conversation rejected before creation", statusCode: http.StatusOK,
+			payload: `{"outcome":"binding_required"}`,
+			want:    StatusResult{Outcome: StatusBindingRequired},
+		},
+		{
+			name: "busy device rejected before creation", statusCode: http.StatusOK,
+			payload: `{"outcome":"device_busy"}`,
+			want:    StatusResult{Outcome: StatusDeviceBusy},
+		},
 	}
 
 	for _, test := range tests {
@@ -86,15 +96,17 @@ func TestStatusTransportHTTPSResults(t *testing.T) {
 
 func TestStatusTransportRejectsUncorrelatedOrMalformedResults(t *testing.T) {
 	tests := map[string]string{
-		"wrong request ID":         `{"requestId":"req-old","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":100}`,
-		"missing request ID":       `{"outcome":"access_revoked"}`,
-		"unknown outcome":          `{"requestId":"req-1","outcome":"unexpected"}`,
-		"missing firmware version": `{"requestId":"req-1","outcome":"ok","uptimeMs":100}`,
-		"missing uptime":           `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1"}`,
-		"negative uptime":          `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":-1}`,
-		"fractional uptime":        `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":1.2}`,
-		"missing retry interval":   `{"requestId":"req-1","outcome":"pending"}`,
-		"trailing request":         `{"requestId":"req-1","outcome":"access_revoked"}{}`,
+		"wrong request ID":            `{"requestId":"req-old","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":100}`,
+		"wrong ID on binding refusal": `{"requestId":"req-old","outcome":"binding_required"}`,
+		"missing ID on success":       `{"outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":100}`,
+		"missing request ID":          `{"outcome":"access_revoked"}`,
+		"unknown outcome":             `{"requestId":"req-1","outcome":"unexpected"}`,
+		"missing firmware version":    `{"requestId":"req-1","outcome":"ok","uptimeMs":100}`,
+		"missing uptime":              `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1"}`,
+		"negative uptime":             `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":-1}`,
+		"fractional uptime":           `{"requestId":"req-1","outcome":"ok","firmwareVersion":"0.0.1","uptimeMs":1.2}`,
+		"missing retry interval":      `{"requestId":"req-1","outcome":"pending"}`,
+		"trailing request":            `{"requestId":"req-1","outcome":"access_revoked"}{}`,
 	}
 	for name, payload := range tests {
 		t.Run(name, func(t *testing.T) {

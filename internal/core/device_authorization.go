@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,9 @@ type DeviceAuthorizationConfig struct {
 	TokenEndpoint         string
 	ClientID              string
 	Scope                 string
+	// InstallationKeyFingerprint is the optional unpadded base64url SHA-256
+	// fingerprint of the installation's DER-encoded public SPKI.
+	InstallationKeyFingerprint string
 }
 
 // DeviceAuthorizationClient starts device authorizations using the given provider.
@@ -76,6 +81,13 @@ func NewDeviceAuthorizationClient(config DeviceAuthorizationConfig, client *http
 		!validDeviceAuthorizationURI(config.TokenEndpoint) {
 		return nil, ErrInvalidDeviceAuthorizationConfig
 	}
+	if config.InstallationKeyFingerprint != "" {
+		fingerprint, err := base64.RawURLEncoding.Strict().DecodeString(config.InstallationKeyFingerprint)
+		if err != nil || len(fingerprint) != sha256.Size ||
+			base64.RawURLEncoding.EncodeToString(fingerprint) != config.InstallationKeyFingerprint {
+			return nil, ErrInvalidDeviceAuthorizationConfig
+		}
+	}
 	return &DeviceAuthorizationClient{client: newConnectorHTTPClient(client), config: config}, nil
 }
 
@@ -87,6 +99,9 @@ func (client *DeviceAuthorizationClient) Start(ctx context.Context) (*DeviceAuth
 	params := url.Values{"client_id": {client.config.ClientID}}
 	if client.config.Scope != "" {
 		params.Set("scope", client.config.Scope)
+	}
+	if client.config.InstallationKeyFingerprint != "" {
+		params.Set("installation_key_fingerprint", client.config.InstallationKeyFingerprint)
 	}
 	var response struct {
 		DeviceCode              string `json:"device_code"`

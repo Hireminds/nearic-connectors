@@ -21,6 +21,55 @@ const fixtureDevicePrompt = `{
 	"interval":2
 }`
 
+func TestDeviceAuthorizationSendsInstallationFingerprintOnlyAtStart(t *testing.T) {
+	const fingerprint = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU"
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error("invalid form")
+		}
+		switch r.URL.Path {
+		case "/fixture/device":
+			if len(r.PostForm) != 3 || r.PostForm.Get("client_id") != "fixture-client" ||
+				r.PostForm.Get("scope") != "fixture-scope" ||
+				r.PostForm.Get("installation_key_fingerprint") != fingerprint {
+				t.Errorf("unexpected authorization form fields")
+			}
+			_, _ = fmt.Fprint(w, fixtureDevicePrompt)
+		case "/fixture/token":
+			if len(r.PostForm) != 3 || r.PostForm.Get("client_id") != "fixture-client" ||
+				r.PostForm.Get("grant_type") != deviceCodeGrantType ||
+				r.PostForm.Get("device_code") != "private-device-code" {
+				t.Errorf("unexpected token form fields")
+			}
+			_, _ = fmt.Fprint(w, `{"access_token":"fixture-token","token_type":"Bearer","expires_in":3600,"grantId":"fixture-grant"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(handler))
+	defer server.Close()
+	config := DeviceAuthorizationConfig{
+		AuthorizationEndpoint: server.URL + "/fixture/device", TokenEndpoint: server.URL + "/fixture/token",
+		ClientID: "fixture-client", Scope: "fixture-scope", InstallationKeyFingerprint: fingerprint,
+	}
+	client, err := NewDeviceAuthorizationClient(config, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization, err := client.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := authorization.wait(context.Background(), func(context.Context, time.Duration) error { return nil })
+	if err != nil || issued.GrantID != "fixture-grant" || issued.ExpiresIn != time.Hour {
+		t.Fatalf("unexpected token exchange outcome: %v", err)
+	}
+	config.InstallationKeyFingerprint = "not-a-sha256-fingerprint"
+	if _, err := NewDeviceAuthorizationClient(config, server.Client()); !errors.Is(err, ErrInvalidDeviceAuthorizationConfig) {
+		t.Fatalf("invalid fingerprint returned %v", err)
+	}
+}
+
 func TestDeviceAuthorizationPendingSlowDownAndSuccess(t *testing.T) {
 	var calls atomic.Int32
 	responses := []string{

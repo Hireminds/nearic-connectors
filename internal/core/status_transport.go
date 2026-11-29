@@ -104,6 +104,13 @@ func decodeStatusResponse(body []byte, requestID string, statusCode int) (Status
 			ErrInvalidStatusResponse, response.Outcome, statusCode)
 	}
 	if response.RequestID != requestID {
+		if response.RequestID == "" && statusCode == http.StatusOK {
+			switch response.Outcome {
+			case StatusBindingRequired, StatusDeviceBusy:
+				// The server rejects before it creates a status operation.
+				return StatusResult{Outcome: response.Outcome}, nil
+			}
+		}
 		if response.RequestID == "" && statusCode >= 400 && statusCode < 500 {
 			switch response.Outcome {
 			case StatusAccessRevoked, StatusAccessDenied, StatusContextUnverified, StatusRequestConflict,
