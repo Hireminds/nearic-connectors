@@ -42,11 +42,11 @@ shasum -a 256 выбранный-архив.tar.gz
   "scope": "nearic:connector",
   "installationId": "fixture-installation",
   "keyId": "fixture-key",
-  "deviceCodePath": "/oauth/device/code",
-  "tokenPath": "/oauth/token",
-  "registrationPath": "/connector/v1/installations",
-  "operationPath": "/connector/v1/operation",
-  "ownerIntentPath": "/account/nearic/bindings/{intentId}"
+  "deviceCodePath": "/fixture/device-code",
+  "tokenPath": "/fixture/token",
+  "registrationPath": "/fixture/register",
+  "operationPath": "/fixture/operations",
+  "ownerIntentPath": "/fixture/owner/{intentId}"
 }
 ```
 
