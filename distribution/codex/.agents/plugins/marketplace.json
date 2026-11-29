@@ -1,0 +1,11 @@
+{
+  "name": "nearic-local",
+  "plugins": [
+    {
+      "name": "nearic",
+      "source": { "source": "local", "path": "./plugins/nearic" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

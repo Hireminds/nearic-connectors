@@ -1,0 +1,10 @@
+{
+  "name": "nearic",
+  "version": "0.1.0",
+  "description": "Connect a Nearic BOX to an existing Codex conversation.",
+  "author": { "name": "Nearic" },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "onboardingSkill": "./skills/nearic-setup/SKILL.md"
+}

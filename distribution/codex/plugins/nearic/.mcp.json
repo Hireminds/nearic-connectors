@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "nearic": {
+      "command": "/bin/sh",
+      "args": ["./launch"],
+      "cwd": "."
+    }
+  }
+}
