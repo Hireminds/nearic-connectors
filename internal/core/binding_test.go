@@ -14,46 +14,46 @@ import (
 	"time"
 )
 
-var fixtureBindingSource = BindingSource{Client: "codex-cli", InstallationID: "install-demo", ThreadID: "thread-a"}
+var fixtureBindingSource = BindingSource{Client: "codex", InstallationID: "install-demo", ThreadID: "thread-a"}
 
 func TestBindingReadsOriginalConfirmationAfterInterruptedResponse(t *testing.T) {
 	var prepared, confirmed, reads atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := readBindingFixtureRequest(t, r)
-		switch r.URL.Path {
-		case "/prepare":
+		switch payload.Operation {
+		case "prepare_bind":
 			prepared.Add(1)
-			if payload.Operation != "prepare_bind" || payload.RequestID != "prepare-1" ||
+			if payload.RequestID != "prepare-1" ||
 				payload.DeviceID != "box-demo" || string(payload.ExpectedBindingID) != `"binding-old"` {
 				t.Errorf("unexpected preparation payload %+v", payload)
 			}
-			_, _ = io.WriteString(w, `{"intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
-		case "/confirm":
+			_, _ = io.WriteString(w, `{"requestId":"prepare-1","outcome":"ok","intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
+		case "bind":
 			confirmed.Add(1)
-			if payload.Operation != "bind" || payload.IntentID != "intent-1" || payload.RequestID != "confirm-1" ||
+			if payload.IntentID != "intent-1" || payload.RequestID != "confirm-1" ||
 				string(payload.ExpectedBindingID) != `"binding-old"` || payload.DeviceID != "" {
 				t.Errorf("unexpected confirmation payload %+v", payload)
 			}
 			w.Header().Set("Content-Length", "100")
 			_, _ = io.WriteString(w, `{"requestId":"confirm-1"`)
-		case "/result":
+		case "read_bind_result":
 			read := reads.Add(1)
-			if payload.RequestID != "confirm-1" || payload.IntentID != "intent-1" ||
+			if payload.RequestID != "confirm-1" || payload.IntentID != "intent-1" || len(payload.ExpectedBindingID) != 0 ||
 				r.Header.Get("X-Fixture-Proof") != fmt.Sprint(2+read) {
 				t.Errorf("unexpected recovery payload %+v", payload)
 			}
 			if read == 1 {
 				w.WriteHeader(http.StatusAccepted)
-				_, _ = io.WriteString(w, `{"original":{"requestId":"confirm-1","outcome":"pending"}}`)
+				_, _ = io.WriteString(w, `{"original":{"requestId":"confirm-1","outcome":"pending","retryAfterMs":1000}}`)
 				return
 			}
 			_, _ = io.WriteString(w, `{
 				"original":{"requestId":"confirm-1","outcome":"ok","bindingId":"binding-at-confirmation",
 					"deviceId":"box-demo","confirmedAt":"2026-11-29T10:05:00Z","retryUntil":"2026-11-30T10:05:00Z"},
-				"active":"binding-after-switch"
+				"currentBindingId":"binding-after-switch"
 			}`)
 		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
+			t.Errorf("unexpected operation %s", payload.Operation)
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
@@ -78,7 +78,7 @@ func TestBindingReadsOriginalConfirmationAfterInterruptedResponse(t *testing.T) 
 		t.Fatalf("read from another source returned %v", err)
 	}
 	result, err := client.ReadBindingResult(ctx, fixtureBindingSource, attempt)
-	if err != nil || result.Outcome != BindingPending || result.RequestID != attempt.RequestID() {
+	if err != nil || result.Outcome != BindingPending || result.RequestID != attempt.RequestID() || result.RetryAfterMS != 1000 {
 		t.Fatalf("ReadBindingResult = %+v, %v; want pending", result, err)
 	}
 	result, err = client.ReadBindingResult(ctx, fixtureBindingSource, attempt)
@@ -97,10 +97,10 @@ func TestBindingRequiresApprovalAndOriginalSource(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		exchanges.Add(1)
 		payload := readBindingFixtureRequest(t, r)
-		if r.URL.Path != "/prepare" || string(payload.ExpectedBindingID) != "null" {
+		if payload.Operation != "prepare_bind" || string(payload.ExpectedBindingID) != "null" {
 			t.Errorf("expected a preparation with explicit null, got %s %+v", r.URL.Path, payload)
 		}
-		_, _ = io.WriteString(w, `{"intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
+		_, _ = io.WriteString(w, `{"requestId":"prepare-1","outcome":"ok","intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
 	}))
 	defer server.Close()
 
@@ -129,6 +129,57 @@ func TestBindingRequiresApprovalAndOriginalSource(t *testing.T) {
 	}
 }
 
+func TestBindingReadResultWireContract(t *testing.T) {
+	const confirmation = `"original":{"requestId":"confirm-1","outcome":"ok","deviceId":"box-demo","bindingId":"binding-first","confirmedAt":"2026-11-29T10:05:00Z","retryUntil":"2026-11-30T10:05:00Z"}`
+	tests := []struct {
+		name       string
+		status     int
+		reply      string
+		outcome    BindingOutcome
+		generation *BindingGeneration
+	}{
+		{"no current binding", http.StatusOK, `{` + confirmation + `,"currentBindingId":null}`, BindingOK, &BindingGeneration{}},
+		{"missing current binding field", http.StatusOK, `{` + confirmation + `}`, "", nil},
+		{"missing confirmation result", http.StatusNotFound, `{"outcome":"request_not_found"}`, BindingRequestNotFound, nil},
+		{"not-found outcome with success status", http.StatusOK, `{"outcome":"request_not_found"}`, "", nil},
+		{"cancelled confirmation", http.StatusOK, `{"original":{"requestId":"confirm-1","outcome":"confirmation_cancelled"}}`, BindingConfirmationCancelled, nil},
+		{"revoked grant", http.StatusForbidden, `{"outcome":"access_revoked"}`, BindingAccessRevoked, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				payload := readBindingFixtureRequest(t, r)
+				if payload.Operation != "read_bind_result" || payload.RequestID != "confirm-1" ||
+					payload.IntentID != "intent-1" || payload.DeviceID != "" || len(payload.ExpectedBindingID) != 0 {
+					t.Errorf("unexpected read payload %+v", payload)
+				}
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.reply)
+			}))
+			defer server.Close()
+
+			attempt := BindingAttempt{requestID: "confirm-1", intent: BindingIntent{
+				id: "intent-1", requestID: "prepare-1", source: fixtureBindingSource,
+				selection: BindingSelection{DeviceID: "box-demo"},
+			}}
+			result, err := fixtureBindingClient(t, server).ReadBindingResult(context.Background(), fixtureBindingSource, attempt)
+			if test.outcome == "" {
+				if !errors.Is(err, ErrInvalidBindingResponse) {
+					t.Fatalf("read error = %v; want invalid response", err)
+				}
+				return
+			}
+			if err != nil || result.Outcome != test.outcome || result.RequestID != attempt.RequestID() {
+				t.Fatalf("read = %+v, %v; want %s for %s", result, err, test.outcome, attempt.RequestID())
+			}
+			if test.generation == nil && result.CurrentBinding != nil ||
+				test.generation != nil && (result.CurrentBinding == nil || *result.CurrentBinding != *test.generation) {
+				t.Fatalf("current generation = %+v; want %+v", result.CurrentBinding, test.generation)
+			}
+		})
+	}
+}
+
 func TestBindingHandlesTypedOutcomes(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -150,13 +201,13 @@ func TestBindingHandlesTypedOutcomes(t *testing.T) {
 		{"cancelled", true, http.StatusOK,
 			`{"requestId":"action-1","outcome":"confirmation_cancelled"}`, BindingConfirmationCancelled, "", nil},
 		{"confirmation already committed", true, http.StatusOK,
-			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","deviceId":"box-demo","confirmedAt":"2026-11-29T10:05:00Z"}`,
+			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","deviceId":"box-demo","confirmedAt":"2026-11-29T10:05:00Z","retryUntil":"2026-11-30T10:05:00Z"}`,
 			BindingOK, "binding-first", nil},
 		{"wrong BOX", false, http.StatusOK,
-			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","deviceId":"box-other","confirmedAt":"2026-11-29T10:05:00Z"}`,
+			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","deviceId":"box-other","confirmedAt":"2026-11-29T10:05:00Z","retryUntil":"2026-11-30T10:05:00Z"}`,
 			"", "", ErrInvalidBindingResponse},
 		{"wrong intent", false, http.StatusOK,
-			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","intentId":"other","deviceId":"box-demo","confirmedAt":"2026-11-29T10:05:00Z"}`,
+			`{"requestId":"action-1","outcome":"ok","bindingId":"binding-first","intentId":"other","deviceId":"box-demo","confirmedAt":"2026-11-29T10:05:00Z","retryUntil":"2026-11-30T10:05:00Z"}`,
 			"", "", ErrInvalidBindingResponse},
 		{"wrong request", false, http.StatusConflict,
 			`{"requestId":"other","outcome":"binding_conflict"}`, "", "", ErrInvalidBindingResponse},
@@ -165,12 +216,16 @@ func TestBindingHandlesTypedOutcomes(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				payload := readBindingFixtureRequest(t, r)
-				if r.URL.Path == "/prepare" {
-					_, _ = io.WriteString(w, `{"intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
+				if payload.Operation == "prepare_bind" {
+					_, _ = io.WriteString(w, `{"requestId":"prepare-1","outcome":"ok","intentId":"intent-1","expiresAt":"2026-11-29T10:10:00Z","deviceId":"box-demo"}`)
 					return
 				}
+				wantOperation, wantGeneration := "bind", "null"
+				if test.cancel {
+					wantOperation, wantGeneration = "cancel_bind", ""
+				}
 				if payload.IntentID != "intent-1" || payload.RequestID != "action-1" ||
-					(!test.cancel && string(payload.ExpectedBindingID) != "null") {
+					payload.Operation != wantOperation || string(payload.ExpectedBindingID) != wantGeneration {
 					t.Errorf("unexpected action payload %+v", payload)
 				}
 				w.WriteHeader(test.status)
@@ -229,9 +284,8 @@ func TestBindingHTTPSRespectsCancellation(t *testing.T) {
 }
 
 func TestBindingRejectsUnencryptedEndpoint(t *testing.T) {
-	client := NewBindingClient(nil, func(ctx context.Context, _ BindingRequest) (SignedBindingExchange, error) {
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:1", nil)
-		return SignedBindingExchange{Request: request}, err
+	client := NewBindingClient(nil, func(ctx context.Context, _ BindingRequest) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:1", nil)
 	})
 	_, err := client.PrepareBinding(context.Background(), fixtureBindingSource, "prepare-1", BindingSelection{DeviceID: "box-demo"})
 	if !errors.Is(err, ErrInvalidBindingRequest) {
@@ -251,6 +305,10 @@ type bindingFixtureRequest struct {
 func readBindingFixtureRequest(t *testing.T, request *http.Request) bindingFixtureRequest {
 	t.Helper()
 	var payload bindingFixtureRequest
+	if request.Method != http.MethodPost || request.URL.Path != "/connector/v1/operation" ||
+		request.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("unexpected transport: %s %s", request.Method, request.URL.Path)
+	}
 	if err := json.NewDecoder(request.Body).Decode(&payload); err != nil || payload.Source != fixtureBindingSource ||
 		request.Header.Get("Authorization") != "Bearer fixture-grant" || request.Header.Get("X-Fixture-Proof") == "" {
 		t.Errorf("expected the trusted source and fixture proof, got %+v, %v", payload, err)
@@ -261,51 +319,18 @@ func readBindingFixtureRequest(t *testing.T, request *http.Request) bindingFixtu
 func fixtureBindingClient(t *testing.T, server *httptest.Server) *BindingClient {
 	t.Helper()
 	var proof atomic.Int32
-	return NewBindingClient(server.Client(), func(ctx context.Context, command BindingRequest) (SignedBindingExchange, error) {
-		path := map[BindingStep]string{
-			BindingPrepare: "/prepare", BindingConfirm: "/confirm", BindingReadResult: "/result", BindingCancel: "/cancel",
-		}[command.Step]
-		var payload []byte
-		var err error
-		var decode func(int, []byte) (BindingReply, error)
-		switch command.Step {
-		case BindingPrepare, BindingConfirm:
-			payload, err = command.Payload()
-		case BindingReadResult, BindingCancel:
-			payload, err = json.Marshal(map[string]any{
-				"requestId": command.RequestID, "intentId": command.IntentID, "context": command.Source,
-			})
-			decode = func(_ int, body []byte) (BindingReply, error) {
-				var reply BindingReply
-				if command.Step == BindingCancel {
-					err := json.Unmarshal(body, &reply)
-					return reply, err
-				}
-				var fixture struct {
-					Original BindingReply    `json:"original"`
-					Active   json.RawMessage `json:"active"`
-				}
-				if err := json.Unmarshal(body, &fixture); err != nil {
-					return BindingReply{}, err
-				}
-				if len(fixture.Active) > 0 {
-					fixture.Original.CurrentBinding = &BindingGeneration{}
-					if err := json.Unmarshal(fixture.Active, &fixture.Original.CurrentBinding.ID); err != nil {
-						return BindingReply{}, err
-					}
-				}
-				return fixture.Original, nil
-			}
-		}
+	return NewBindingClient(server.Client(), func(ctx context.Context, command BindingRequest) (*http.Request, error) {
+		payload, err := command.Payload()
 		if err != nil {
-			return SignedBindingExchange{}, err
+			return nil, err
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+path, bytes.NewReader(payload))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/connector/v1/operation", bytes.NewReader(payload))
 		if err != nil {
-			return SignedBindingExchange{}, err
+			return nil, err
 		}
+		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("Authorization", "Bearer fixture-grant")
 		request.Header.Set("X-Fixture-Proof", fmt.Sprint(proof.Add(1)))
-		return SignedBindingExchange{Request: request, Decode: decode}, nil
+		return request, nil
 	})
 }

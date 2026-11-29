@@ -30,6 +30,7 @@ const (
 	BindingAccessRevoked         BindingOutcome = "access_revoked"
 	BindingContextUnverified     BindingOutcome = "context_unverified"
 	BindingRequestConflict       BindingOutcome = "request_conflict"
+	BindingRequestNotFound       BindingOutcome = "request_not_found"
 )
 
 type BindingRequest struct {
@@ -40,32 +41,42 @@ type BindingRequest struct {
 	Selection BindingSelection
 }
 
-// Payload encodes the prepare_bind and bind fields for the adapter to sign.
-// The adapter provides the wire mapping for result reads and cancellations.
+// Payload encodes the binding operation for the adapter to sign.
 func (request BindingRequest) Payload() ([]byte, error) {
-	payload := struct {
-		Operation         string        `json:"operation"`
-		RequestID         string        `json:"requestId"`
-		DeviceID          string        `json:"deviceId,omitempty"`
-		IntentID          string        `json:"intentId,omitempty"`
-		ExpectedBindingID *string       `json:"expectedBindingId"`
-		Source            BindingSource `json:"context"`
-	}{
+	type operationPayload struct {
+		Operation string        `json:"operation"`
+		RequestID string        `json:"requestId"`
+		DeviceID  string        `json:"deviceId,omitempty"`
+		IntentID  string        `json:"intentId,omitempty"`
+		Source    BindingSource `json:"context"`
+	}
+	payload := operationPayload{
 		RequestID: request.RequestID,
 		Source:    request.Source,
-	}
-	if request.Selection.ExpectedBindingID != "" {
-		payload.ExpectedBindingID = &request.Selection.ExpectedBindingID
 	}
 	switch request.Step {
 	case BindingPrepare:
 		payload.Operation, payload.DeviceID = "prepare_bind", request.Selection.DeviceID
 	case BindingConfirm:
 		payload.Operation, payload.IntentID = "bind", request.IntentID
+	case BindingReadResult:
+		payload.Operation, payload.IntentID = "read_bind_result", request.IntentID
+		return json.Marshal(payload)
+	case BindingCancel:
+		payload.Operation, payload.IntentID = "cancel_bind", request.IntentID
+		return json.Marshal(payload)
 	default:
 		return nil, ErrInvalidBindingRequest
 	}
-	return json.Marshal(payload)
+	// Preparation and confirmation require an explicit null for the first binding.
+	precondition := struct {
+		operationPayload
+		ExpectedBindingID *string `json:"expectedBindingId"`
+	}{operationPayload: payload}
+	if request.Selection.ExpectedBindingID != "" {
+		precondition.ExpectedBindingID = &request.Selection.ExpectedBindingID
+	}
+	return json.Marshal(precondition)
 }
 
 // BindingGeneration describes the active generation. An empty ID indicates
@@ -75,12 +86,13 @@ type BindingGeneration struct {
 }
 
 type BindingResult struct {
-	RequestID   string         `json:"requestId"`
-	Outcome     BindingOutcome `json:"outcome"`
-	DeviceID    string         `json:"deviceId"`
-	BindingID   string         `json:"bindingId"`
-	ConfirmedAt time.Time      `json:"confirmedAt"`
-	RetryUntil  time.Time      `json:"retryUntil"`
+	RequestID    string         `json:"requestId"`
+	Outcome      BindingOutcome `json:"outcome"`
+	DeviceID     string         `json:"deviceId"`
+	BindingID    string         `json:"bindingId"`
+	ConfirmedAt  time.Time      `json:"confirmedAt"`
+	RetryUntil   time.Time      `json:"retryUntil"`
+	RetryAfterMS uint64         `json:"retryAfterMs"`
 	// CurrentBinding describes the active generation separately from BindingID,
 	// which describes the original confirmation. Nil means it was not supplied.
 	CurrentBinding *BindingGeneration `json:"-"`
@@ -93,16 +105,9 @@ type BindingReply struct {
 	Source    *BindingSource `json:"context"`
 }
 
-// SignedBindingExchange contains a freshly signed request. Decode is supplied
-// for reading and cancelling while their wire representation is open.
-type SignedBindingExchange struct {
-	Request *http.Request
-	Decode  func(statusCode int, body []byte) (BindingReply, error)
-}
-
 // BindingRequestFactory is implemented by the trusted caller. It chooses the
 // configured endpoint and signs the request for the supplied source.
-type BindingRequestFactory func(context.Context, BindingRequest) (SignedBindingExchange, error)
+type BindingRequestFactory func(context.Context, BindingRequest) (*http.Request, error)
 
 type BindingClient struct {
 	client  *http.Client
@@ -120,22 +125,15 @@ func (client *BindingClient) exchange(ctx context.Context, request BindingReques
 	if cause := context.Cause(ctx); cause != nil {
 		return BindingReply{}, cause
 	}
-	exchange, err := client.prepare(ctx, request)
+	signed, err := client.prepare(ctx, request)
 	if err != nil {
 		return BindingReply{}, err
 	}
-	if exchange.Request == nil || !validHTTPSURL(exchange.Request.URL) {
-		return BindingReply{}, ErrInvalidBindingRequest
-	}
-	if request.Step == BindingPrepare || request.Step == BindingConfirm {
-		if exchange.Request.Method != http.MethodPost {
-			return BindingReply{}, ErrInvalidBindingRequest
-		}
-	} else if exchange.Decode == nil {
+	if signed == nil || signed.Method != http.MethodPost || !validHTTPSURL(signed.URL) {
 		return BindingReply{}, ErrInvalidBindingRequest
 	}
 
-	response, err := client.client.Do(exchange.Request.WithContext(ctx))
+	response, err := client.client.Do(signed.WithContext(ctx))
 	if response != nil {
 		defer response.Body.Close()
 	}
@@ -159,22 +157,64 @@ func (client *BindingClient) exchange(ctx context.Context, request BindingReques
 		return BindingReply{}, fmt.Errorf("read Nearic binding response: %w", err)
 	}
 
-	var reply BindingReply
-	if exchange.Decode != nil {
-		reply, err = exchange.Decode(response.StatusCode, body)
-	} else {
-		err = json.Unmarshal(body, &reply)
-	}
+	reply, err := decodeBindingReply(request.Step, body)
 	if err != nil {
 		return BindingReply{}, fmt.Errorf("%w: malformed reply", ErrInvalidBindingResponse)
 	}
 	return validateBindingReply(request, response.StatusCode, reply)
 }
 
-func validateBindingReply(request BindingRequest, statusCode int, reply BindingReply) (BindingReply, error) {
-	if reply.Outcome == "" && request.Step == BindingPrepare && statusCode < 300 && reply.IntentID != "" {
-		reply.Outcome = BindingOK
+func decodeBindingReply(step BindingStep, body []byte) (BindingReply, error) {
+	var wire struct {
+		BindingReply
+		Original         *BindingReply   `json:"original"`
+		CurrentBindingID json.RawMessage `json:"currentBindingId"`
 	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return BindingReply{}, err
+	}
+	if wire.Original != nil {
+		if step != BindingReadResult || wire.Outcome != "" || wire.RequestID != "" {
+			return BindingReply{}, ErrInvalidBindingResponse
+		}
+		reply := *wire.Original
+		switch reply.Outcome {
+		case BindingOK, BindingPending, BindingConflict, BindingConfirmationCancelled, BindingConfirmationExpired:
+		default:
+			return BindingReply{}, ErrInvalidBindingResponse
+		}
+		if len(wire.CurrentBindingID) > 0 {
+			if reply.Outcome != BindingOK {
+				return BindingReply{}, ErrInvalidBindingResponse
+			}
+			var id *string
+			if err := json.Unmarshal(wire.CurrentBindingID, &id); err != nil {
+				return BindingReply{}, err
+			}
+			reply.CurrentBinding = &BindingGeneration{}
+			if id != nil {
+				if strings.TrimSpace(*id) == "" {
+					return BindingReply{}, ErrInvalidBindingResponse
+				}
+				reply.CurrentBinding.ID = *id
+			}
+		}
+		return reply, nil
+	}
+	if len(wire.CurrentBindingID) > 0 {
+		return BindingReply{}, ErrInvalidBindingResponse
+	}
+	if step == BindingReadResult {
+		switch wire.Outcome {
+		case BindingAccessDenied, BindingAccessRevoked, BindingContextUnverified, BindingRequestConflict, BindingRequestNotFound:
+		default:
+			return BindingReply{}, ErrInvalidBindingResponse
+		}
+	}
+	return wire.BindingReply, nil
+}
+
+func validateBindingReply(request BindingRequest, statusCode int, reply BindingReply) (BindingReply, error) {
 	if reply.RequestID != "" && reply.RequestID != request.RequestID ||
 		reply.DeviceID != "" && reply.DeviceID != request.Selection.DeviceID ||
 		reply.Source != nil && *reply.Source != request.Source ||
@@ -184,7 +224,7 @@ func validateBindingReply(request BindingRequest, statusCode int, reply BindingR
 
 	switch reply.Outcome {
 	case BindingOK:
-		if statusCode >= 300 || reply.DeviceID != request.Selection.DeviceID {
+		if statusCode != http.StatusOK || reply.RequestID == "" || reply.DeviceID != request.Selection.DeviceID {
 			return BindingReply{}, ErrInvalidBindingResponse
 		}
 		if request.Step == BindingPrepare {
@@ -193,13 +233,21 @@ func validateBindingReply(request BindingRequest, statusCode int, reply BindingR
 			}
 			break
 		}
-		if reply.RequestID == "" || strings.TrimSpace(reply.BindingID) == "" ||
-			reply.BindingID == request.Selection.ExpectedBindingID || reply.ConfirmedAt.IsZero() ||
+		if strings.TrimSpace(reply.BindingID) == "" || reply.BindingID == request.Selection.ExpectedBindingID ||
+			reply.ConfirmedAt.IsZero() || reply.RetryUntil.IsZero() ||
 			request.Step == BindingReadResult && reply.CurrentBinding == nil {
 			return BindingReply{}, ErrInvalidBindingResponse
 		}
 	case BindingPending:
-		if statusCode >= 300 || request.Step != BindingReadResult || reply.RequestID == "" {
+		if statusCode != http.StatusAccepted || request.Step != BindingReadResult ||
+			reply.RequestID == "" || reply.RetryAfterMS == 0 {
+			return BindingReply{}, ErrInvalidBindingResponse
+		}
+		return BindingReply{BindingResult: BindingResult{
+			RequestID: request.RequestID, Outcome: reply.Outcome, RetryAfterMS: reply.RetryAfterMS,
+		}}, nil
+	case BindingRequestNotFound:
+		if request.Step != BindingReadResult || statusCode != http.StatusNotFound {
 			return BindingReply{}, ErrInvalidBindingResponse
 		}
 		return BindingReply{BindingResult: BindingResult{RequestID: request.RequestID, Outcome: reply.Outcome}}, nil
@@ -209,7 +257,7 @@ func validateBindingReply(request BindingRequest, statusCode int, reply BindingR
 		}
 		return BindingReply{BindingResult: BindingResult{RequestID: request.RequestID, Outcome: reply.Outcome}}, nil
 	case BindingConflict, BindingConfirmationCancelled, BindingConfirmationExpired:
-		if reply.RequestID == "" {
+		if reply.RequestID == "" || request.Step == BindingReadResult && statusCode != http.StatusOK {
 			return BindingReply{}, ErrInvalidBindingResponse
 		}
 		reply.BindingID = ""

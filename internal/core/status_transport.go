@@ -28,6 +28,7 @@ const (
 	StatusNoFreshResponse       StatusOutcome = "no_fresh_response"
 	StatusAccessDenied          StatusOutcome = "access_denied"
 	StatusRequestConflict       StatusOutcome = "request_conflict"
+	StatusRequestNotFound       StatusOutcome = "request_not_found"
 	StatusConfirmationExpired   StatusOutcome = "confirmation_expired"
 	StatusConfirmationCancelled StatusOutcome = "confirmation_cancelled"
 )
@@ -98,10 +99,15 @@ func decodeStatusResponse(body []byte, requestID string, statusCode int) (Status
 		return StatusResult{}, fmt.Errorf("%w: outcome %s on HTTP %d",
 			ErrInvalidStatusResponse, response.Outcome, statusCode)
 	}
+	if response.Outcome == StatusRequestNotFound && statusCode != http.StatusNotFound {
+		return StatusResult{}, fmt.Errorf("%w: outcome %s on HTTP %d",
+			ErrInvalidStatusResponse, response.Outcome, statusCode)
+	}
 	if response.RequestID != requestID {
 		if response.RequestID == "" && statusCode >= 400 && statusCode < 500 {
 			switch response.Outcome {
-			case StatusAccessRevoked, StatusAccessDenied, StatusContextUnverified, StatusRequestConflict:
+			case StatusAccessRevoked, StatusAccessDenied, StatusContextUnverified, StatusRequestConflict,
+				StatusRequestNotFound:
 				return StatusResult{Outcome: response.Outcome}, nil
 			}
 		}
@@ -123,7 +129,7 @@ func decodeStatusResponse(body []byte, requestID string, statusCode int) (Status
 		result.RetryAfterMS = response.RetryAfterMS
 	case StatusAccessRevoked, StatusContextUnverified, StatusBindingRequired, StatusBindingConflict,
 		StatusDeviceBusy, StatusDeviceUnavailable, StatusNoFreshResponse, StatusAccessDenied,
-		StatusRequestConflict, StatusConfirmationExpired, StatusConfirmationCancelled:
+		StatusRequestConflict, StatusRequestNotFound, StatusConfirmationExpired, StatusConfirmationCancelled:
 	default:
 		return StatusResult{}, fmt.Errorf("%w: unsupported outcome", ErrInvalidStatusResponse)
 	}
