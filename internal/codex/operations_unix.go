@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package codex
 
 import (
@@ -7,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -18,15 +19,6 @@ import (
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
 
-func (inst *installation) serveSSH(ctx context.Context, in io.Reader, out io.Writer, version string) error {
-	return serve(ctx, in, out, version, []tool{
-		{prepare, "Prepare a binding for the BOX explicitly selected by the owner. Supply the active binding ID when switching. Show the owner the verification link returned by Nearic.", schema([]string{"deviceId"}, "expectedBindingId")},
-		{confirm, "Finalize the intent from this conversation after the user explicitly asks to continue following Nearic browser approval.", schema(nil)},
-		{cancel, "Cancel the pending Nearic intent for this conversation when the owner requests cancellation.", schema(nil)},
-		{status, "Ask the selected BOX for live status. Supplying a requestId reads only an earlier result for the same BOX and conversation.", schema([]string{"deviceId"}, "requestId")},
-	}, inst.callTool)
-}
-
 type boundClient struct {
 	*installation
 	source core.BindingSource
@@ -35,15 +27,7 @@ type boundClient struct {
 	http   *http.Client
 }
 
-func (inst *installation) callTool(parent context.Context, call rpcRequest) toolsResult {
-	thread := call.Params.Meta.ThreadID
-	if !threadID.MatchString(thread) {
-		return toolsResult{Outcome: "context_unverified"}
-	}
-	args, ok := toolArguments(call)
-	if !ok {
-		return toolsResult{Outcome: "invalid_arguments"}
-	}
+func (inst *installation) executeOperation(parent context.Context, call verifiedOperation, loginHint string) toolsResult {
 	unlock, err := inst.lock()
 	if err != nil {
 		return toolsResult{Outcome: "installation_busy"}
@@ -55,47 +39,24 @@ func (inst *installation) callTool(parent context.Context, call rpcRequest) tool
 	}
 	access, ok := inst.loadGrant(fingerprint)
 	if !ok {
-		return toolsResult{Outcome: "authorization_required", Message: "Run nearic login in the SSH terminal."}
+		return toolsResult{Outcome: "authorization_required", Message: loginHint}
 	}
 	httpClient, err := inst.httpClient()
 	if err != nil {
 		return toolsResult{Outcome: "installation_unavailable"}
 	}
 	session := &boundClient{
-		installation: inst, source: core.BindingSource{Client: "codex", InstallationID: inst.InstallationID, ThreadID: thread},
+		installation: inst, source: core.BindingSource{Client: "codex", InstallationID: inst.InstallationID, ThreadID: call.thread},
 		access: access, key: key, http: httpClient,
 	}
 	ctx, cancelCall := context.WithTimeout(parent, 15*time.Second)
 	defer cancelCall()
-	switch call.Params.Name {
+	switch call.name {
 	case status:
-		return session.status(ctx, args["deviceId"], args["requestId"])
+		return session.status(ctx, call.args["deviceId"], call.args["requestId"])
 	default:
-		return session.binding(ctx, call.Params.Name, args)
+		return session.binding(ctx, call.name, call.args)
 	}
-}
-
-func toolArguments(call rpcRequest) (map[string]string, bool) {
-	name := call.Params.Name
-	switch name {
-	case confirm, cancel:
-		return nil, len(call.Params.Arguments) == 0
-	case prepare, status:
-	default:
-		return nil, false
-	}
-	values := map[string]string{}
-	for field, raw := range call.Params.Arguments {
-		if field != "deviceId" && !(name == prepare && field == "expectedBindingId") && !(name == status && field == "requestId") {
-			return nil, false
-		}
-		var value string
-		if json.Unmarshal(raw, &value) != nil || !threadID.MatchString(value) {
-			return nil, false
-		}
-		values[field] = value
-	}
-	return values, values["deviceId"] != ""
 }
 
 func newRequestID() string {

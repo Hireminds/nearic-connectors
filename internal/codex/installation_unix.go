@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package codex
 
 import (
@@ -34,7 +36,6 @@ var (
 	bearerToken     = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 	userCode        = regexp.MustCompile(`^[A-Za-z0-9 -]{1,32}$`)
 	errInstallation = errors.New("installation unavailable or unsafe")
-	errUnverified   = errors.New("context_unverified")
 )
 
 type installationConfig struct {

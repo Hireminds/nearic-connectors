@@ -107,6 +107,19 @@ jobs:
         runner: [macos-15, macos-15-intel]
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Test the shared MCP operations on macOS
+        run: go test -count=1 ./internal/codex ./internal/core
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: nearic-connector-packages
@@ -125,6 +138,10 @@ jobs:
           cd nearic-*-darwin-"$arch"/plugins/nearic
           test "$(./bin/nearic --version)" = "$(jq -r .version .codex-plugin/plugin.json)"
           startup='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'
-          missing='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nearic_check_context","arguments":{}}}'
-          printf '%s\n' "$startup" "$missing" | /bin/sh ./launch > nearic-smoke.jsonl
-          jq -se '.[0].result.serverInfo.name == "nearic" and (.[1].result.content[0].text | fromjson | .outcome == "context_unverified")' nearic-smoke.jsonl
+          list='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          missing='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nearic_check_context","arguments":{}}}'
+          operation='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nearic_status","arguments":{"deviceId":"00000000-0000-4000-8000-000000000001"},"_meta":{"threadId":"00000000-0000-4000-8000-000000000002"}}}'
+          printf '%s\n' "$startup" "$list" "$missing" "$operation" | /bin/sh ./launch > nearic-smoke.jsonl
+          jq -se '.[0].result.serverInfo.name == "nearic"
+            and (.[1].result.tools | map(.name)) == ["nearic_check_context"]
+            and (.[2:4] | all(.result.isError and (.result.content[0].text | fromjson | .outcome == "context_unverified")))' nearic-smoke.jsonl

@@ -1,6 +1,9 @@
+//go:build linux || darwin
+
 package codex
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -21,7 +24,7 @@ import (
 	"time"
 )
 
-func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
+func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	const (
 		threadA    = "00000000-0000-4000-8000-000000000001"
 		threadB    = "00000000-0000-4000-8000-000000000002"
@@ -49,6 +52,7 @@ func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
 	var approved, bound, revoked, registered bool
 	nonces := map[string]bool{}
 	seen := map[string]int{}
+	acceptedStatus := map[string]string{}
 	var service *httptest.Server
 	now := time.Now().UTC().Truncate(time.Second)
 	service = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -117,14 +121,22 @@ func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
 			bound = true
 			fmt.Fprintf(w, `{"outcome":"ok","requestId":%q,"deviceId":%q,"bindingId":%q,"confirmedAt":%q,"retryUntil":%q}`,
 				operation.RequestID, device, generation, now.Format(time.RFC3339), now.Add(24*time.Hour).Format(time.RFC3339))
+		case "cancel_bind":
+			fmt.Fprintf(w, `{"outcome":"confirmation_cancelled","requestId":%q}`, operation.RequestID)
 		case "get_status":
 			if !bound || operation.Context.ThreadID != threadA {
 				io.WriteString(w, `{"outcome":"binding_required"}`)
 				return
 			}
+			acceptedStatus[operation.RequestID] = operation.Context.ThreadID
 			w.WriteHeader(http.StatusAccepted)
 			fmt.Fprintf(w, `{"outcome":"pending","requestId":%q,"retryAfterMs":1}`, operation.RequestID)
 		case "read_status_result":
+			if acceptedStatus[operation.RequestID] != operation.Context.ThreadID {
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, `{"outcome":"request_not_found"}`)
+				return
+			}
 			fmt.Fprintf(w, `{"outcome":"ok","requestId":%q,"firmwareVersion":"fixture-1","uptimeMs":0}`, operation.RequestID)
 		default:
 			t.Error("unexpected tool operation")
@@ -142,12 +154,23 @@ func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
 
 	call := func(name, arguments, thread string) toolsResult {
 		t.Helper()
-		var request rpcRequest
-		raw := fmt.Sprintf(`{"params":{"name":%q,"arguments":%s,"_meta":{"threadId":%q}}}`, name, arguments, thread)
-		if err := json.Unmarshal([]byte(raw), &request); err != nil {
+		raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s,"_meta":{"threadId":%q}}}`+"\n", name, arguments, thread)
+		input := strings.NewReader(raw)
+		var output bytes.Buffer
+		verify := func(in io.Reader, out io.Writer) error {
+			if in != input || out != &output {
+				return errUnverified
+			}
+			return nil
+		}
+		err := serveOperations(context.Background(), input, &output, "fixture", verify, func(ctx context.Context, call verifiedOperation) toolsResult {
+			return cfg.executeOperation(ctx, call, "Fixture login required.")
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
-		return cfg.callTool(context.Background(), request)
+		result, _ := decodeToolResult(t, json.NewDecoder(&output))
+		return result
 	}
 	deviceArg := fmt.Sprintf(`{"deviceId":%q}`, device)
 	assertOutcome := func(result toolsResult, want string) {
@@ -158,6 +181,8 @@ func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
 	}
 	assertOutcome(call(prepare, deviceArg, ""), "context_unverified")
 	assertOutcome(call(status, fmt.Sprintf(`{"deviceId":%q,"threadId":%q}`, device, threadB), threadA), "invalid_arguments")
+	assertOutcome(call(prepare, deviceArg, threadB), "confirmation_pending")
+	assertOutcome(call(cancel, `{}`, threadB), "confirmation_cancelled")
 	assertOutcome(call(prepare, deviceArg, threadA), "confirmation_pending")
 	assertOutcome(call(confirm, `{}`, threadB), "request_not_found")
 	assertOutcome(call(confirm, `{}`, threadA), "access_denied")
@@ -171,13 +196,17 @@ func TestInstalledAdapterUsesOwnerApprovalAndHostContext(t *testing.T) {
 	if live.FirmwareVersion != "fixture-1" || live.UptimeMS == nil || *live.UptimeMS != 0 {
 		t.Fatalf("wrong live response: %+v", live)
 	}
+	readArg := fmt.Sprintf(`{"deviceId":%q,"requestId":%q}`, device, live.RequestID)
+	assertOutcome(call(status, readArg, threadA), "ok")
+	assertOutcome(call(status, readArg, threadB), "request_not_found")
 	lock.Lock()
 	revoked = true
 	lock.Unlock()
 	assertOutcome(call(status, deviceArg, threadA), "access_revoked")
+	assertOutcome(call(status, readArg, threadA), "access_revoked")
 	lock.Lock()
 	defer lock.Unlock()
-	if seen["get_status"] != 3 || seen["read_status_result"] != 1 || seen["bind"] != 2 {
+	if seen["get_status"] != 3 || seen["read_status_result"] != 4 || seen["bind"] != 2 || seen["cancel_bind"] != 1 {
 		t.Fatalf("unexpected dispatch counts: %+v", seen)
 	}
 }

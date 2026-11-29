@@ -43,10 +43,9 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 	}
 	switch args[0] {
 	case "mcp-ssh":
-		if err := inst.guardChild(); err != nil {
-			return err
-		}
-		return inst.serveSSH(ctx, in, out, version)
+		return serveOperations(ctx, in, out, version, inst.guardChild, func(ctx context.Context, call verifiedOperation) toolsResult {
+			return inst.executeOperation(ctx, call, "Run nearic login in the SSH terminal.")
+		})
 	case "admission":
 		_, spki, fingerprint, err := inst.identity()
 		if err != nil {
@@ -60,7 +59,10 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 	return inst.launch(ctx, args[0], args[2:], in, out, stderr)
 }
 
-func (inst *installation) guardChild() error {
+func (inst *installation) guardChild(in io.Reader, out io.Writer) error {
+	if in != os.Stdin || out != os.Stdout {
+		return errUnverified
+	}
 	// Deny inspection or duplication of credentials and stdio descriptors via
 	// /proc or ptrace even under the same Linux UID.
 	const setDumpable = 4
