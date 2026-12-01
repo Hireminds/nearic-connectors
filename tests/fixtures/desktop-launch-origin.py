@@ -1,5 +1,6 @@
 """A local-only fixture for macOS parent and responsible launch constraints."""
 import argparse
+import ctypes
 from importlib.util import module_from_spec, spec_from_file_location
 import hashlib
 import json
@@ -15,10 +16,32 @@ import threading
 TEAM = "2DC432GLL2"
 
 
+def actual_codex(root_pid, app):
+    # The app bundle includes a launcher script. Ask Darwin which Mach-O
+    # process backs the initialized App Server before inspecting its signature.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    process_path = libproc.proc_pidpath
+    process_path.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    process_path.restype = ctypes.c_int
+    listing = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid="], text=True)
+    parents = dict(tuple(map(int, row.split())) for row in listing.splitlines() if row.strip())
+    pending = [root_pid]
+    for pid in pending:
+        raw = ctypes.create_string_buffer(4096)
+        if process_path(pid, raw, len(raw)) > 0:
+            path = Path(os.fsdecode(raw.value)).resolve()
+            if path.is_relative_to(app.resolve()):
+                return path
+        pending.extend(child for child, parent in parents.items() if parent == pid)
+    raise RuntimeError("No initialized App Server executable in the signed Desktop bundle")
+
+
 def code_id(path):
     checked = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", path],
                              text=True, capture_output=True, check=True)
     values = dict(line.split("=", 1) for line in checked.stderr.splitlines() if "=" in line)
+    print(f"Code identity {path.name}: identifier={values.get('Identifier')}, "
+          f"team={values.get('TeamIdentifier')}", flush=True)
     assert values["TeamIdentifier"] == TEAM, values.get("TeamIdentifier")
     return values["Identifier"]
 
@@ -61,7 +84,7 @@ def stdio_result(runner, helper, *, wrapper=False, allowed=True):
         target = server.rpc("thread/start", {"cwd": str(runner[2]), "ephemeral": True})["thread"]["id"]
         status = server.rpc("mcpServerStatus/list", {"threadId": target, "serverName": "nearic",
                                                     "detail": "toolsAndAuthOnly"})
-        tool_present = any(fixture.TOOL in item["tools"] for item in status["data"])
+        tool_present = any(fixture.TOOL in (item.get("tools") or {}) for item in status["data"])
         if not allowed:
             assert not tool_present, label + " unexpectedly launched"
             print(label + ": no tool from standalone App Server", flush=True)
@@ -83,9 +106,7 @@ args = parser.parse_args()
 spec = spec_from_file_location("desktop_app_fixture", args.fixture)
 fixture = module_from_spec(spec)
 spec.loader.exec_module(fixture)
-probe_id = code_id(args.codex)
 app_id = code_id(args.app)
-print(f"Desktop signing ID={app_id}; bundled runtime signing ID={probe_id}", flush=True)
 print(subprocess.check_output([args.codex, "--version"], text=True).strip(), flush=True)
 with tempfile.TemporaryDirectory(prefix="nearic-launch-origin-") as scratch:
     root = Path(scratch).resolve()
@@ -97,13 +118,17 @@ with tempfile.TemporaryDirectory(prefix="nearic-launch-origin-") as scratch:
                    "CI": "1", "RUST_LOG": "warn", "NO_PROXY": "127.0.0.1,localhost",
                    "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
                    "ALL_PROXY": "http://127.0.0.1:1"}
-    parent = constrained(args.binary, root, "parent-only", probe_id)
-    manual_denial(parent)
     model = fixture.FixtureModel()
     worker = threading.Thread(target=model.serve_forever, daemon=True)
     worker.start()
     try:
         runner = (args.codex, environment, workspace, model, root / "logs")
+        with fixture.app_server(*runner) as plain:
+            executable = actual_codex(plain.process.pid, args.app)
+            print("App Server Mach-O: " + str(executable.relative_to(args.app.resolve())), flush=True)
+            probe_id = code_id(executable)
+        parent = constrained(args.binary, root, "parent-only", probe_id)
+        manual_denial(parent)
         stdio_result(runner, parent)
         stronger = constrained(args.binary, root, "parent-and-responsible", probe_id, app_id)
         stdio_result(runner, stronger, allowed=False)
