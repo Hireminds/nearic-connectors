@@ -259,7 +259,12 @@ func (inst *installation) login(ctx context.Context, out io.Writer) error {
 		(prompt.VerificationURIComplete != "" && !atOrigin(prompt.VerificationURIComplete, inst.Origin)) {
 		return errors.New("Nearic OAuth verification origin mismatch")
 	}
-	fmt.Fprintf(out, "Откройте на другом компьютере %s и введите код %s\n", prompt.VerificationURI, prompt.UserCode)
+	if prompt.VerificationURIComplete != "" {
+		fmt.Fprintf(out, "Откройте на другом компьютере %s (код подтверждения %s)\n",
+			prompt.VerificationURIComplete, prompt.UserCode)
+	} else {
+		fmt.Fprintf(out, "Откройте на другом компьютере %s и введите код %s\n", prompt.VerificationURI, prompt.UserCode)
+	}
 	access, err := started.Wait(ctx)
 	switch {
 	case errors.Is(err, core.ErrDeviceAuthorizationDenied):

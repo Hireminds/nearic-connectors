@@ -50,6 +50,7 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	put(keyName, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
 	var lock sync.Mutex
 	var approved, bound, revoked, registered bool
+	var verificationURIComplete string
 	nonces := map[string]bool{}
 	seen := map[string]int{}
 	acceptedStatus := map[string]string{}
@@ -65,7 +66,8 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 			if req.ParseForm() != nil || req.FormValue("installation_key_fingerprint") == "" || req.FormValue("client_id") != "fixture-client" {
 				t.Error("OAuth device flow did not identify the installation")
 			}
-			fmt.Fprintf(w, `{"device_code":"synthetic-device","user_code":"ABCD-EFGH","verification_uri":%q,"interval":1,"expires_in":15}`, service.URL+"/verify")
+			fmt.Fprintf(w, `{"device_code":"synthetic-device","user_code":"ABCD-EFGH","verification_uri":%q,"verification_uri_complete":%q,"interval":1,"expires_in":15}`,
+				service.URL+"/verify", verificationURIComplete)
 			return
 		case "/token":
 			if req.ParseForm() != nil || req.FormValue("device_code") != "synthetic-device" || req.Form.Has("installation_key_fingerprint") {
@@ -148,8 +150,24 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 		Origin: service.URL, DeviceCodePath: "/device", TokenPath: "/token", RegistrationPath: "/register", OperationPath: "/operations",
 		OwnerIntentPath: "/verify/{intentId}", ClientID: "fixture-client", Scope: "nearic:connector", InstallationID: "fixture-install", KeyID: "fixture-key",
 	}, dir: dir}
-	if err := cfg.login(context.Background(), io.Discard); err != nil {
-		t.Fatal(err)
+	const userCode = "ABCD-EFGH"
+	verificationURI := service.URL + "/verify"
+	verificationWithCode := verificationURI + "?user_code=" + userCode
+	for _, tc := range []struct{ complete, expected string }{
+		{"", "Откройте на другом компьютере " + verificationURI + " и введите код " + userCode},
+		{verificationWithCode, "Откройте на другом компьютере " + verificationWithCode + " (код подтверждения " + userCode + ")"},
+	} {
+		lock.Lock()
+		verificationURIComplete = tc.complete
+		lock.Unlock()
+		var terminal bytes.Buffer
+		if err := cfg.login(context.Background(), &terminal); err != nil {
+			t.Fatal(err)
+		}
+		prompt, _, _ := strings.Cut(terminal.String(), "\n")
+		if prompt != tc.expected {
+			t.Fatalf("unexpected login prompt %q", prompt)
+		}
 	}
 
 	call := func(name, arguments, thread string) toolsResult {
