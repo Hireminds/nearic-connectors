@@ -14,7 +14,10 @@ for directory in "$workspace" "$workspace/elsewhere"; do
     (cd "$directory" && test "$(sh -c 'nearic --version')" = "$expected" && sh -c 'nearic --help')
 done
 
-(cd "$workspace" && nearic prepare --help && nearic operator login --help && nearic codex --help)
+cd "$workspace"
+nearic prepare --help
+nearic operator login --help
+nearic codex --help
 "$uv_python" - <<'PY'
 import json
 from pathlib import Path
