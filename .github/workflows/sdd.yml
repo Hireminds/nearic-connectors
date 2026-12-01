@@ -105,7 +105,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
-    timeout-minutes: 5
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,3 +145,52 @@ jobs:
           jq -se '.[0].result.serverInfo.name == "nearic"
             and (.[1].result.tools | map(.name)) == ["nearic_check_context"]
             and (.[2:4] | all(.result.isError and (.result.content[0].text | fromjson | .outcome == "context_unverified")))' nearic-smoke.jsonl
+
+      - name: Install the plugin through native Codex and check its host boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          nearic_codex="$RUNNER_TEMP/nearic-codex"
+          npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
+          native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
+          test -x "$native"
+          python3 -B tests/fixtures/desktop-app-server.py . --codex "$native"
+
+  desktop-app:
+    name: Downloaded Desktop bundle probe
+    needs: connectors
+    runs-on: macos-15
+    timeout-minutes: 12
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-connector-packages
+
+      - name: Inspect the signed app and run its bundled Codex without an account
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/nearic-desktop.dmg"
+          mount="$RUNNER_TEMP/nearic-desktop-mount"
+          # The Apple Silicon download on https://learn.chatgpt.com/docs/app.
+          curl --fail --location --silent --show-error --max-time 180 \
+            https://persistent.oaistatic.com/codex-app-prod/Codex.dmg --output "$image"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print -quit)
+          test -n "$app"
+          codesign --verify --deep --strict --test-requirement \
+            'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
+          spctl --assess --type execute --verbose "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          native=$(find "$app/Contents/Resources" -type f -name codex -perm -111 -print -quit)
+          test -x "$native"
+          version=$("$native" --version)
+          printf 'Bundled runtime: %s\n' "$version"
+          python3 -B tests/fixtures/desktop-app-server.py . --codex "$native" --version "${version#codex-cli }"
