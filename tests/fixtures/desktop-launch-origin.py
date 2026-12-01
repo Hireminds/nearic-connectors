@@ -1,0 +1,122 @@
+"""A local-only fixture for macOS parent and responsible launch constraints."""
+import argparse
+from importlib.util import module_from_spec, spec_from_file_location
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import tempfile
+import threading
+
+
+TEAM = "2DC432GLL2"
+
+
+def code_id(path):
+    checked = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", path],
+                             text=True, capture_output=True, check=True)
+    values = dict(line.split("=", 1) for line in checked.stderr.splitlines() if "=" in line)
+    assert values["TeamIdentifier"] == TEAM, values.get("TeamIdentifier")
+    return values["Identifier"]
+
+
+def constrained(source, root, name, parent_id, responsible_id=None):
+    path = root / name
+    shutil.copy2(source, path)
+    args = ["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime",
+            "--identifier", "org.nearic.fixture." + name]
+    for role, identity in (("parent", parent_id), ("responsible", responsible_id)):
+        if identity is not None:
+            constraint = root / f"{name}-{role}.plist"
+            constraint.write_bytes(plistlib.dumps({"team-identifier": TEAM, "signing-identifier": identity}))
+            args.extend([f"--launch-constraint-{role}", constraint])
+    subprocess.run([*args, path], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", path], check=True)
+    return path
+
+
+def manual_denial(binary):
+    try:
+        direct = subprocess.run([binary, "--version"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=5, check=False)
+    except (PermissionError, OSError) as error:
+        if error.errno not in (1, 13):
+            raise
+    else:
+        assert direct.returncode < 0, (direct.returncode, direct.stdout)
+    print("Non-Codex parent: constrained diagnostic denied by execution boundary", flush=True)
+
+
+def stdio_result(runner, helper, *, wrapper=False, allowed=True):
+    command, args = str(helper), ["desktop-probe"]
+    if wrapper:
+        command = "/bin/sh"
+        args = ["-c", 'exec "$1" desktop-probe', "nearic-origin-fixture", str(helper)]
+    config = f'mcp_servers.nearic={{command={json.dumps(command)},args={json.dumps(args)},startup_timeout_sec=5}}'
+    label = f"{helper.name}, shell wrapper={wrapper}"
+    with fixture.app_server(*runner, "-c", config) as server:
+        target = server.rpc("thread/start", {"cwd": str(runner[2]), "ephemeral": True})["thread"]["id"]
+        status = server.rpc("mcpServerStatus/list", {"threadId": target, "serverName": "nearic",
+                                                    "detail": "toolsAndAuthOnly"})
+        tool_present = any(fixture.TOOL in item["tools"] for item in status["data"])
+        if not allowed:
+            assert not tool_present, label + " unexpectedly launched"
+            print(label + ": no tool from standalone App Server", flush=True)
+            return
+        assert tool_present, label + " had no diagnostic tool"
+        result = server.rpc("mcpServer/tool/call", {"threadId": target, "server": "nearic", "tool": fixture.TOOL,
+                                                     "arguments": {"challenge": fixture.CHALLENGE}})
+        digest = hashlib.sha256(f"{fixture.CHALLENGE}:{target}".encode()).hexdigest()
+        assert fixture.diagnostic(result, direct=True)["contextDigest"] == digest
+        print(label + ": standalone signed App Server launched helper and supplied matched thread metadata", flush=True)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("app", type=Path)
+parser.add_argument("codex", type=Path)
+parser.add_argument("binary", type=Path)
+parser.add_argument("fixture", type=Path)
+args = parser.parse_args()
+spec = spec_from_file_location("desktop_app_fixture", args.fixture)
+fixture = module_from_spec(spec)
+spec.loader.exec_module(fixture)
+probe_id = code_id(args.codex)
+app_id = code_id(args.app)
+print(f"Desktop signing ID={app_id}; bundled runtime signing ID={probe_id}", flush=True)
+print(subprocess.check_output([args.codex, "--version"], text=True).strip(), flush=True)
+with tempfile.TemporaryDirectory(prefix="nearic-launch-origin-") as scratch:
+    root = Path(scratch).resolve()
+    workspace = root / "workspace"
+    profile = root / "profile"
+    for path in (workspace, profile):
+        path.mkdir(mode=0o700)
+    environment = {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(profile),
+                   "CI": "1", "RUST_LOG": "warn", "NO_PROXY": "127.0.0.1,localhost",
+                   "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+                   "ALL_PROXY": "http://127.0.0.1:1"}
+    parent = constrained(args.binary, root, "parent-only", probe_id)
+    manual_denial(parent)
+    model = fixture.FixtureModel()
+    worker = threading.Thread(target=model.serve_forever, daemon=True)
+    worker.start()
+    try:
+        runner = (args.codex, environment, workspace, model, root / "logs")
+        stdio_result(runner, parent)
+        stronger = constrained(args.binary, root, "parent-and-responsible", probe_id, app_id)
+        stdio_result(runner, stronger, allowed=False)
+        # The product manifest enters via a shell. Observe whether the system
+        # treats the shell as the launch parent without making it a requirement.
+        try:
+            stdio_result(runner, parent, wrapper=True)
+        except AssertionError as error:
+            if "had no diagnostic tool" not in str(error):
+                raise
+            print("Parent constraint through shell wrapper denied; use a direct command for such a helper", flush=True)
+        assert not (profile / "auth.json").exists()
+    finally:
+        model.shutdown()
+        model.server_close()
+        worker.join(timeout=3)

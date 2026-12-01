@@ -1,0 +1,37 @@
+name: T006 native launch constraint experiment
+on:
+  push:
+    branches: [codex/t006-macos-launch-origin]
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: Mac signed parent and responsible-process checks
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Use the notarized ChatGPT Desktop bundle with a synthetic stdio probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/nearic-desktop.dmg"
+          mount="$RUNNER_TEMP/nearic-desktop-mount"
+          curl --fail --location --silent --show-error --max-time 180 \
+            https://persistent.oaistatic.com/codex-app-prod/Codex.dmg --output "$image"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print -quit)
+          codesign --verify --deep --strict --test-requirement \
+            '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
+          spctl --assess --type execute --verbose "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          native=$(find "$app/Contents/Resources" -type f -name codex -perm -111 -print -quit)
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/nearic-probe" ./cmd/nearic
+          python3 -B tests/fixtures/desktop-launch-origin.py "$app" "$native" "$RUNNER_TEMP/nearic-probe" tests/fixtures/desktop-app-server.py
