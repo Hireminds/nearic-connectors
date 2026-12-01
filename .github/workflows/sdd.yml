@@ -172,7 +172,8 @@ jobs:
         with:
           name: nearic-connector-packages
 
-      - name: Inspect the signed app and run its bundled Codex without an account
+      - name: Prepare and verify the signed Desktop app
+        id: bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -189,8 +190,41 @@ jobs:
             'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
           spctl --assess --type execute --verbose "$app"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          installed="$RUNNER_TEMP/$(basename "$app")"
+          ditto "$app" "$installed"
+          printf 'app=%s\n' "$installed" >> "$GITHUB_OUTPUT"
+
+      - name: Run the bundled Codex without an account
+        shell: bash
+        env:
+          NEARIC_DESKTOP_APP: ${{ steps.bundle.outputs.app }}
+        run: |
+          set -euo pipefail
+          app="$NEARIC_DESKTOP_APP"
           native=$(find "$app/Contents/Resources" -type f -name codex -perm -111 -print -quit)
           test -x "$native"
           version=$("$native" --version)
           printf 'Bundled runtime: %s\n' "$version"
           python3 -B tests/fixtures/desktop-app-server.py . --codex "$native" --version "${version#codex-cli }"
+
+      - name: Launch the signed Desktop app on the clean runner
+        if: always() && steps.bundle.outcome == 'success'
+        shell: bash
+        env:
+          NEARIC_DESKTOP_APP: ${{ steps.bundle.outputs.app }}
+        run: |
+          set -euo pipefail
+          app="$NEARIC_DESKTOP_APP"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          open -gn "$app"
+          for attempt in 1 2 3 4 5; do
+            pid=$(ps -axo pid=,comm= | awk -v path="$app/Contents/MacOS/$executable" \
+              '$2 && substr($0, index($0, $2)) == path {print $1; exit}')
+            if [ -n "$pid" ]; then
+              kill "$pid"
+              echo 'Signed Desktop process launched without an account.'
+              break
+            fi
+            sleep 1
+          done
+          test -n "$pid"

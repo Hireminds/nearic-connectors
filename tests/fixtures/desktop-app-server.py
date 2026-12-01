@@ -294,6 +294,17 @@ def check_command_policy(server, canary, *, expected_readable):
     print(f"{policy}: App Server command canary={result}", flush=True)
 
 
+def check_stdio_oauth(server):
+    try:
+        server.rpc("mcpServer/oauth/login", {"name": SERVER})
+    except RuntimeError as error:
+        if "OAuth login is only supported for streamable HTTP servers" not in str(error):
+            raise
+        print("App Server OAuth: standard login rejects the installed stdio transport", flush=True)
+    else:
+        raise AssertionError("App Server unexpectedly accepted OAuth login for stdio")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact_dir", type=Path)
@@ -338,6 +349,7 @@ def main():
             with app_server(*launch, "-c", 'default_permissions=":workspace"') as server:
                 exercise(server, zip(("A", "B"), threads), "existing", turn=True)
                 check_command_policy(server, canary, expected_readable=True)
+                check_stdio_oauth(server)
             policy = ["-c", 'default_permissions="nearic-test"',
                       "-c", 'permissions.nearic-test.extends=":workspace"',
                       "-c", f'permissions.nearic-test.filesystem={{{json.dumps(str(installation))}="deny"}}',

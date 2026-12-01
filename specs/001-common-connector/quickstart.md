@@ -172,6 +172,10 @@ Codex Desktop по шагам ниже.
 заглушку. Драйвер проверяет существующие разговоры и повтор после рестарта
 через `mcpServer/tool/call` и обычный `turn/start`. В этих вызовах плагин
 сверяет адрес и возвращает `context_unverified`.
+Встроенный `mcpServer/oauth/login` принимает только streamable HTTP и
+отклоняет установленный stdio-плагин. Для рабочего Desktop шаг настройки
+должен запускать общий OAuth Device Flow внутри доверенной установки.
+[Реализация OAuth в Codex 0.162.0](https://github.com/openai/codex/blob/c1382380de69521303b416720a52f42d51af6248/codex-rs/app-server/src/request_processors/mcp_processor.rs#L259-L276)
 
 Драйвер также открывает синтетический файл с правами `0600` вне workspace
 через `command/exec`. Встроенный профиль `:workspace` по умолчанию разрешает
