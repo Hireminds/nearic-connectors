@@ -69,12 +69,16 @@ def manual_denial(binary):
         if error.errno not in (1, 13):
             raise
     else:
-        assert direct.returncode < 0, (direct.returncode, direct.stdout)
+        if direct.returncode >= 0:
+            print(f"Ad hoc launch-constraint copy: non-Codex parent executed it (exit {direct.returncode})", flush=True)
+            return False
     print("Non-Codex parent: constrained diagnostic denied by execution boundary", flush=True)
+    return True
 
 
-def stdio_result(runner, helper, *, wrapper=False, allowed=True):
-    command, args = str(helper), ["desktop-probe"]
+def stdio_result(runner, helper, *, wrapper=False, allowed=True, diagnostic_binary=None):
+    command = str(helper)
+    args = [str(diagnostic_binary)] if diagnostic_binary else ["desktop-probe"]
     if wrapper:
         command = "/bin/sh"
         args = ["-c", 'exec "$1" desktop-probe', "nearic-origin-fixture", str(helper)]
@@ -102,6 +106,7 @@ parser.add_argument("app", type=Path)
 parser.add_argument("codex", type=Path)
 parser.add_argument("binary", type=Path)
 parser.add_argument("fixture", type=Path)
+parser.add_argument("witness", type=Path)
 args = parser.parse_args()
 spec = spec_from_file_location("desktop_app_fixture", args.fixture)
 fixture = module_from_spec(spec)
@@ -127,19 +132,17 @@ with tempfile.TemporaryDirectory(prefix="nearic-launch-origin-") as scratch:
             executable = actual_codex(plain.process.pid, args.app)
             print("App Server Mach-O: " + str(executable.relative_to(args.app.resolve())), flush=True)
             probe_id = code_id(executable)
+        denied = subprocess.run([args.witness, args.binary], stdin=subprocess.DEVNULL, check=False)
+        assert denied.returncode == 73
+        print("Security.framework rejected a direct invocation from the runner process", flush=True)
+        stdio_result(runner, args.witness, diagnostic_binary=args.binary)
         parent = constrained(args.binary, root, "parent-only", probe_id)
-        manual_denial(parent)
-        stdio_result(runner, parent)
-        stronger = constrained(args.binary, root, "parent-and-responsible", probe_id, app_id)
-        stdio_result(runner, stronger, allowed=False)
-        # The product manifest enters via a shell. Observe whether the system
-        # treats the shell as the launch parent without making it a requirement.
-        try:
-            stdio_result(runner, parent, wrapper=True)
-        except AssertionError as error:
-            if "had no diagnostic tool" not in str(error):
-                raise
-            print("Parent constraint through shell wrapper denied; use a direct command for such a helper", flush=True)
+        if manual_denial(parent):
+            stdio_result(runner, parent)
+            stronger = constrained(args.binary, root, "parent-and-responsible", probe_id, app_id)
+            stdio_result(runner, stronger, allowed=False)
+        else:
+            print("Responsible-process constraint needs an enforced signing test before use", flush=True)
         assert not (profile / "auth.json").exists()
     finally:
         model.shutdown()

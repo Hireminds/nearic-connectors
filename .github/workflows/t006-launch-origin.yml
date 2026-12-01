@@ -34,4 +34,7 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
           native=$(find "$app/Contents/Resources" -type f -name codex -perm -111 -print -quit)
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/nearic-probe" ./cmd/nearic
-          python3 -B tests/fixtures/desktop-launch-origin.py "$app" "$native" "$RUNNER_TEMP/nearic-probe" tests/fixtures/desktop-app-server.py
+          clang -Wall -Wextra -Werror -framework CoreFoundation -framework Security \
+            tests/fixtures/desktop-live-parent.c -o "$RUNNER_TEMP/nearic-parent-witness"
+          python3 -B tests/fixtures/desktop-launch-origin.py "$app" "$native" "$RUNNER_TEMP/nearic-probe" \
+            tests/fixtures/desktop-app-server.py "$RUNNER_TEMP/nearic-parent-witness"
