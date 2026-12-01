@@ -1,7 +1,7 @@
 {
-  "revision": "448fed775a39056fc28cb97938740d29470d1d25",
+  "revision": "e98b3ca69693f750915e647137b399b0417084a8",
   "sha256": {
-    "scripts/nearic-station.py": "56421b86be02966164ad8d726f8216be484b11278076cb63e178bec9cc92ce3e",
+    "scripts/nearic-station.py": "89d571a1179ca22a0b6a2978e7a8cf054d7b1e266fd482daee7a246203b173c5",
     "scripts/station-requirements.txt": "41b07ad6c73858401b14f4ec3a0684955c90aad3ddc7a5fd11474764693be73e",
     "release/pilot-signing.pub": "7c0dec62607ddf70700a376b9e91e53a10a7bef5e918d4d7d339d795a4399d42"
   }

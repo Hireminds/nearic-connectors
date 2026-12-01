@@ -3,7 +3,7 @@
 | Вызов | Действие |
 | --- | --- |
 | `nearic --help`, `nearic --version` | Локальная справка и версия установленной поставки |
-| `nearic operator login [HTTPS_ORIGIN]` | Вход оператора через скрытое приглашение; для первого входа указать адрес сервиса |
+| `nearic operator login [HTTPS_ORIGIN]` | Вход оператора через скрытое приглашение; при первом входе адрес сервиса можно ввести в приглашении или передать аргументом |
 | `nearic prepare [--port PORT] [--pdf FILE]` | Подготовка USB и выдача этикетки |
 | `nearic label OPERATION [--pdf FILE]` | Повторная печать по прежнему идентификатору |
 | `nearic codex login`, `nearic codex check`, `nearic codex admission` | Вход владельца в Nearic, проверка SSH-профиля и публичный идентификатор установки |
