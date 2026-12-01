@@ -187,7 +187,7 @@ jobs:
           app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print -quit)
           test -n "$app"
           codesign --verify --deep --strict --test-requirement \
-            'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
+            '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
           spctl --assess --type execute --verbose "$app"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
           installed="$RUNNER_TEMP/$(basename "$app")"
