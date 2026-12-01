@@ -54,6 +54,7 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	nonces := map[string]bool{}
 	seen := map[string]int{}
 	acceptedStatus := map[string]string{}
+	channels := map[string]string{}
 	var service *httptest.Server
 	now := time.Now().UTC().Truncate(time.Second)
 	service = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -93,6 +94,19 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 		if req.URL.Path == "/register" {
 			registered = true
 			io.WriteString(w, `{"outcome":"ok","grantId":"fixture-grant","installationId":"fixture-install","keyId":"fixture-key"}`)
+			return
+		}
+		if req.URL.Path == "/connector/v1/channels/use" {
+			var fields map[string]string
+			if json.Unmarshal(body, &fields) != nil || len(fields) != 1 || !threadID.MatchString(fields["channelKey"]) ||
+				fields["channelKey"] == threadA || !registered {
+				t.Error("channel did not use a private opaque key and the existing registered grant")
+			}
+			key := fields["channelKey"]
+			if channels[key] == "" {
+				channels[key] = newRequestID()
+			}
+			fmt.Fprintf(w, `{"outcome":"connected","channelId":%q,"device":{"deviceId":%q,"name":"Studio"}}`, channels[key], device)
 			return
 		}
 		var operation struct {
@@ -196,6 +210,31 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 		if result.Outcome != want {
 			t.Fatalf("outcome=%q, want %q", result.Outcome, want)
 		}
+	}
+	// Opening channels has no mutable local state. Both reads must complete
+	// even while a legacy writer holds its lock.
+	unlock, err := cfg.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var channelsOpened [2]toolsResult
+	var opening sync.WaitGroup
+	for i, id := range []string{threadA, threadB} {
+		opening.Add(1)
+		go func() {
+			defer opening.Done()
+			channelsOpened[i] = call(use, "{}", id)
+		}()
+	}
+	opening.Wait()
+	unlock()
+	for _, result := range channelsOpened {
+		if result.Outcome != "connected" || result.ChannelID == "" || result.Device == nil || result.Device.ID != device {
+			t.Fatalf("channel before any binding: %+v", result)
+		}
+	}
+	if channelsOpened[0].ChannelID == channelsOpened[1].ChannelID || call(use, "{}", threadA).ChannelID != channelsOpened[0].ChannelID {
+		t.Fatal("simultaneous A and B must have distinct channels and a repeated A must retain its channel")
 	}
 	assertOutcome(call(prepare, deviceArg, ""), "context_unverified")
 	assertOutcome(call(status, fmt.Sprintf(`{"deviceId":%q,"threadId":%q}`, device, threadB), threadA), "invalid_arguments")

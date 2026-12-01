@@ -41,6 +41,7 @@ def parser():
     label.add_argument("operation", metavar="OPERATION")
     for command in (prepare, label):
         command.add_argument("--pdf", metavar="FILE", help="сохранить этикетку в PDF")
+    commands.add_parser("mcp", help="запустить MCP по stdio для разговора, выбранного хостом")
     connector = commands.add_parser("codex", help="подключить существующий разговор Codex")
     actions = connector.add_subparsers(dest="action", required=True)
     for action, hint in (
@@ -77,7 +78,7 @@ def station(args):
 
 
 def connector(args, cli):
-    if args.action == "desktop":
+    if args.command == "codex" and args.action == "desktop":
         if sys.platform != "darwin":
             print("Плагин Codex Desktop устанавливается на Mac. На Mac выполните nearic codex desktop.")
             return
@@ -89,6 +90,8 @@ def connector(args, cli):
               "Этот выпуск плагина поддерживает диагностику.")
         return
     if sys.platform != "linux":
+        if args.command == "mcp":
+            cli.error("Авторизованный MCP-сервер этого выпуска работает на Linux-хосте подключения.")
         cli.error("Для Codex Desktop на Mac выполните nearic codex desktop. "
                   "Для входа через SSH запустите команду на Linux-хосте.")
     profile = Path(os.environ.get("NEARIC_INSTALL") or Path.home() / ".config/nearic/connector")
@@ -99,7 +102,9 @@ def connector(args, cli):
                   "Укажите каталог существующей установки в NEARIC_INSTALL "
                   "или настройте профиль по инструкции выпуска.")
     binary = str(PACKAGE / "bin/nearic-connector")
-    if args.action == "resume":
+    if args.command == "mcp":
+        command = ["mcp-channel", str(profile)]
+    elif args.action == "resume":
         prompt = args.prompt
         if prompt is None and sys.stdin.isatty():
             try:
@@ -124,6 +129,6 @@ def main(argv=None):
         cli.error("Для подготовки по USB выполните nearic operator login, "
                   "для подключения Codex — nearic codex login.")
     args = cli.parse_args(argv)
-    if args.command == "codex":
+    if args.command in ("codex", "mcp"):
         return connector(args, cli)
     return station(args)
