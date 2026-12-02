@@ -1,5 +1,23 @@
 # Установка Nearic
 
+## Mac с Homebrew
+
+На macOS 15 или новее выполните в терминале:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/install.sh | sh
+```
+
+Установщик выбирает пакет для Apple Silicon или Intel, проверяет его SHA-256
+и устанавливает команду через uv. Откройте новый терминал и выполните
+`nearic --version`. Для обновления повторите команду установки. Для удаления
+выполните `uv tool uninstall nearic`. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-e60f488)
+
+Для работы с BOX подключите [Codex Desktop](#codex-desktop-на-mac)
+или [войдите как оператор](#подготовка-box) для подготовки по USB.
+
+## Установка из артефакта CI
+
 Скачайте артефакт `nearic-connector-packages` из проверки **Connector packages** нужной ревизии PR. Распакуйте скачанный zip и выберите файл `.whl` для своего компьютера. Для доступа к артефактам GitHub Actions требуется вход в GitHub.
 
 | Система | Окончание имени wheel | Возможности |

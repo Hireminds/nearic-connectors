@@ -1,0 +1,46 @@
+name: Mac installation from GitHub
+
+on:
+  pull_request:
+    paths:
+      - install.sh
+      - .github/workflows/mac-github-install.yml
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - .github/workflows/mac-github-install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Public install (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      INSTALL_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Install from the public command and check a fresh shell
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/nearic-github-install"
+          export SHELL=/bin/zsh ZDOTDIR="$HOME"
+          mkdir "$HOME"
+          curl -fsSL "https://raw.githubusercontent.com/Hireminds/nearic-connectors/$INSTALL_REF/install.sh" | sh
+          /bin/zsh -lic 'set -e
+            command -v nearic
+            nearic --version
+            nearic --help
+            nearic codex desktop
+            "$(brew --prefix uv)/bin/uv" tool uninstall nearic
+            ! command -v nearic'
