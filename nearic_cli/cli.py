@@ -29,8 +29,11 @@ def parser():
     )
     cli.add_argument("--version", action="version", version=version("nearic"))
     commands = cli.add_subparsers(dest="command", required=True, metavar="КОМАНДА")
-    owner_login = commands.add_parser("login", help="войти в Nearic для подключения к своим колонкам", allow_abbrev=False)
-    owner_login.add_argument("--no-browser", action="store_true", help="открыть ссылку для входа вручную")
+    ping_login = commands.add_parser(
+        "login", help="войти в Nearic для пинга своих колонок", allow_abbrev=False,
+        description="Подтвердите в браузере доступ к пингу из всех разговоров этого подключения.",
+    )
+    ping_login.add_argument("--no-browser", action="store_true", help="открыть ссылку вручную на Mac")
     commands.add_parser("admission", help="показать публичные данные Linux-установки")
     operator = commands.add_parser("operator", help="вход оператора, подготовка по USB и этикетки")
     operator_actions = operator.add_subparsers(dest="action", required=True)
@@ -92,7 +95,7 @@ def station(args):
     os.execve(sys.executable, [sys.executable, "-I", str(script), *command], env)
 
 
-def connector(args, cli):
+def connector(args, cli, *, legacy_owner_login=False):
     if args.command == "codex" and args.action == "desktop":
         if sys.platform != "darwin":
             print("Плагин Codex Desktop устанавливается на Mac. На Mac выполните nearic codex desktop.")
@@ -105,6 +108,8 @@ def connector(args, cli):
               "Затем подключите Nearic через браузер в Codex Desktop или командой nearic login.")
         return
     chat_command = args.command in ("init", "ping", "mcp")
+    if legacy_owner_login and sys.platform != "linux":
+        cli.error("Прежний nearic owner login для привязки доступен на Linux. Для пинга используйте nearic login.")
     if args.command == "login" and sys.platform == "darwin":
         codex = shutil.which("codex")
         if not codex:
@@ -137,8 +142,10 @@ def connector(args, cli):
         cli.error(f"Профиль коннектора Nearic не настроен в {profile}. "
                   "Укажите каталог существующей установки в NEARIC_INSTALL "
                   "или настройте профиль по инструкции выпуска.")
-    if args.command in ("login", "admission"):
-        command = ["owner-login" if args.command == "login" else "admission", str(profile)]
+    if args.command == "login":
+        command = ["owner-login" if legacy_owner_login else "ping-login", str(profile)]
+    elif args.command == "admission":
+        command = ["admission", str(profile)]
     elif args.command == "mcp":
         session_host = "NEARIC_MCP_NAMESPACE" in os.environ or "NEARIC_MCP_SESSION" in os.environ
         command = ["mcp-channel" if session_host else "mcp-agent", str(profile)]
@@ -167,9 +174,17 @@ def main(argv=None):
     if not argv:
         cli.print_help()
         return 0
+    if argv[:2] == ["owner", "login"]:
+        legacy = argparse.ArgumentParser(
+            prog="nearic owner login", allow_abbrev=False,
+            description="Прежний Linux-вход для временного разрешения голосовой привязки.",
+        )
+        legacy.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
+        args = legacy.parse_args(argv[2:], namespace=argparse.Namespace(command="login"))
+        return connector(args, legacy, legacy_owner_login=True)
     if argv[0] in ("prepare", "label"):
         argv.insert(0, "operator")
-    elif argv[:2] in (["owner", "login"], ["owner", "admission"]):
+    elif argv[:2] == ["owner", "admission"]:
         argv = argv[1:]
     args = cli.parse_args(argv)
     if args.command == "operator":

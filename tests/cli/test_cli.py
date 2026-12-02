@@ -46,9 +46,11 @@ class DispatchTests(unittest.TestCase):
             (Path(profile) / "installation.json").write_text("{}")
             with patch.dict(os.environ, NEARIC_INSTALL=profile), patch.object(os, "execv") as run:
                 binary = str(cli.PACKAGE / "bin/nearic-connector")
+                cli.main(["login"])
+                self.assertEqual(run.call_args.args, (binary, [binary, "ping-login", profile]))
+                cli.main(["owner", "login"])
+                self.assertEqual(run.call_args.args, (binary, [binary, "owner-login", profile]))
                 for prefix in ([], ["owner"]):
-                    cli.main([*prefix, "login"])
-                    self.assertEqual(run.call_args.args, (binary, [binary, "owner-login", profile]))
                     cli.main([*prefix, "admission"])
                     self.assertEqual(run.call_args.args, (binary, [binary, "admission", profile]))
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -28,6 +29,7 @@ var (
 	ErrDeviceAuthorizationDenied          = errors.New("OAuth device authorization denied")
 	ErrDeviceAuthorizationExpired         = errors.New("OAuth device authorization expired")
 	ErrDeviceAuthorizationAlreadyPolled   = errors.New("OAuth device authorization already polled")
+	ErrDeviceTokenTemporarilyUnavailable  = errors.New("OAuth device token endpoint temporarily unavailable")
 )
 
 // DeviceAuthorizationConfig supplies the OAuth endpoints for a public client.
@@ -39,6 +41,9 @@ type DeviceAuthorizationConfig struct {
 	// InstallationKeyFingerprint is the optional unpadded base64url SHA-256
 	// fingerprint of the installation's DER-encoded public SPKI.
 	InstallationKeyFingerprint string
+	// PrepareTokenRequest may sign the token form. It is called again for
+	// every attempt. The authorization endpoint still uses the standard form.
+	PrepareTokenRequest func(context.Context, string, url.Values) (*http.Request, error)
 }
 
 // DeviceAuthorizationClient starts device authorizations using the given provider.
@@ -68,11 +73,12 @@ type DeviceAuthorization struct {
 // DeviceAccessToken describes a successful token exchange. A zero ExpiresIn
 // means the provider omitted the lifetime. GrantID is a Nearic extension.
 type DeviceAccessToken struct {
-	AccessToken string
-	TokenType   string
-	ExpiresIn   time.Duration
-	Scope       string
-	GrantID     string
+	AccessToken  string
+	RefreshToken string
+	TokenType    string
+	ExpiresIn    time.Duration
+	Scope        string
+	GrantID      string
 }
 
 func NewDeviceAuthorizationClient(config DeviceAuthorizationConfig, client *http.Client) (*DeviceAuthorizationClient, error) {
@@ -181,20 +187,20 @@ func (authorization *DeviceAuthorization) wait(
 			return DeviceAccessToken{}, cause
 		}
 		var response deviceTokenResponse
-		status, err := client.postForm(ctx, client.config.TokenEndpoint, params, &response)
+		status, err := client.postToken(ctx, params, &response)
 		if cause := context.Cause(ctx); cause != nil {
 			return DeviceAccessToken{}, cause
 		}
 		if err != nil {
 			var timeout net.Error
-			if errors.As(err, &timeout) && timeout.Timeout() {
+			if (errors.As(err, &timeout) && timeout.Timeout()) || errors.Is(err, ErrDeviceTokenTemporarilyUnavailable) {
 				interval = delayedPoll(interval, interval)
 				continue
 			}
 			return DeviceAccessToken{}, fmt.Errorf("poll OAuth device authorization: %w", err)
 		}
 		if status == http.StatusOK && response.Error == "" {
-			return response.token(client.config.Scope)
+			return client.parseToken(response)
 		}
 		if status >= 400 && status < 500 {
 			switch response.Error {
@@ -203,7 +209,7 @@ func (authorization *DeviceAuthorization) wait(
 			case "slow_down":
 				interval = delayedPoll(interval, slowDownIncrement)
 				continue
-			case "access_denied":
+			case "access_denied", "invalid_grant":
 				return DeviceAccessToken{}, ErrDeviceAuthorizationDenied
 			case "expired_token":
 				return DeviceAccessToken{}, ErrDeviceAuthorizationExpired
@@ -214,12 +220,13 @@ func (authorization *DeviceAuthorization) wait(
 }
 
 type deviceTokenResponse struct {
-	AccessToken string `json:"access_token"`
-	TokenType   string `json:"token_type"`
-	ExpiresIn   *int64 `json:"expires_in"`
-	Scope       string `json:"scope"`
-	GrantID     string `json:"grantId"`
-	Error       string `json:"error"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    *int64 `json:"expires_in"`
+	Scope        string `json:"scope"`
+	GrantID      string `json:"grantId"`
+	Error        string `json:"error"`
 }
 
 func (response deviceTokenResponse) token(requestedScope string) (DeviceAccessToken, error) {
@@ -227,7 +234,7 @@ func (response deviceTokenResponse) token(requestedScope string) (DeviceAccessTo
 		return DeviceAccessToken{}, fmt.Errorf("%w: incomplete access token", ErrInvalidDeviceAuthorizationResponse)
 	}
 	token := DeviceAccessToken{
-		AccessToken: response.AccessToken, TokenType: response.TokenType, GrantID: response.GrantID,
+		AccessToken: response.AccessToken, RefreshToken: response.RefreshToken, TokenType: response.TokenType, GrantID: response.GrantID,
 		Scope: response.Scope,
 	}
 	if token.Scope == "" {
@@ -243,6 +250,51 @@ func (response deviceTokenResponse) token(requestedScope string) (DeviceAccessTo
 	return token, nil
 }
 
+// Refresh performs one key-bound refresh exchange. The caller persists the
+// retry identity and controls further attempts with the same request factory.
+func (client *DeviceAuthorizationClient) Refresh(ctx context.Context, secret string) (DeviceAccessToken, error) {
+	if client == nil || client.config.PrepareTokenRequest == nil || strings.TrimSpace(secret) == "" {
+		return DeviceAccessToken{}, ErrInvalidDeviceAuthorizationConfig
+	}
+	var response deviceTokenResponse
+	status, err := client.postToken(ctx, url.Values{
+		"grant_type": {"refresh_token"}, "client_id": {client.config.ClientID}, "refresh_token": {secret},
+	}, &response)
+	if err != nil {
+		return DeviceAccessToken{}, err
+	}
+	if status == http.StatusOK && response.Error == "" {
+		return client.parseToken(response)
+	}
+	if status == http.StatusBadRequest && response.Error == "invalid_grant" {
+		return DeviceAccessToken{}, ErrDeviceAuthorizationDenied
+	}
+	return DeviceAccessToken{}, fmt.Errorf("%w: token endpoint HTTP %d", ErrInvalidDeviceAuthorizationResponse, status)
+}
+
+func (client *DeviceAuthorizationClient) parseToken(response deviceTokenResponse) (DeviceAccessToken, error) {
+	if client.config.PrepareTokenRequest != nil && response.Scope == "" {
+		return DeviceAccessToken{}, fmt.Errorf("%w: missing token scope", ErrInvalidDeviceAuthorizationResponse)
+	}
+	return response.token(client.config.Scope)
+}
+
+func (client *DeviceAuthorizationClient) postToken(ctx context.Context, values url.Values, response *deviceTokenResponse) (int, error) {
+	if client.config.PrepareTokenRequest == nil {
+		return client.postForm(ctx, client.config.TokenEndpoint, values, response)
+	}
+	req, err := client.config.PrepareTokenRequest(ctx, client.config.TokenEndpoint, values)
+	if err != nil {
+		return 0, err
+	}
+	status, err := client.doForm(req, response, true)
+	var transport *url.Error
+	if errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return 0, ErrDeviceTokenTemporarilyUnavailable
+	}
+	return status, err
+}
+
 func (client *DeviceAuthorizationClient) postForm(
 	ctx context.Context, endpoint string, values url.Values, result any,
 ) (int, error) {
@@ -251,6 +303,10 @@ func (client *DeviceAuthorizationClient) postForm(
 		return 0, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return client.doForm(request, result, false)
+}
+
+func (client *DeviceAuthorizationClient) doForm(request *http.Request, result any, retryServerErrors bool) (int, error) {
 	request.Header.Set("Accept", "application/json")
 	response, err := client.client.Do(request)
 	if err != nil {
@@ -258,6 +314,9 @@ func (client *DeviceAuthorizationClient) postForm(
 	}
 	defer response.Body.Close()
 
+	if retryServerErrors && response.StatusCode >= 500 {
+		return 0, ErrDeviceTokenTemporarilyUnavailable
+	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		return 0, fmt.Errorf("%w: redirect", ErrInvalidDeviceAuthorizationResponse)
 	}

@@ -253,31 +253,9 @@ func (inst *installation) login(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return errors.New("invalid Nearic OAuth configuration")
 	}
-	started, err := auth.Start(ctx)
+	access, err := inst.authorize(ctx, out, auth)
 	if err != nil {
-		return errors.New("could not begin Nearic device authorization")
-	}
-	prompt := started.Prompt()
-	if !userCode.MatchString(prompt.UserCode) || !atOrigin(prompt.VerificationURI, inst.Origin) ||
-		(prompt.VerificationURIComplete != "" && !atOrigin(prompt.VerificationURIComplete, inst.Origin)) {
-		return errors.New("Nearic OAuth verification origin mismatch")
-	}
-	if prompt.VerificationURIComplete != "" {
-		fmt.Fprintf(out, "Откройте на другом компьютере %s (код подтверждения %s)\n",
-			prompt.VerificationURIComplete, prompt.UserCode)
-	} else {
-		fmt.Fprintf(out, "Откройте на другом компьютере %s и введите код %s\n", prompt.VerificationURI, prompt.UserCode)
-	}
-	access, err := started.Wait(ctx)
-	switch {
-	case errors.Is(err, core.ErrDeviceAuthorizationDenied):
-		return errors.New("access_denied")
-	case errors.Is(err, core.ErrDeviceAuthorizationExpired):
-		return errors.New("expired_token")
-	case ctx.Err() != nil:
-		return ctx.Err()
-	case err != nil:
-		return errors.New("Nearic OAuth token exchange failed")
+		return err
 	}
 	if access.TokenType != "Bearer" || !opaqueID.MatchString(access.GrantID) || !bearerToken.MatchString(access.AccessToken) ||
 		access.ExpiresIn <= 0 || !sameScopes(inst.Scope, access.Scope) {
@@ -293,6 +271,36 @@ func (inst *installation) login(ctx context.Context, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, "Подключение Nearic авторизовано.")
 	return err
+}
+
+func (inst *installation) authorize(ctx context.Context, out io.Writer, auth *core.DeviceAuthorizationClient) (core.DeviceAccessToken, error) {
+	started, err := auth.Start(ctx)
+	if err != nil {
+		return core.DeviceAccessToken{}, errors.New("could not begin Nearic device authorization")
+	}
+	prompt := started.Prompt()
+	if !userCode.MatchString(prompt.UserCode) || !atOrigin(prompt.VerificationURI, inst.Origin) ||
+		(prompt.VerificationURIComplete != "" && !atOrigin(prompt.VerificationURIComplete, inst.Origin)) {
+		return core.DeviceAccessToken{}, errors.New("Nearic OAuth verification origin mismatch")
+	}
+	if prompt.VerificationURIComplete != "" {
+		fmt.Fprintf(out, "Откройте на другом компьютере %s (код подтверждения %s)\n",
+			prompt.VerificationURIComplete, prompt.UserCode)
+	} else {
+		fmt.Fprintf(out, "Откройте на другом компьютере %s и введите код %s\n", prompt.VerificationURI, prompt.UserCode)
+	}
+	access, err := started.Wait(ctx)
+	switch {
+	case errors.Is(err, core.ErrDeviceAuthorizationDenied):
+		return core.DeviceAccessToken{}, errors.New("access_denied")
+	case errors.Is(err, core.ErrDeviceAuthorizationExpired):
+		return core.DeviceAccessToken{}, errors.New("expired_token")
+	case ctx.Err() != nil:
+		return core.DeviceAccessToken{}, ctx.Err()
+	case err != nil:
+		return core.DeviceAccessToken{}, errors.New("Nearic OAuth token exchange failed")
+	}
+	return access, nil
 }
 
 // OwnerLogin uses the installation's device authorization flow independently
@@ -347,7 +355,11 @@ func (inst *installation) register(ctx context.Context, client *http.Client, key
 }
 
 func (inst *installation) signed(ctx context.Context, path string, body []byte, key ed25519.PrivateKey, token string) (*http.Request, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, inst.Origin+path, bytes.NewReader(body))
+	return inst.sign(ctx, inst.Origin+path, "application/json", body, key, token)
+}
+
+func (inst *installation) sign(ctx context.Context, endpoint, contentType string, body []byte, key ed25519.PrivateKey, token string) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, errInstallation
 	}
@@ -361,10 +373,10 @@ func (inst *installation) signed(ctx context.Context, path string, body []byte, 
 	now := time.Now().Unix()
 	params := fmt.Sprintf(`("@method" "@target-uri" "content-digest" "content-type" "authorization");created=%d;expires=%d;nonce="%s";keyid="%s";tag="nearic-context-v1"`,
 		now, now+60, base64.RawURLEncoding.EncodeToString(nonce[:]), inst.KeyID)
-	base := fmt.Sprintf("\"@method\": POST\n\"@target-uri\": %s\n\"content-digest\": %s\n\"content-type\": application/json\n\"authorization\": %s\n\"@signature-params\": %s",
-		request.URL.String(), contentDigest, auth, params)
+	base := fmt.Sprintf("\"@method\": POST\n\"@target-uri\": %s\n\"content-digest\": %s\n\"content-type\": %s\n\"authorization\": %s\n\"@signature-params\": %s",
+		request.URL.String(), contentDigest, contentType, auth, params)
 	request.Header.Set("Authorization", auth)
-	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Content-Type", contentType)
 	request.Header.Set("Content-Digest", contentDigest)
 	request.Header.Set("Signature-Input", "sig1="+params)
 	request.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(base)))+":")

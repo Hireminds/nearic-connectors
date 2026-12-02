@@ -8,6 +8,7 @@ import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
+from urllib.parse import parse_qs
 
 
 class OwnerService(BaseHTTPRequestHandler):
@@ -15,14 +16,22 @@ class OwnerService(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        form = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         port = self.server.server_port
         if self.path == "/device":
+            self.server.scope = parse_qs(form.decode())["scope"][0]
             payload = {"device_code": "local-device", "user_code": "ABCD-EFGH",
                        "verification_uri": f"https://127.0.0.1:{port}/verify", "interval": 1, "expires_in": 15}
         elif self.path == "/token":
             payload = {"access_token": "local-bearer", "token_type": "Bearer", "expires_in": 600,
-                       "scope": "nearic:connector", "grantId": "local-grant"}
+                       "scope": self.server.scope, "grantId": "local-grant"}
+            if self.server.scope == "nearic:channel:ping":
+                assert parse_qs(form.decode())["request_id"][0]
+                assert self.headers.get("Authorization") == "Bearer local-device"
+                assert self.headers.get("Signature")
+                payload["refresh_token"] = "local-refresh"
+            else:
+                assert not self.headers.get("Signature")
         elif self.path == "/register" and self.headers.get("Authorization") == "Bearer local-bearer" and self.headers.get("Signature"):
             payload = {"outcome": "ok", "grantId": "local-grant", "installationId": "local-install", "keyId": "local-key"}
         else:
@@ -73,7 +82,15 @@ def verify():
             assert json.loads(admission)["publicSpki"]
             result = subprocess.run([nearic, "login"], env=env, capture_output=True,
                                     text=True, timeout=15, check=True)
-            assert "Подключение Nearic авторизовано." in result.stdout
+            assert "Пинг Nearic доступен из всех разговоров этой установки." in result.stdout
+            assert service.calls == ["/device", "/token"]
+            saved = profile / "ping-grant.json"
+            assert json.loads(saved.read_text())["grantId"] == "local-grant"
+            assert saved.stat().st_mode & 0o777 == 0o600
+            assert not (profile / "grant.json").exists()
+            service.calls.clear()
+            subprocess.run([nearic, "owner", "login"], env=env, capture_output=True,
+                           text=True, timeout=15, check=True)
             assert service.calls == ["/device", "/token", "/register"]
             assert json.loads((profile / "grant.json").read_text())["grantId"] == "local-grant"
         finally:

@@ -162,7 +162,9 @@ func (inst *installation) launch(ctx context.Context, operation string, userArgs
 			return err
 		}
 		fmt.Fprintln(out, "NEARIC_SSH_PROFILE_OK")
-		if _, ok := inst.loadGrant(fingerprint); !ok {
+		_, pingErr := inst.loadPingGrant(fingerprint)
+		_, legacy := inst.loadGrant(fingerprint)
+		if pingErr != nil && (!errors.Is(pingErr, os.ErrNotExist) || !legacy) {
 			fmt.Fprintln(out, "Nearic login required.")
 		}
 		return nil

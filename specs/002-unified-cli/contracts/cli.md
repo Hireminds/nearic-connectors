@@ -6,7 +6,7 @@
 | `nearic operator login [HTTPS_ORIGIN]` | Вход оператора через скрытое приглашение; при первом входе адрес сервиса можно ввести в приглашении или передать аргументом |
 | `nearic operator prepare [--port PORT] [--pdf FILE]` | Подготовка USB и выдача этикетки |
 | `nearic operator label OPERATION [--pdf FILE]` | Повторная печать по прежнему идентификатору |
-| `nearic login`, `nearic admission` | Вход владельца на доверенном Linux-хосте и выдача публичных данных установки. Доступны до подключения клиента или установки Codex |
+| `nearic login`, `nearic admission` | Вход для пинга на доверенном Linux-хосте и выдача публичных данных установки. Доступны до подключения клиента или установки Codex |
 | `nearic init [--device DEVICE_ID]`, `nearic ping [--device DEVICE_ID]` | Подключение текущего разговора и запрос свежего статуса у BOX из поддерживаемого shell |
 | `nearic mcp` | Локальный сервер stdio с инструментами `nearic_use` и `nearic_status` |
 | `nearic claude setup` | Вывод записи PostToolUse для данного профиля Claude Code на Linux |
@@ -20,4 +20,4 @@ SSH использует `~/.config/nearic/connector` или существую�
 
 Целевой контракт объединяет два способа обращения к одному ядру. Приложение запускает `nearic mcp` по stdio. Агент может вызвать `nearic_use` для регистрации канала и `nearic_status` для пинга. На хосте с адресуемым shell те же операции доступны как `nearic init` и `nearic ping`. Обе команды выполняются в контексте запросившего чата. При первом запросе свежего статуса и ответе `channel_required` скилл регистрирует разговор и повторяет пинг в рамках просьбы пользователя. Им не требуется нативный ID в аргументах. При одном BOX выбор автоматический, при нескольких требуется выбрать устройство. Сервис проверяет владельца, канал и устройство в обоих случаях. В сборке для ревью Linux реализованы оба MCP-инструмента. Shell получает окончательный ответ через допущенный хост. Обычный терминал вернёт `context_unverified`. [Состав и поведение коннектора](../../001-common-connector/contracts/platform-adapters.md#один-скилл-и-регистрация-текущего-чата)
 
-Установленный CLI также принимает прежние формы `nearic owner login`, `nearic owner admission`, `nearic prepare` и `nearic label`. В автономном Linux-архиве остаётся `./nearic login INSTALLATION`.
+На Linux `nearic owner login` и `nearic codex login` выдают отдельное временное разрешение для прежней голосовой привязки. В автономном архиве его выдаёт `./nearic login INSTALLATION`. CLI также принимает совместимые формы `nearic owner admission`, `nearic prepare` и `nearic label`.

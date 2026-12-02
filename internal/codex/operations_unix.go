@@ -39,13 +39,34 @@ func (inst *installation) executeOperation(parent context.Context, call verified
 	if err != nil {
 		return toolsResult{Outcome: "context_unverified"}
 	}
-	access, ok := inst.loadGrant(fingerprint)
-	if !ok {
-		return toolsResult{Outcome: "authorization_required", Message: loginHint}
-	}
 	httpClient, err := inst.httpClient()
 	if err != nil {
 		return toolsResult{Outcome: "installation_unavailable"}
+	}
+	var access grant
+	channel := call.name == use || call.name == status
+	if channel {
+		access, err = inst.pingAccess(parent, httpClient, key, fingerprint)
+		if err == nil {
+			call.legacyStatus = false
+		}
+	}
+	if !channel || errors.Is(err, os.ErrNotExist) {
+		var ok bool
+		access, ok = inst.loadGrant(fingerprint)
+		if !ok {
+			if !channel {
+				loginHint = "Legacy binding requires nearic owner login. " +
+					"For the standalone archive, use ./nearic login INSTALLATION."
+			}
+			return toolsResult{Outcome: "authorization_required", Message: loginHint}
+		}
+	} else if errors.Is(err, core.ErrDeviceAuthorizationDenied) {
+		return toolsResult{Outcome: "authorization_required", Message: loginHint}
+	} else if errors.Is(err, errInstallation) {
+		return toolsResult{Outcome: "installation_unavailable"}
+	} else if err != nil {
+		return toolsResult{Outcome: exchangeFailure(parent, err)}
 	}
 	session := &boundClient{
 		installation: inst, source: core.BindingSource{Client: "codex", InstallationID: inst.InstallationID, ThreadID: call.thread},
@@ -53,7 +74,7 @@ func (inst *installation) executeOperation(parent context.Context, call verified
 	}
 	ctx, cancelCall := context.WithTimeout(parent, 15*time.Second)
 	defer cancelCall()
-	if call.name == use || call.name == status {
+	if channel {
 		return session.channelOperation(ctx, call)
 	}
 	return session.binding(ctx, call.name, call.args)
@@ -221,13 +242,15 @@ func (session *boundClient) binding(ctx context.Context, action string, args map
 
 func exchangeFailure(ctx context.Context, err error) string {
 	var network net.Error
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &network) && network.Timeout()) {
 		return "transport_timeout"
 	}
 	if ctx.Err() != nil {
 		return "cancelled"
 	}
-	if errors.Is(err, core.ErrInvalidStatusResponse) || errors.Is(err, core.ErrInvalidBindingResponse) || errors.Is(err, core.ErrInvalidChannelResponse) {
+	if errors.Is(err, core.ErrInvalidStatusResponse) || errors.Is(err, core.ErrInvalidBindingResponse) ||
+		errors.Is(err, core.ErrInvalidChannelResponse) || errors.Is(err, core.ErrInvalidDeviceAuthorizationResponse) {
 		return "invalid_service_response"
 	}
 	return "transport_error"

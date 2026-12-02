@@ -33,6 +33,11 @@ func run(ctx context.Context, args []string) error {
 	}
 	if len(args) >= 2 {
 		switch args[0] {
+		case "ping-login":
+			if len(args) != 2 {
+				return errors.New("usage: nearic ping-login INSTALLATION")
+			}
+			return codex.PingLogin(ctx, os.Stdout, args[1])
 		case "owner-login":
 			if len(args) != 2 {
 				return errors.New("usage: nearic owner-login INSTALLATION")
