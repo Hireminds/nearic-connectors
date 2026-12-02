@@ -34,12 +34,21 @@ class DesktopMCP(ThreadingHTTPServer):
         cert = directory / "loopback.pem"
         key = directory / "loopback-key.pem"
         req = directory / "loopback.req"
+        ca_config = directory / "fixture-ca.cnf"
         extensions = directory / "loopback.cnf"
-        extensions.write_text("basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
-                              "subjectAltName=IP:127.0.0.1\n", encoding="utf-8")
+        ca_config.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n"
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
+        )
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
+        )
         for command in (
             ["req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "2", "-subj", "/CN=Nearic fixture CA",
-             "-keyout", ca_key, "-out", self.cert],
+             "-config", ca_config, "-keyout", ca_key, "-out", self.cert],
             ["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", req],
             ["x509", "-req", "-in", req, "-CA", self.cert, "-CAkey", ca_key, "-set_serial", "1",
              "-days", "2", "-extfile", extensions, "-out", cert],
