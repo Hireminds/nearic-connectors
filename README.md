@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Hireminds/nearic-design-system/main/assets/brand/nearic-dark.svg">
+  <img src="https://raw.githubusercontent.com/Hireminds/nearic-design-system/main/assets/brand/nearic-light.svg" alt="Nearic" width="180">
+</picture>
+
 # Nearic Connectors
 
 Общий коннектор Nearic подключает поддерживаемых агентов к устройствам Nearic через Nearic Service. Первый адаптер рассчитан на Codex Desktop и удалённый Codex CLI. Оба используют одну реализацию авторизации, привязки устройства и обмена с сервисом. Адаптер получает контекст разговора и предоставляет способ установки, подходящий клиенту.
