@@ -27,12 +27,12 @@ main() {
     architecture=$(uname -m)
     case "$architecture" in
         arm64)
-            wheel_checksum=ae2df52d847891468e19c80ac3583bddff6ec55f7b218e1a086797bedbd159e1
+            wheel_checksum=afc2dc4165938b58ed0745f992e6c17a6caa9cda2d7a0c2c4c9d2ed1b13d188c
             uv_target=aarch64-apple-darwin
             uv_checksum=5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca
             ;;
         x86_64)
-            wheel_checksum=263a7c3b88f2c44e7099b93c721dfcc80238c9ae1a3b58a76be8545a54684f6c
+            wheel_checksum=9df43ea99fc7e14095598d8ed27b6d16a9ea70d9e02a69d5c4cb17022aa39ec2
             uv_target=x86_64-apple-darwin
             uv_checksum=617a3211261b0fc739562f0071aa34e9739797c510208ede8e2977c30903d041
             ;;
@@ -57,8 +57,8 @@ main() {
         return
     fi
 
-    release=https://github.com/Hireminds/nearic-connectors/releases/download/cli-preview-908d08f
-    wheel="nearic-0.1.0.dev1796227036+g908d08f79f0b-py3-none-macosx_14_0_${architecture}.whl"
+    release=https://github.com/Hireminds/nearic-connectors/releases/download/cli-preview-d10ddf6
+    wheel="nearic-0.1.0.dev1796230320+gd10ddf6a91d3-py3-none-macosx_14_0_${architecture}.whl"
     fetch_verified "$release" "$wheel" "$wheel_checksum"
 
     "$uv" tool install --python 3.12 --reinstall "$download/$wheel"
