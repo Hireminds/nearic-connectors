@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"sync"
 
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
@@ -125,12 +126,42 @@ func desktopProbe(_ context.Context, call rpcRequest) toolsResult {
 }
 
 func serve(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) toolsResult) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), 256<<10)
 	encoder := json.NewEncoder(out)
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return err
+	var output sync.Mutex
+	write := func(reply map[string]any) {
+		output.Lock()
+		defer output.Unlock()
+		if ctx.Err() == nil {
+			if err := encoder.Encode(reply); err != nil {
+				cancel(err)
+			}
+		}
+	}
+	callReply := func(call rpcRequest, reply map[string]any) {
+		result := callTool(ctx, call)
+		payload, err := json.Marshal(result)
+		if err != nil {
+			cancel(err)
+			return
+		}
+		reply["result"] = map[string]any{
+			"content": []map[string]string{{"type": "text", "text": string(payload)}},
+			"isError": !successfulOutcome(result.Outcome),
+		}
+		write(reply)
+	}
+	// An accepted ping can wait for its BOX while other conversations use
+	// the same host stream. Bound outstanding pings and serialize only writes.
+	var pending sync.WaitGroup
+	statusSlots := make(chan struct{}, 8)
+readRequests:
+	for ctx.Err() == nil && scanner.Scan() {
+		if ctx.Err() != nil {
+			break
 		}
 		var call rpcRequest
 		if json.Unmarshal(scanner.Bytes(), &call) != nil || len(call.ID) == 0 || string(call.ID) == "null" {
@@ -150,23 +181,32 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 		case "tools/list":
 			reply["result"] = map[string]any{"tools": tools}
 		case "tools/call":
-			result := callTool(ctx, call)
-			payload, err := json.Marshal(result)
-			if err != nil {
-				return err
+			if call.Params.Name != status {
+				callReply(call, reply)
+				continue
 			}
-			reply["result"] = map[string]any{
-				"content": []map[string]string{{"type": "text", "text": string(payload)}},
-				"isError": !successfulOutcome(result.Outcome),
+			select {
+			case statusSlots <- struct{}{}:
+			case <-ctx.Done():
+				break readRequests
 			}
+			pending.Add(1)
+			go func() {
+				defer pending.Done()
+				defer func() { <-statusSlots }()
+				callReply(call, reply)
+			}()
+			continue
 		default:
 			reply["error"] = map[string]any{"code": -32601, "message": "Method not found"}
 		}
-		if err := encoder.Encode(reply); err != nil {
-			return err
-		}
+		write(reply)
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		cancel(err)
+	}
+	pending.Wait()
+	return context.Cause(ctx)
 }
 
 func successfulOutcome(outcome string) bool {

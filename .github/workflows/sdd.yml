@@ -140,11 +140,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install the user CLI on macOS
+      - name: Install the wheel and its marketplace through native Codex
+        shell: bash
         run: |
+          set -euo pipefail
           shasum -a 256 -c SHA256SUMS
           python3 -m pip install 'uv==0.13.9'
-          sh tests/fixtures/installed-cli.sh ./*-macosx_15_0_"$(uname -m)".whl
+          nearic_codex="$RUNNER_TEMP/nearic-codex"
+          npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
+          native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
+          test -x "$native"
+          sh tests/fixtures/installed-cli.sh ./*-macosx_15_0_"$(uname -m)".whl "$native"
 
       - name: Run the packaged stdio entry point on macOS
         shell: bash
@@ -167,16 +173,6 @@ jobs:
           jq -se '.[0].result.serverInfo.name == "nearic"
             and (.[1].result.tools | map(.name)) == ["nearic_check_context"]
             and (.[2:4] | all(.result.isError and (.result.content[0].text | fromjson | .outcome == "context_unverified")))' nearic-smoke.jsonl
-
-      - name: Install the plugin through native Codex and check its host boundary
-        shell: bash
-        run: |
-          set -euo pipefail
-          nearic_codex="$RUNNER_TEMP/nearic-codex"
-          npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
-          native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
-          test -x "$native"
-          python3 -B tests/fixtures/desktop-app-server.py . --codex "$native"
 
   desktop-app:
     name: Downloaded Desktop bundle probe

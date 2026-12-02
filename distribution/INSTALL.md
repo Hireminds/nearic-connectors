@@ -160,7 +160,11 @@ nearic codex resume "$CODEX_THREAD" 'Начни привязку выбранн�
 
 ## Codex Desktop на Mac
 
-На Mac выполните `nearic codex desktop`. Команда выведет путь к установленному marketplace и команды регистрации для вашего Mac. Выполните их в профиле, с которым запускаете Codex Desktop.
+На Mac выполните `nearic codex desktop`. В профиле, с которым запускаете
+Codex Desktop, выполните выведенную команду `codex plugin marketplace add`.
+Перезапустите приложение, откройте Codex → Плагины и установите Nearic из
+локального каталога Nearic. Выведенная команда `codex plugin add` подходит
+для проверки того же каталога через CLI.
 
 Откройте в Desktop существующий синтетический разговор с локальным
 исполнением и запустите `nearic_check_context`. Инструмент сообщает,

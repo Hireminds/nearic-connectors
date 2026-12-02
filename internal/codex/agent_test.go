@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAgentMCPUsesEnrolledPlatformAndPerCallAddress(t *testing.T) {
@@ -22,10 +24,10 @@ func TestAgentMCPUsesEnrolledPlatformAndPerCallAddress(t *testing.T) {
 		var input, output bytes.Buffer
 		for i, v := range []struct{ name, meta, args string }{
 			{use, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.a), "{}"},
-			{status, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.b), "{}"},
+			{use, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.b), "{}"},
 			{use, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.a), `{"deviceId":"` + a + `"}`},
 			{use, "{}", `{"sessionId":"` + b + `"}`},
-			{status, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.b), `{"threadId":"` + a + `"}`},
+			{use, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.b), `{"threadId":"` + a + `"}`},
 			{use, `{"threadId":"` + a + `","ai.opencode/sessionID":"ses_first"}`, "{}"},
 			{prepare, fmt.Sprintf(`{"%s":%q}`, tc.field, tc.a), `{"deviceId":"` + a + `"}`},
 		} {
@@ -39,7 +41,7 @@ func TestAgentMCPUsesEnrolledPlatformAndPerCallAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(calls) != 3 || calls[0].thread != tc.a || calls[1].thread != tc.b || calls[1].name != status ||
+		if len(calls) != 3 || calls[0].thread != tc.a || calls[1].thread != tc.b || calls[1].name != use ||
 			calls[2].thread != tc.a || calls[2].args["deviceId"] != a {
 			t.Fatalf("wrong source: %+v", calls)
 		}
@@ -55,6 +57,55 @@ func TestAgentMCPUsesEnrolledPlatformAndPerCallAddress(t *testing.T) {
 				t.Fatalf("%s: want %s, got %s", tc.host.Platform, want, got.Outcome)
 			}
 		}
+	}
+}
+
+func TestAgentMCPReturnsSecondChatsPingWhileFirstIsPending(t *testing.T) {
+	const a = "00000000-0000-4000-8000-000000000001"
+	const b = "00000000-0000-4000-8000-000000000002"
+	const request = `{"id":%d,"method":"tools/call","params":{"name":"nearic_status","arguments":{},"_meta":{"threadId":%q}}}` + "\n"
+	input := strings.NewReader(fmt.Sprintf(request, 1, a) + fmt.Sprintf(request, 2, b))
+	output, writer := io.Pipe()
+	defer output.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	releaseA := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		err := serveAgent(ctx, input, writer, "test", agentHost{Platform: "codex"}, func(_ context.Context, op verifiedOperation) toolsResult {
+			if op.thread == a {
+				select {
+				case <-releaseA:
+				case <-ctx.Done():
+				}
+			}
+			return toolsResult{Outcome: "ok", ChannelID: op.thread}
+		})
+		writer.Close()
+		done <- err
+	}()
+	decoder := json.NewDecoder(output)
+	for _, expected := range []struct {
+		id      int
+		channel string
+	}{{2, b}, {1, a}} {
+		var reply struct {
+			ID     int
+			Result struct{ Content []struct{ Text string } }
+		}
+		if err := decoder.Decode(&reply); err != nil || reply.ID != expected.id || len(reply.Result.Content) != 1 {
+			t.Fatalf("expected reply %d, got %+v (%v)", expected.id, reply, err)
+		}
+		var result toolsResult
+		if err := json.Unmarshal([]byte(reply.Result.Content[0].Text), &result); err != nil || result.ChannelID != expected.channel {
+			t.Fatalf("expected channel %s, got %+v (%v)", expected.channel, result, err)
+		}
+		if expected.id == 2 {
+			close(releaseA)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

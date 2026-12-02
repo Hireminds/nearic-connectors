@@ -78,6 +78,9 @@ PY
 
 if [ "$(uname -s)" = Linux ]; then
     "$uv_python" "$repository/tests/fixtures/installed-owner.py"
+elif [ "$#" -eq 2 ]; then
+    python3 -B "$repository/tests/fixtures/desktop-app-server.py" "$(dirname -- "$wheel")" \
+        --codex "$2" --installed-nearic "$UV_TOOL_BIN_DIR/nearic"
 fi
 
 uv tool uninstall nearic

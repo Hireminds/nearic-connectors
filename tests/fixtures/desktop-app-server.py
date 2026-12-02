@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import queue
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -310,6 +311,7 @@ def main():
     parser.add_argument("artifact_dir", type=Path)
     parser.add_argument("--codex", required=True, type=Path)
     parser.add_argument("--version", default="0.162.0")
+    parser.add_argument("--installed-nearic", type=Path)
     args = parser.parse_args()
     codex = args.codex.resolve(strict=True)
     version = subprocess.check_output([codex, "--version"], text=True).strip()
@@ -317,6 +319,22 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nearic-appserver-evidence-") as tmp:
         root = Path(tmp).resolve()
         marketplace, revision = packaged_fixture(args.artifact_dir, root)
+        install_steps = [["marketplace", "add", marketplace], ["add", "nearic@nearic-local"]]
+        if args.installed_nearic is not None:
+            instructions = subprocess.check_output([args.installed_nearic, "codex", "desktop"],
+                                                   cwd=root, text=True)
+            steps = [shlex.split(line)[2:] for line in instructions.splitlines()
+                     if line.startswith("  codex plugin ")]
+            assert len(steps) == 2 and len(steps[0]) == 3
+            assert steps[0][:2] == ["marketplace", "add"] and steps[1] == install_steps[1]
+            installed = Path(steps[0][2]).resolve(strict=True)
+            metadata = json.loads((installed.parent / "VERSION.json").read_text())
+            assert metadata["revision"] == revision and metadata["desktopMode"] == "diagnostic"
+            for path in (".agents/plugins/marketplace.json", "plugins/nearic/.mcp.json",
+                         "plugins/nearic/bin/nearic", "plugins/nearic/skills/nearic/SKILL.md"):
+                assert (installed / path).read_bytes() == (marketplace / path).read_bytes(), path
+            install_steps = steps
+            print(f"Installed wheel emitted the diagnostic marketplace for {revision}", flush=True)
         profile = root / "profile"
         workspace = root / "workspace"
         installation = root / "synthetic-installation"
@@ -343,7 +361,7 @@ def main():
                 assert set(threads).issubset({item["id"] for item in server.rpc("thread/list", {"limit": 10})["data"]})
                 print(f"{version} {platform.system()} {platform.machine()} archive={revision}: saved A and B", flush=True)
             chatgpt = f'chatgpt_base_url="http://127.0.0.1:{model.server_port}/backend-api/"'
-            for step in (["marketplace", "add", marketplace], ["add", "nearic@nearic-local"]):
+            for step in install_steps:
                 command = [codex, "plugin", "--disable", "remote_plugin", "-c", chatgpt, *step]
                 subprocess.run(command, cwd=workspace, env=env, check=True, timeout=15)
             with app_server(*launch, "-c", 'default_permissions=":workspace"') as server:
