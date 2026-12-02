@@ -36,7 +36,7 @@ jobs:
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           mkdir "$HOME"
           ! command -v uv
-          previous="https://raw.githubusercontent.com/Hireminds/nearic-connectors/8f17e5653cd0c77e2e95fd4d6d89107a52619d7a/install.sh"
+          previous="https://raw.githubusercontent.com/Hireminds/nearic-connectors/fa07e6fc8eaf54529896e436f5274adfe46923cb/install.sh"
           curl -fsSL "$previous" | sh
           previous_version=$(/bin/zsh -lic 'nearic --version')
           export NEARIC_INSTALLER="https://raw.githubusercontent.com/Hireminds/nearic-connectors/$INSTALL_REF/install.sh"
@@ -49,6 +49,7 @@ jobs:
             nearic --version
             nearic --help
             nearic operator prepare --help
+            nearic operator reset --help
             nearic codex desktop'
           curl -fsSL "$NEARIC_INSTALLER" | sh -s -- --uninstall
           ! /bin/zsh -lic 'command -v nearic'

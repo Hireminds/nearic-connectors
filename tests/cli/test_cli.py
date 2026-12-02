@@ -41,6 +41,34 @@ class DispatchTests(unittest.TestCase):
                 cli.main([*prefix, "label", op, "--pdf", "copy.pdf"])
                 self.assertEqual(run.call_args.args[1][3:], ["label", op, "--pdf", "copy.pdf"])
 
+    def test_reset_forwards_only_the_optional_port_to_the_packaged_station(self):
+        with patch.object(os, "execve") as usb:
+            for options in ([], ["--port", "/dev/console"]):
+                with self.subTest(options=options):
+                    cli.main(["operator", "reset", *options])
+                    python, command, env = usb.call_args.args
+                    self.assertEqual(python, cli.sys.executable)
+                    self.assertEqual(command[1:3], ["-I", str(cli.PACKAGE / "station/scripts/nearic-station.py")])
+                    self.assertEqual(command[3:], ["reset", *options])
+                    self.assertEqual(env["NEARIC_UNIFIED_CLI"], "1")
+
+    def test_reset_has_no_alias_or_arguments_for_bypassing_confirmation(self):
+        for argv in (
+            ["reset"],
+            ["operator", "reset", "--yes"],
+            ["operator", "reset", "--token", "fixture"],
+            ["operator", "reset", "--pdf", "fixture.pdf"],
+            ["operator", "reset", "--po", "/dev/console"],
+        ):
+            with (
+                self.subTest(argv=argv),
+                patch.object(os, "execve") as usb,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit):
+                    cli.main(argv)
+                usb.assert_not_called()
+
     def test_owner_commands_forward_to_agent_independent_native_entrypoints(self):
         with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
             (Path(profile) / "installation.json").write_text("{}")
