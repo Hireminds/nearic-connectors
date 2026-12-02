@@ -42,6 +42,7 @@ jobs:
             command -v nearic
             nearic --version
             nearic --help
+            nearic operator prepare --help
             nearic codex desktop'
           curl -fsSL "$installer" | sh -s -- --uninstall
           ! /bin/zsh -lic 'command -v nearic'

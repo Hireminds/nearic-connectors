@@ -30,6 +30,7 @@ export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
 "$uv_python" - "$repository/skills/nearic/SKILL.md" <<'PY'
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -61,7 +62,8 @@ if metadata["os"] == "darwin":
         image.write_bytes(b"\xe9" + b"\x00" * 4095)
 
         def signature_command(*args):
-            subprocess.run([sys.executable, "-m", espsecure.__name__, *args], check=True)
+            subprocess.run([sys.executable, "-m", espsecure.__name__, *args],
+                           env={**os.environ, "PATH": str(work)}, check=True)
 
         signature_command("generate_signing_key", "--version", "2", key)
         public_key = serialization.load_pem_private_key(key.read_bytes(), password=None).public_key()

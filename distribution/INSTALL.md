@@ -2,7 +2,7 @@
 
 ## Установка на Mac одной командой
 
-На macOS 15 или новее выполните в терминале:
+На macOS 14 или новее выполните в терминале:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/install.sh | sh
@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/in
 Установщик выбирает и проверяет пакет для Apple Silicon или Intel.
 Для установки он использует uv из PATH либо скачивает проверенный uv
 на время запуска. Откройте новый терминал и выполните `nearic --version`.
-Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-e60f488)
+Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-736c6a6)
 
 Чтобы удалить команду, выполните:
 
@@ -29,8 +29,14 @@ curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/in
 | Система | Окончание имени wheel | Возможности |
 | --- | --- | --- |
 | Linux x86-64 | `linux_x86_64.whl` | USB с системным хранилищем, коннектор для доверенного хоста |
-| macOS 15+ Apple Silicon | `arm64.whl` | USB, Связка ключей, плагин Desktop для канального пинга |
-| macOS 15+ Intel | `x86_64.whl` с меткой macosx | USB, Связка ключей, плагин Desktop для канального пинга |
+| macOS 14+ Apple Silicon | `macosx_14_0_arm64.whl` | USB и Связка ключей |
+| macOS 14+ Intel | `macosx_14_0_x86_64.whl` | USB и Связка ключей |
+
+Для USB на Sonoma CI проверяет выбор пакета и его зависимостей под macOS 14.
+На macOS 15 проверяются запуск команды, импорт Keychain и проверка тестовой
+Secure Boot V2 подписи средствами Python. Проверка записи на физической
+колонке в macOS 14.4 проходит отдельно. Для плагина Codex Desktop
+нативные проверки выполняются на macOS 15.
 
 Потребуются Python 3.11+ и менеджер приложений [uv](https://docs.astral.sh/uv/getting-started/installation/). В каталоге распакованного артефакта проверьте файлы командой `shasum -a 256 -c SHA256SUMS` на Mac или `sha256sum -c SHA256SUMS` на Linux. Сверьте исходную ревизию с выбранным прогоном CI. Установите выбранный wheel, подставив его полное имя.
 
