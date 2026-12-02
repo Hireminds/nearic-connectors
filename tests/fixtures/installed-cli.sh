@@ -20,9 +20,10 @@ cd "$workspace"
 nearic init --help
 nearic ping --help
 nearic mcp --help
-nearic prepare --help
+nearic login --help
 nearic operator login --help
-nearic owner login --help
+nearic operator prepare --help
+nearic operator label --help
 nearic codex --help
 # A profile absent on this host cannot authorize a BOX, even with a chat address.
 export NEARIC_INSTALL="$workspace/unconfigured"
@@ -43,11 +44,16 @@ metadata = json.loads((root / "VERSION.json").read_text())
 assert (root / "station/release/pilot-signing.pub").is_file()
 assert (root / "station/scripts/nearic-station.py").is_file()
 if metadata["os"] == "darwin":
-    binary = root / "marketplace/plugins/nearic/bin/nearic"
     assert (root / "marketplace/.agents/plugins/marketplace.json").is_file()
     assert (root / "marketplace/plugins/nearic/skills/nearic/SKILL.md").read_bytes() == skill
+    server = json.loads((root / "marketplace/plugins/nearic/.mcp.json").read_text())["mcpServers"]["nearic"]
+    assert metadata["desktopMode"] == "mcp-oauth-ping" and server["type"] == "streamable-http"
+    assert server["url"] == "https://nearic.sabotovich.pro/connector/mcp"
+    assert server["scopes"] == ["nearic:channel:ping"]
+    assert set(server["enabled_tools"]) == {"nearic_use", "nearic_status"}
 else:
     binary = root / "bin/nearic-connector"
+    assert subprocess.check_output([binary, "--version"], text=True).strip() == metadata["version"]
     hooks = json.loads(subprocess.check_output(["nearic", "claude", "setup"], text=True))["hooks"]
     hook = hooks["PostToolUse"][0]["hooks"][0]
     assert hook["command"] == str(binary)
@@ -73,7 +79,6 @@ for action in ("init", "ping"):
         receipt = json.loads(result.stdout)
         assert receipt["outcome"] == "context_unverified" and receipt["operation"] == action
         assert "channelId" not in receipt
-assert subprocess.check_output([binary, "--version"], text=True).strip() == metadata["version"]
 PY
 
 if [ "$(uname -s)" = Linux ]; then

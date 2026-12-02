@@ -71,7 +71,7 @@ def verify():
             env = {"HOME": str(root), "PATH": str(root / "empty-bin"), "NEARIC_INSTALL": str(profile)}
             admission = subprocess.check_output([nearic, "owner", "admission"], env=env, text=True)
             assert json.loads(admission)["publicSpki"]
-            result = subprocess.run([nearic, "owner", "login"], env=env, capture_output=True,
+            result = subprocess.run([nearic, "login"], env=env, capture_output=True,
                                     text=True, timeout=15, check=True)
             assert "Подключение Nearic авторизовано." in result.stdout
             assert service.calls == ["/device", "/token", "/register"]

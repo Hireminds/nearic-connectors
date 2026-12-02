@@ -110,7 +110,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
-    name: macOS plugin launcher
+    name: macOS Marketplace OAuth
     needs: connectors
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -152,34 +152,11 @@ jobs:
           test -x "$native"
           sh tests/fixtures/installed-cli.sh ./*-macosx_15_0_"$(uname -m)".whl "$native"
 
-      - name: Run the packaged stdio entry point on macOS
-        shell: bash
-        run: |
-          set -euo pipefail
-          shasum -a 256 -c SHA256SUMS
-          case "$(uname -m)" in
-            arm64) arch=arm64 ;;
-            x86_64) arch=amd64 ;;
-            *) exit 1 ;;
-          esac
-          tar -xzf nearic-*-darwin-"$arch".tar.gz
-          cd nearic-*-darwin-"$arch"/plugins/nearic
-          test "$(./bin/nearic --version)" = "$(jq -r .version .codex-plugin/plugin.json)"
-          startup='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'
-          list='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-          missing='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nearic_check_context","arguments":{}}}'
-          operation='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nearic_status","arguments":{"deviceId":"00000000-0000-4000-8000-000000000001"},"_meta":{"threadId":"00000000-0000-4000-8000-000000000002"}}}'
-          printf '%s\n' "$startup" "$list" "$missing" "$operation" | /bin/sh ./launch > nearic-smoke.jsonl
-          jq -se '.[0].result.serverInfo.name == "nearic"
-            and (.[1].result.tools | map(.name)) == ["nearic_check_context"]
-            and (.[2:4] | all(.result.isError and (.result.content[0].text | fromjson | .outcome == "context_unverified")))' nearic-smoke.jsonl
-
   desktop-app:
-    name: Downloaded Desktop bundle probe
+    name: Downloaded Desktop bundle OAuth
     needs: connectors
     runs-on: macos-15
     timeout-minutes: 12
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -16,13 +16,10 @@ class DispatchTests(unittest.TestCase):
         metadata.start()
         self.addCleanup(metadata.stop)
 
-    def test_ambiguous_login_stops_before_reading_credentials(self):
+    def test_root_login_never_reads_operator_credentials(self):
         with patch.object(os, "execve") as usb, patch.object(os, "execv") as ssh:
-            message = io.StringIO()
-            with contextlib.redirect_stderr(message), self.assertRaises(SystemExit):
-                cli.main(["login"])
-            self.assertIn("nearic operator login", message.getvalue())
-            self.assertIn("nearic owner login", message.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(["login", "https://nearic.example", "--credential-stdin"])
             usb.assert_not_called()
             ssh.assert_not_called()
 
@@ -35,23 +32,33 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(command[3:], ["login", "https://nearic.example", "--credential-stdin"])
             self.assertEqual(env["NEARIC_UNIFIED_CLI"], "1")
             self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
-            cli.main(["prepare", "--pdf", "my label.pdf", "--port", "/dev/example"])
-            self.assertEqual(run.call_args.args[1][3:], [
-                "prepare", "--port", "/dev/example", "--pdf", "my label.pdf",
-            ])
-            op = "--" + "A" * 20
-            cli.main(["label", op, "--pdf", "copy.pdf"])
-            self.assertEqual(run.call_args.args[1][3:], ["label", op, "--pdf", "copy.pdf"])
+            for prefix in ([], ["operator"]):
+                cli.main([*prefix, "prepare", "--pdf", "my label.pdf", "--port", "/dev/example"])
+                self.assertEqual(run.call_args.args[1][3:], [
+                    "prepare", "--port", "/dev/example", "--pdf", "my label.pdf",
+                ])
+                op = "--" + "A" * 20
+                cli.main([*prefix, "label", op, "--pdf", "copy.pdf"])
+                self.assertEqual(run.call_args.args[1][3:], ["label", op, "--pdf", "copy.pdf"])
 
     def test_owner_commands_forward_to_agent_independent_native_entrypoints(self):
         with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
             (Path(profile) / "installation.json").write_text("{}")
             with patch.dict(os.environ, NEARIC_INSTALL=profile), patch.object(os, "execv") as run:
                 binary = str(cli.PACKAGE / "bin/nearic-connector")
-                cli.main(["owner", "login"])
-                self.assertEqual(run.call_args.args, (binary, [binary, "owner-login", profile]))
-                cli.main(["owner", "admission"])
-                self.assertEqual(run.call_args.args, (binary, [binary, "admission", profile]))
+                for prefix in ([], ["owner"]):
+                    cli.main([*prefix, "login"])
+                    self.assertEqual(run.call_args.args, (binary, [binary, "owner-login", profile]))
+                    cli.main([*prefix, "admission"])
+                    self.assertEqual(run.call_args.args, (binary, [binary, "admission", profile]))
+
+    def test_mac_login_uses_codex_standard_oauth_for_installed_plugin(self):
+        with patch.object(cli.sys, "platform", "darwin"), patch.object(cli.shutil, "which", return_value="/opt/bin/codex"):
+            with patch.object(os, "execv") as run:
+                cli.main(["login"])
+                run.assert_called_once_with("/opt/bin/codex", ["/opt/bin/codex", "mcp", "login", "nearic"])
+                cli.main(["login", "--no-browser"])
+                self.assertEqual(run.call_args.args[1][-1], "--no-browser")
 
     def test_codex_uses_original_installation_and_separate_arguments(self):
         with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
@@ -127,4 +134,4 @@ class DispatchTests(unittest.TestCase):
         with patch.object(cli.sys, "platform", "darwin"), contextlib.redirect_stdout(target):
             cli.main(["codex", "desktop"])
         self.assertIn(str(cli.PACKAGE / "marketplace"), target.getvalue())
-        self.assertIn("nearic_check_context", target.getvalue())
+        self.assertIn("nearic login", target.getvalue())

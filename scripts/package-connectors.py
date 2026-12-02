@@ -45,7 +45,6 @@ def build(root, source, destination, revision, platform, architecture, env, stat
     stage = root / name
     stage.mkdir()
     shutil.copytree(source / "skills/nearic", stage / "skills/nearic")
-    binary = stage / "nearic"
     if platform == "darwin":
         shutil.copytree(source / "distribution/codex", stage, dirs_exist_ok=True)
         shutil.copytree(stage / "skills/nearic", stage / "plugins/nearic/skills/nearic")
@@ -53,19 +52,18 @@ def build(root, source, destination, revision, platform, architecture, env, stat
         data = json.loads(manifest.read_text(encoding="utf-8"))
         data["version"] = version
         manifest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        binary = stage / "plugins/nearic/bin/nearic"
-        binary.parent.mkdir()
-    subprocess.run(
-        ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", f"-X main.version={version}",
-         "-o", str(binary), "./cmd/nearic"],
-        cwd=source, env={**env, "GOOS": platform, "GOARCH": architecture}, check=True,
-    )
+    else:
+        subprocess.run(
+            ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", f"-X main.version={version}",
+             "-o", str(stage / "nearic"), "./cmd/nearic"],
+            cwd=source, env={**env, "GOOS": platform, "GOARCH": architecture}, check=True,
+        )
     for path in ("LICENSE", "distribution/INSTALL.md"):
         shutil.copyfile(source / path, stage / Path(path).name)
     (stage / "VERSION.json").write_text(json.dumps({
         "version": version, "revision": revision, "go": GO_VERSION, "os": platform,
         "arch": architecture, "codexSsh": CODEX_SSH_VERSION if platform == "linux" else None,
-        "desktopMode": "diagnostic" if platform == "darwin" else None,
+        "desktopMode": "mcp-oauth-ping" if platform == "darwin" else None,
         "wheelVersion": wheel_version, "stationRevision": station_revision,
     }, indent=2) + "\n", encoding="utf-8")
     archive = destination / (name + ".tar.gz")

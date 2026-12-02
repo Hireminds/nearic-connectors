@@ -43,7 +43,7 @@ func admitAgent(dir string, in io.Reader, out io.Writer) (agentHost, operationEx
 		return agentHost{}, nil
 	}
 	return host, func(ctx context.Context, call verifiedOperation) toolsResult {
-		return inst.executeOperation(ctx, call, "Run nearic owner login in the installation owner's terminal.")
+		return inst.executeOperation(ctx, call, "Run nearic login in the installation owner's terminal.")
 	}
 }
 

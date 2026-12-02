@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sys
 
 
@@ -16,7 +17,7 @@ PACKAGE = Path(__file__).resolve().parent
 class CommandParser(argparse.ArgumentParser):
     def _parse_optional(self, arg_string):
         # A base64url operation ID may start with "-" or even "--".
-        if self.prog == "nearic label" and re.fullmatch(r"-[A-Za-z0-9_-]{20}[AQgw]", arg_string):
+        if self.prog == "nearic operator label" and re.fullmatch(r"-[A-Za-z0-9_-]{20}[AQgw]", arg_string):
             return None
         return super()._parse_optional(arg_string)
 
@@ -28,17 +29,21 @@ def parser():
     )
     cli.add_argument("--version", action="version", version=version("nearic"))
     commands = cli.add_subparsers(dest="command", required=True, metavar="КОМАНДА")
-    operator = commands.add_parser("operator", help="личный допуск оператора USB")
-    login = operator.add_subparsers(dest="action", required=True).add_parser(
+    owner_login = commands.add_parser("login", help="войти в Nearic для подключения к своим колонкам", allow_abbrev=False)
+    owner_login.add_argument("--no-browser", action="store_true", help="открыть ссылку для входа вручную")
+    commands.add_parser("admission", help="показать публичные данные Linux-установки")
+    operator = commands.add_parser("operator", help="вход оператора, подготовка по USB и этикетки")
+    operator_actions = operator.add_subparsers(dest="action", required=True)
+    login = operator_actions.add_parser(
         "login", help="сохранить личный токен в системном хранилище"
     )
     login.add_argument("origin", nargs="?", metavar="HTTPS_ORIGIN",
                        help="адрес сервиса для первого входа")
     login.add_argument("--credential-stdin", action="store_true",
                        help="прочитать выданный сервисом JSON из канала stdin")
-    prepare = commands.add_parser("prepare", help="прошить подключённую колонку и напечатать этикетку")
+    prepare = operator_actions.add_parser("prepare", help="прошить подключённую колонку и напечатать этикетку")
     prepare.add_argument("--port", help="USB-порт для выбора между несколькими устройствами")
-    label = commands.add_parser("label", help="повторно напечатать этикетку")
+    label = operator_actions.add_parser("label", help="повторно напечатать этикетку")
     label.add_argument("operation", metavar="OPERATION")
     for command in (prepare, label):
         command.add_argument("--pdf", metavar="FILE", help="сохранить этикетку в PDF")
@@ -53,17 +58,13 @@ def parser():
     claude.add_subparsers(dest="action", required=True).add_parser(
         "setup", help="показать настройки PostToolUse для Claude Code на Linux"
     )
-    owner = commands.add_parser("owner", help="доступ владельца к BOX для коннекторов")
-    owner_actions = owner.add_subparsers(dest="action", required=True)
-    owner_actions.add_parser("login", help="подтвердить вход владельца в Nearic")
-    owner_actions.add_parser("admission", help="показать публичные данные установки")
     connector = commands.add_parser("codex", help="подключить существующий разговор Codex")
     actions = connector.add_subparsers(dest="action", required=True)
     for action, hint in (
         ("login", "войти как владелец колонки на SSH-хосте"),
         ("check", "проверить установленный SSH-профиль"),
         ("admission", "показать публичные данные установки SSH"),
-        ("desktop", "показать подключение диагностического плагина в Codex Desktop на Mac"),
+        ("desktop", "показать подключение плагина Nearic в Codex Desktop на Mac"),
     ):
         actions.add_parser(action, help=hint)
     resume = actions.add_parser("resume", help="обратиться к колонке из существующего разговора")
@@ -74,14 +75,13 @@ def parser():
 
 def station(args):
     script = PACKAGE / "station/scripts/nearic-station.py"
-    command = [args.command]
-    if args.command == "operator":
-        command = ["login"]
+    command = [args.action]
+    if args.action == "login":
         if args.origin:
             command.append(args.origin)
         if args.credential_stdin:
             command.append("--credential-stdin")
-    elif args.command == "label":
+    elif args.action == "label":
         # Canonical base64url identifiers may start with a hyphen.
         command.append(args.operation)
     elif args.port:
@@ -101,18 +101,27 @@ def connector(args, cli):
         print("В профиле Codex Desktop на этом Mac выполните:")
         print("  codex plugin marketplace add", shlex.quote(str(marketplace)))
         print("  codex plugin add nearic@nearic-local")
-        print("Откройте существующий разговор и вызовите nearic_check_context. "
-              "Этот выпуск плагина поддерживает диагностику.")
+        print("Установите Nearic в разделе «Плагины» приложения. "
+              "Затем подключите Nearic через браузер в Codex Desktop или командой nearic login.")
         return
     chat_command = args.command in ("init", "ping", "mcp")
+    if args.command == "login" and sys.platform == "darwin":
+        codex = shutil.which("codex")
+        if not codex:
+            cli.error("Установите команду codex в PATH или подключите Nearic в разделе «Плагины» Codex Desktop.")
+        command = [codex, "mcp", "login", "nearic"]
+        if args.no_browser:
+            command.append("--no-browser")
+        os.execv(codex, command)
+        return
     if sys.platform != "linux":
-        if args.command == "owner":
-            cli.error("Вход владельца и регистрация коннектора этого выпуска доступны на Linux.")
+        if args.command == "admission":
+            cli.error("Регистрация подписывающего коннектора поддерживается на Linux.")
         if args.command == "claude":
             cli.error("Настройка Nearic для Claude Code доступна на Linux.")
         if chat_command:
-            cli.error("context_unverified: для этого хоста не подтверждён защищённый адаптер. "
-                      "На Mac для диагностики выполните nearic codex desktop.")
+            cli.error("context_unverified: на Mac вызовите Nearic из разговора в Codex Desktop. "
+                      "Установка плагина: nearic codex desktop.")
         cli.error("Для Codex Desktop на Mac выполните nearic codex desktop. "
                   "Для входа через SSH запустите команду на Linux-хосте.")
     profile = Path(os.environ.get("NEARIC_INSTALL") or Path.home() / ".config/nearic/connector")
@@ -128,8 +137,8 @@ def connector(args, cli):
         cli.error(f"Профиль коннектора Nearic не настроен в {profile}. "
                   "Укажите каталог существующей установки в NEARIC_INSTALL "
                   "или настройте профиль по инструкции выпуска.")
-    if args.command == "owner":
-        command = ["owner-login" if args.action == "login" else "admission", str(profile)]
+    if args.command in ("login", "admission"):
+        command = ["owner-login" if args.command == "login" else "admission", str(profile)]
     elif args.command == "mcp":
         session_host = "NEARIC_MCP_NAMESPACE" in os.environ or "NEARIC_MCP_SESSION" in os.environ
         command = ["mcp-channel" if session_host else "mcp-agent", str(profile)]
@@ -158,10 +167,11 @@ def main(argv=None):
     if not argv:
         cli.print_help()
         return 0
-    if argv[0] == "login":
-        cli.error("Для подготовки по USB выполните nearic operator login, "
-                  "для подключения владельца — nearic owner login.")
+    if argv[0] in ("prepare", "label"):
+        argv.insert(0, "operator")
+    elif argv[:2] in (["owner", "login"], ["owner", "admission"]):
+        argv = argv[1:]
     args = cli.parse_args(argv)
-    if args.command in ("codex", "claude", "owner", "mcp", "init", "ping"):
-        return connector(args, cli)
-    return station(args)
+    if args.command == "operator":
+        return station(args)
+    return connector(args, cli)
