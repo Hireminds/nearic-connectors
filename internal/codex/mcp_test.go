@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func decodeToolResult(t *testing.T, decoder *json.Decoder) (toolsResult, bool) {
@@ -48,6 +49,33 @@ func TestOperationMCPRejectsUnverifiedHostBeforeReading(t *testing.T) {
 				t.Fatalf("unverified channel was handled, error=%v", err)
 			}
 		})
+	}
+}
+
+func TestStatusWriteFailureClosesStdioWithInputStillOpen(t *testing.T) {
+	input, feeder := io.Pipe()
+	defer feeder.Close()
+	defer input.Close()
+	reader, output := io.Pipe()
+	defer output.Close()
+	writeErr := errors.New("output disconnected")
+	reader.CloseWithError(writeErr)
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(context.Background(), input, output, "test", nil,
+			func(context.Context, rpcRequest) toolsResult { return toolsResult{Outcome: "ok"} })
+	}()
+	const statusRequest = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nearic_status"}}` + "\n"
+	if _, err := io.WriteString(feeder, statusRequest); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("want response writer error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stdio still waiting for input after the response writer failed")
 	}
 }
 

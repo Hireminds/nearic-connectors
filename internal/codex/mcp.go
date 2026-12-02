@@ -128,8 +128,32 @@ func desktopProbe(_ context.Context, call rpcRequest) toolsResult {
 func serve(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) toolsResult) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	if stream, ok := in.(io.ReadCloser); ok {
+		// Release input on cancellation when its reader supports interrupting
+		// a blocked read. Inherited OS descriptors do not always support it.
+		stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+		defer stop()
+	}
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), 256<<10)
+	requests := make(chan rpcRequest)
+	go func() {
+		defer close(requests)
+		for ctx.Err() == nil && scanner.Scan() {
+			var call rpcRequest
+			if json.Unmarshal(scanner.Bytes(), &call) != nil || len(call.ID) == 0 || string(call.ID) == "null" {
+				continue
+			}
+			select {
+			case requests <- call:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			cancel(err)
+		}
+	}()
 	encoder := json.NewEncoder(out)
 	var output sync.Mutex
 	write := func(reply map[string]any) {
@@ -159,13 +183,16 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 	var pending sync.WaitGroup
 	statusSlots := make(chan struct{}, 8)
 readRequests:
-	for ctx.Err() == nil && scanner.Scan() {
-		if ctx.Err() != nil {
-			break
-		}
+	for ctx.Err() == nil {
 		var call rpcRequest
-		if json.Unmarshal(scanner.Bytes(), &call) != nil || len(call.ID) == 0 || string(call.ID) == "null" {
-			continue
+		select {
+		case <-ctx.Done():
+			break readRequests
+		case next, ok := <-requests:
+			if !ok {
+				break readRequests
+			}
+			call = next
 		}
 		reply := map[string]any{"jsonrpc": "2.0", "id": call.ID}
 		switch call.Method {
@@ -201,9 +228,6 @@ readRequests:
 			reply["error"] = map[string]any{"code": -32601, "message": "Method not found"}
 		}
 		write(reply)
-	}
-	if err := scanner.Err(); err != nil {
-		cancel(err)
 	}
 	pending.Wait()
 	return context.Cause(ctx)
