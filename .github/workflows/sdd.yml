@@ -2,7 +2,6 @@ name: Spec Kit
 
 on:
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -42,5 +41,185 @@ jobs:
       - name: Run process tests
         run: python3 -B -m unittest discover -s tests/process -v
 
+      - name: Check CLI dispatch
+        run: python3 -B -m unittest discover -s tests/cli -v
+
       - name: Check patch whitespace
         run: git diff --check HEAD^ HEAD
+
+  go:
+    name: Go tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Run Go tests
+        run: go test -race ./...
+
+  connectors:
+    name: Connector packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install wheel builder and user tool manager
+        run: python3 -m pip install 'wheel==0.45.1' 'uv==0.13.9'
+
+      - name: Build and compare all packages
+        run: |
+          python3 scripts/package-connectors.py --out "$RUNNER_TEMP/nearic-first"
+          python3 scripts/package-connectors.py --out "$RUNNER_TEMP/nearic-second"
+          diff -r "$RUNNER_TEMP/nearic-first" "$RUNNER_TEMP/nearic-second"
+          cd "$RUNNER_TEMP/nearic-first"
+          sha256sum -c SHA256SUMS
+          mkdir "$RUNNER_TEMP/nearic-ssh"
+          tar -xzf nearic-*-linux-amd64.tar.gz -C "$RUNNER_TEMP/nearic-ssh"
+          probe=$(find "$RUNNER_TEMP/nearic-ssh" -type f -name nearic)
+          version=$("$probe" --version)
+          test "$version" = "$(jq -r .version "$(dirname "$probe")/VERSION.json")"
+          test "$(jq -r .revision "$(dirname "$probe")/VERSION.json")" = "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+
+      - name: Install the user CLI on Linux
+        run: sh tests/fixtures/installed-cli.sh "$RUNNER_TEMP"/nearic-first/*-linux_x86_64.whl
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nearic-connector-packages
+          path: ${{ runner.temp }}/nearic-first/
+          if-no-files-found: error
+
+  desktop:
+    name: macOS Marketplace OAuth
+    needs: connectors
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Test the shared MCP operations on macOS
+        run: go test -count=1 ./internal/codex ./internal/core
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-connector-packages
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install the wheel and its marketplace through native Codex
+        shell: bash
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c SHA256SUMS
+          python3 -m pip install 'uv==0.13.9'
+          nearic_codex="$RUNNER_TEMP/nearic-codex"
+          npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
+          native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
+          test -x "$native"
+          sh tests/fixtures/installed-cli.sh ./*-macosx_15_0_"$(uname -m)".whl "$native"
+
+  desktop-app:
+    name: Downloaded Desktop bundle OAuth
+    needs: connectors
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-connector-packages
+
+      - name: Prepare and verify the signed Desktop app
+        id: bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/nearic-desktop.dmg"
+          mount="$RUNNER_TEMP/nearic-desktop-mount"
+          # The Apple Silicon download on https://learn.chatgpt.com/docs/app.
+          curl --fail --location --silent --show-error --max-time 180 \
+            https://persistent.oaistatic.com/codex-app-prod/Codex.dmg --output "$image"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=$(find "$mount" -maxdepth 1 -type d -name '*.app' -print -quit)
+          test -n "$app"
+          codesign --verify --deep --strict --test-requirement \
+            '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app"
+          spctl --assess --type execute --verbose "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          installed="$RUNNER_TEMP/$(basename "$app")"
+          ditto "$app" "$installed"
+          printf 'app=%s\n' "$installed" >> "$GITHUB_OUTPUT"
+
+      - name: Run the bundled Codex without an account
+        shell: bash
+        env:
+          NEARIC_DESKTOP_APP: ${{ steps.bundle.outputs.app }}
+        run: |
+          set -euo pipefail
+          app="$NEARIC_DESKTOP_APP"
+          native=$(find "$app/Contents/Resources" -type f -name codex -perm -111 -print -quit)
+          test -x "$native"
+          version=$("$native" --version)
+          printf 'Bundled runtime: %s\n' "$version"
+          python3 -B tests/fixtures/desktop-app-server.py . --codex "$native" --version "${version#codex-cli }"
+
+      - name: Launch the signed Desktop app on the clean runner
+        if: always() && steps.bundle.outcome == 'success'
+        shell: bash
+        env:
+          NEARIC_DESKTOP_APP: ${{ steps.bundle.outputs.app }}
+        run: |
+          set -euo pipefail
+          app="$NEARIC_DESKTOP_APP"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          open -gn "$app"
+          for attempt in 1 2 3 4 5; do
+            pid=$(ps -axo pid=,comm= | awk -v path="$app/Contents/MacOS/$executable" \
+              '$2 && substr($0, index($0, $2)) == path {print $1; exit}')
+            if [ -n "$pid" ]; then
+              kill "$pid"
+              echo 'Signed Desktop process launched without an account.'
+              break
+            fi
+            sleep 1
+          done
+          test -n "$pid"

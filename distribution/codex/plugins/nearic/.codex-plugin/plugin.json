@@ -1,0 +1,9 @@
+{
+  "name": "nearic",
+  "version": "0.1.0",
+  "description": "Check whether your Nearic BOX responds from a Codex conversation.",
+  "author": { "name": "Nearic" },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

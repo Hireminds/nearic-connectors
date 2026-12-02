@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "nearic": {
+      "type": "streamable-http",
+      "url": "https://nearic.sabotovich.pro/connector/mcp",
+      "scopes": ["nearic:channel:ping"],
+      "enabled_tools": ["nearic_use", "nearic_status"],
+      "tool_timeout_sec": 25
+    }
+  }
+}
