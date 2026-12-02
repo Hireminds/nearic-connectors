@@ -19,20 +19,20 @@ main() {
     fi
 
     macos=$(sw_vers -productVersion)
-    if [ "${macos%%.*}" -lt 15 ]; then
-        printf 'Nearic requires macOS 15 or newer.\n' >&2
+    if [ "${macos%%.*}" -lt 14 ]; then
+        printf 'Nearic requires macOS 14 or newer.\n' >&2
         exit 1
     fi
 
     architecture=$(uname -m)
     case "$architecture" in
         arm64)
-            wheel_checksum=e19954fa9073776c955e9f36d9d5693bb427dd88a8608d8e12d933d6c22cabd4
+            wheel_checksum=08410a5f082f2f97b16334f60a5f9a624afc7942f0b33d0eaf0cbad412c51369
             uv_target=aarch64-apple-darwin
             uv_checksum=5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca
             ;;
         x86_64)
-            wheel_checksum=39c140c4362a496a71b4e6a4f2e1aa807144979be45f5610ba7f2b75820c7be4
+            wheel_checksum=5cdbd6855bd70546c8caa734ad8c22b965c24621fd5a71bbe319daedb1443def
             uv_target=x86_64-apple-darwin
             uv_checksum=617a3211261b0fc739562f0071aa34e9739797c510208ede8e2977c30903d041
             ;;
@@ -57,8 +57,8 @@ main() {
         return
     fi
 
-    release=https://github.com/Hireminds/nearic-connectors/releases/download/cli-preview-e60f488
-    wheel="nearic-0.1.0.dev1796207907+ge60f4889b1c3-py3-none-macosx_15_0_${architecture}.whl"
+    release=https://github.com/Hireminds/nearic-connectors/releases/download/cli-preview-736c6a6
+    wheel="nearic-0.1.0.dev1796223237+g736c6a67dd47-py3-none-macosx_14_0_${architecture}.whl"
     fetch_verified "$release" "$wheel" "$wheel_checksum"
 
     "$uv" tool install --python 3.12 --reinstall "$download/$wheel"

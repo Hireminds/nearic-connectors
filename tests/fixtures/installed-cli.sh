@@ -30,9 +30,11 @@ export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
 "$uv_python" - "$repository/skills/nearic/SKILL.md" <<'PY'
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import esptool, keyring, reportlab
 import nearic_cli
@@ -44,6 +46,33 @@ metadata = json.loads((root / "VERSION.json").read_text())
 assert (root / "station/release/pilot-signing.pub").is_file()
 assert (root / "station/scripts/nearic-station.py").is_file()
 if metadata["os"] == "darwin":
+    import espsecure
+    import keyring.backends.macOS
+    import serial
+    from cryptography.hazmat.primitives import serialization
+
+    # Require the same Python verification path as the station. This synthetic
+    # input never reaches esptool's USB interface or the system OpenSSL CLI.
+    with TemporaryDirectory() as temp:
+        work = Path(temp)
+        key = work / "test-private.pem"
+        public = work / "test-public.pem"
+        image = work / "test-image.bin"
+        signed = work / "signed-image.bin"
+        image.write_bytes(b"\xe9" + b"\x00" * 4095)
+
+        def signature_command(*args):
+            subprocess.run([sys.executable, "-m", espsecure.__name__, *args],
+                           env={**os.environ, "PATH": str(work)}, check=True)
+
+        signature_command("generate_signing_key", "--version", "2", key)
+        public_key = serialization.load_pem_private_key(key.read_bytes(), password=None).public_key()
+        public.write_bytes(public_key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        ))
+        signature_command("sign_data", "--version", "2", "--keyfile", key, "--output", signed, image)
+        signature_command("verify_signature", "--version", "2", "--keyfile", public, signed)
+
     assert (root / "marketplace/.agents/plugins/marketplace.json").is_file()
     assert (root / "marketplace/plugins/nearic/skills/nearic/SKILL.md").read_bytes() == skill
     server = json.loads((root / "marketplace/plugins/nearic/.mcp.json").read_text())["mcpServers"]["nearic"]
