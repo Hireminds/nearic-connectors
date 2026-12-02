@@ -10,7 +10,7 @@
 ## Состояние
 
 [Спецификации](specs/README.md) описывают сценарии первого выпуска. Устанавливаемая команда `nearic` объединяет USB-подготовку и работу с BOX из разговора. Для подключения и проверки связи поставляется [общий скилл Nearic](skills/nearic/SKILL.md). Состав сборки для ревью включает Linux-коннектор и Marketplace-плагин Codex Desktop для Mac.
-[Установить Nearic на Mac одной командой](distribution/INSTALL.md#mac-с-homebrew) · [Установка из артефакта CI](distribution/INSTALL.md#установка-из-артефакта-ci)
+[Установить Nearic на Mac одной командой](distribution/INSTALL.md#установка-на-mac-одной-командой) · [Установка из артефакта CI](distribution/INSTALL.md#установка-из-артефакта-ci)
 
 ## Разработка
 

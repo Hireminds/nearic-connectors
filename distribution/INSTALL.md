@@ -1,6 +1,6 @@
 # Установка Nearic
 
-## Mac с Homebrew
+## Установка на Mac одной командой
 
 На macOS 15 или новее выполните в терминале:
 
@@ -8,10 +8,16 @@
 curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/install.sh | sh
 ```
 
-Установщик выбирает пакет для Apple Silicon или Intel, проверяет его SHA-256
-и устанавливает команду через uv. Откройте новый терминал и выполните
-`nearic --version`. Для обновления повторите команду установки. Для удаления
-выполните `uv tool uninstall nearic`. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-e60f488)
+Установщик выбирает и проверяет пакет для Apple Silicon или Intel.
+Для установки он использует uv из PATH либо скачивает проверенный uv
+на время запуска. Откройте новый терминал и выполните `nearic --version`.
+Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-e60f488)
+
+Чтобы удалить команду, выполните:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/install.sh | sh -s -- --uninstall
+```
 
 Для работы с BOX подключите [Codex Desktop](#codex-desktop-на-mac)
 или [войдите как оператор](#подготовка-box) для подготовки по USB.
@@ -219,7 +225,8 @@ App Server и каталог его профиля. Инструменты аг�
 
 Установщик сохраняет совместимые команды `nearic owner admission`, `nearic prepare` и `nearic label`. Прежние входы `nearic owner login`, `nearic codex login` и `./nearic login INSTALLATION` в автономном SSH-архиве выдают отдельное временное разрешение для пилотной голосовой привязки.
 
-Для удаления выполните `uv tool uninstall nearic`. Если регистрировали MCP в Codex CLI, удалите его командой `codex mcp remove nearic`. Если подключали общий скилл ссылкой, удалите созданную вами ссылку `~/.agents/skills/nearic`. После повторной установки прежние учётные данные доступны. Для отзыва служебного токена откройте в профиле Nearic «Мои служебные токены». Для отзыва доступа коннектора используйте управление подключением в кабинете. Локальные записи USB можно удалить через системное хранилище по службам `nearic-station` и `nearic-station-profile`. Очистка локальной записи и отзыв на сервисе действуют отдельно.
+Для удаления с Mac используйте [команду установщика](#установка-на-mac-одной-командой).
+Из среды с uv можно выполнить `uv tool uninstall nearic`. Если регистрировали MCP в Codex CLI, удалите его командой `codex mcp remove nearic`. Если подключали общий скилл ссылкой, удалите созданную вами ссылку `~/.agents/skills/nearic`. После повторной установки прежние учётные данные доступны. Для отзыва служебного токена откройте в профиле Nearic «Мои служебные токены». Для отзыва доступа коннектора используйте управление подключением в кабинете. Локальные записи USB можно удалить через системное хранилище по службам `nearic-station` и `nearic-station-profile`. Очистка локальной записи и отзыв на сервисе действуют отдельно.
 
 ## Подключить BOX к разговору
 
