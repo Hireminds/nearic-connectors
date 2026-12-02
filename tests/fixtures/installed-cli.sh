@@ -28,23 +28,71 @@ nearic codex --help
 # A profile absent on this host cannot authorize a BOX, even with a chat address.
 export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
-"$uv_python" - "$repository/skills/nearic/SKILL.md" <<'PY'
+"$uv_python" - "$repository/skills/nearic/SKILL.md" "$repository/distribution/station-source.json" <<'PY'
+from contextlib import redirect_stdout
+import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import esptool, keyring, reportlab
 import nearic_cli
+from nearic_cli.cli import main
 
 root = Path(nearic_cli.__file__).resolve().parent
 skill = Path(sys.argv[1]).read_bytes()
 assert (Path(sys.prefix) / "share/nearic/skills/nearic/SKILL.md").read_bytes() == skill
 metadata = json.loads((root / "VERSION.json").read_text())
-assert (root / "station/release/pilot-signing.pub").is_file()
-assert (root / "station/scripts/nearic-station.py").is_file()
+station_lock = json.loads(Path(sys.argv[2]).read_text())
+assert metadata["stationRevision"] == station_lock["revision"]
+for name, checksum in station_lock["sha256"].items():
+    assert hashlib.sha256((root / "station" / name).read_bytes()).hexdigest() == checksum
+
+# Verify the default invocation and the USB selection without touching devices.
+with patch("nearic_cli.cli.os.execve") as execute:
+    main(["operator", "prepare"])
+assert execute.call_args.args[1][3:] == ["prepare"]
+
+station_path = root / "station/scripts/nearic-station.py"
+station = run_path(str(station_path))
+station_port = station["station_port"]
+box = SimpleNamespace(device="/dev/cu.usbmodem-fixture", vid=0x303A, pid=0x1001)
+unrelated = SimpleNamespace(device="/dev/cu.usbserial-fixture", vid=0x0403, pid=0x6001)
+with patch("serial.tools.list_ports.comports", return_value=[unrelated, box]):
+    assert station_port(None) == box.device
+for ports in ([unrelated], [box, box]):
+    with patch("serial.tools.list_ports.comports", return_value=ports):
+        try:
+            station_port(None)
+        except ValueError as exc:
+            assert "--port" in str(exc)
+        else:
+            raise AssertionError("USB auto-selection requires exactly one matching port")
+        assert station_port(box.device) == box.device
+
+login_output = StringIO()
+credential_fixture = json.dumps({"stationToken": "A" * 43})
+login_arguments = [str(station_path), "login", "https://nearic.invalid", "--credential-stdin"]
+session_fixture = SimpleNamespace(request=lambda path: {"operatorName": "Оператор проверки"})
+with (
+    patch.dict(station["main"].__globals__, {"Service": lambda *_: session_fixture}),
+    patch.dict(os.environ, {"NEARIC_UNIFIED_CLI": "1"}),
+    patch.object(sys, "argv", login_arguments),
+    patch.object(sys, "stdin", StringIO(credential_fixture)),
+    patch.object(os, "umask"),
+    patch("keyring.set_password"),
+    redirect_stdout(login_output),
+):
+    station["main"]()
+assert "выполните nearic operator prepare." in login_output.getvalue()
+
 if metadata["os"] == "darwin":
     import espsecure
     import keyring.backends.macOS

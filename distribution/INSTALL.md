@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/in
 Установщик выбирает и проверяет пакет для Apple Silicon или Intel.
 Для установки он использует uv из PATH либо скачивает проверенный uv
 на время запуска. Откройте новый терминал и выполните `nearic --version`.
-Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-736c6a6)
+Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-908d08f)
 
 Чтобы удалить команду, выполните:
 
@@ -57,7 +57,7 @@ nearic operator prepare
 nearic operator label OPERATION_ID --pdf label.pdf
 ```
 
-Для следующей колонки повторите `nearic operator prepare`. При нескольких устройствах укажите `--port`. Во время записи оставьте Config отпущенной, дождитесь указания утилиты и удерживайте кнопку до появления экрана подготовки. Для повторной печати вводите идентификатор операции из вывода. [Подготовка устройства по USB](https://github.com/Hireminds/nearic/blob/e98b3ca69693f750915e647137b399b0417084a8/specs/002-station-preparation/quickstart.md)
+При одном подключённом BOX команда `nearic operator prepare` выбирает USB-порт автоматически. При нескольких устройствах укажите `--port`. Во время записи оставьте Config отпущенной, дождитесь указания утилиты и удерживайте кнопку до появления экрана подготовки. Для повторной печати вводите идентификатор операции из вывода. [Подготовка устройства по USB](https://github.com/Hireminds/nearic/blob/202855ca0c155172f30a58ed241e0f4bbd47261c/specs/002-station-preparation/quickstart.md)
 
 ## Вход владельца на Linux
 
