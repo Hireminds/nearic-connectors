@@ -23,6 +23,7 @@ nearic mcp --help
 nearic login --help
 nearic operator login --help
 nearic operator prepare --help
+nearic operator reset --help
 nearic operator label --help
 nearic codex --help
 # A profile absent on this host cannot authorize a BOX, even with a chat address.
@@ -63,6 +64,14 @@ with patch("nearic_cli.cli.os.execve") as execute:
 assert execute.call_args.args[1][3:] == ["prepare"]
 
 station_path = root / "station/scripts/nearic-station.py"
+with patch("nearic_cli.cli.os.execve") as execute:
+    main(["operator", "reset"])
+assert execute.call_args.args[1][3:] == ["reset"]
+subprocess.run(
+    [sys.executable, "-I", str(station_path), "reset", "--help"],
+    env={**os.environ, "NEARIC_UNIFIED_CLI": "1"},
+    check=True,
+)
 station = run_path(str(station_path))
 station_port = station["station_port"]
 box = SimpleNamespace(device="/dev/cu.usbmodem-fixture", vid=0x303A, pid=0x1001)

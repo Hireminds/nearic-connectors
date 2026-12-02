@@ -35,7 +35,7 @@ def parser():
     )
     ping_login.add_argument("--no-browser", action="store_true", help="открыть ссылку вручную на Mac")
     commands.add_parser("admission", help="показать публичные данные Linux-установки")
-    operator = commands.add_parser("operator", help="вход оператора, подготовка по USB и этикетки")
+    operator = commands.add_parser("operator", help="вход оператора, подготовка, сброс и этикетки")
     operator_actions = operator.add_subparsers(dest="action", required=True)
     login = operator_actions.add_parser(
         "login", help="сохранить личный токен в системном хранилище"
@@ -45,7 +45,13 @@ def parser():
     login.add_argument("--credential-stdin", action="store_true",
                        help="прочитать выданный сервисом JSON из канала stdin")
     prepare = operator_actions.add_parser("prepare", help="прошить подключённую колонку и напечатать этикетку")
-    prepare.add_argument("--port", help="USB-порт для выбора между несколькими устройствами")
+    reset = operator_actions.add_parser(
+        "reset", help="вернуть подключённую колонку к первому запуску",
+        description="Сбросит настройки и прежнюю привязку BOX после подтверждения серийного номера.",
+        allow_abbrev=False,
+    )
+    for command in (prepare, reset):
+        command.add_argument("--port", metavar="PORT", help="USB-порт для выбора между несколькими устройствами")
     label = operator_actions.add_parser("label", help="повторно напечатать этикетку")
     label.add_argument("operation", metavar="OPERATION")
     for command in (prepare, label):
