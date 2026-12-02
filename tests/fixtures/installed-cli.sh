@@ -29,18 +29,20 @@ nearic codex --help
 export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
 "$uv_python" - "$repository/skills/nearic/SKILL.md" "$repository/distribution/station-source.json" <<'PY'
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import hashlib
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 from runpy import run_path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+import zipfile
 
 import esptool, keyring, reportlab
 import nearic_cli
@@ -107,7 +109,8 @@ if metadata["os"] == "darwin":
         public = work / "test-public.pem"
         image = work / "test-image.bin"
         signed = work / "signed-image.bin"
-        image.write_bytes(b"\xe9" + b"\x00" * 4095)
+        marker = station["AUTO_STATION"]
+        image.write_bytes((b"\xe9" + marker.encode("ascii") + b"\0").ljust(4096, b"\0"))
 
         def signature_command(*args):
             subprocess.run([sys.executable, "-m", espsecure.__name__, *args],
@@ -119,7 +122,72 @@ if metadata["os"] == "darwin":
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
         ))
         signature_command("sign_data", "--version", "2", "--keyfile", key, "--output", signed, image)
-        signature_command("verify_signature", "--version", "2", "--keyfile", public, signed)
+
+        app = signed.read_bytes()
+        digest = hashlib.sha256(app).hexdigest()
+        firmware_version = "1.0.0"
+        layout = station["LAYOUT"]
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("bootloader.bin", b"bootloader fixture")
+            bundle.writestr("partition-table.bin", b"partition table fixture")
+            bundle.writestr("ota-data.bin", b"\xff" * 0x2000)
+            bundle.writestr("nearic.bin", app)
+            bundle.writestr("ota.json", json.dumps({
+                "sha256": digest, "size": len(app), "version": firmware_version,
+            }))
+            flash_args = ["--flash_mode", "dio", "--flash_size", "16MB", "--flash_freq", "80m"]
+            for name, (address, _) in layout.items():
+                flash_args.extend((hex(address), name))
+            bundle.writestr("flash_args", " ".join(flash_args))
+
+        # The package verifies the real v2 signature, then reuses the live image
+        # and finishes the same operation on a station with an empty journal.
+        data = archive.getvalue()
+        hardware = "001122334455"
+        encode = station["b64"]
+        operation, device, challenge = (encode(bytes([i]) * 16) for i in range(1, 4))
+        api = station["PERSONAL_API"]
+        operation_path = f"{api}/{operation}"
+        done = {"status": "ready", "operationId": operation, "deviceId": device}
+        responses = {
+            api: {
+                **done, "status": "reserved",
+                "hardwareId": {"kind": "esp32-base-mac", "value": hardware},
+                "release": {
+                    "version": firmware_version, "appSha256": digest, "appSize": len(app),
+                    "bundle": {
+                        "path": operation_path + "/bundle",
+                        "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                    },
+                },
+            },
+            operation_path + "/bundle": data,
+            operation_path + "/challenge": {"challengeId": challenge, "challenge": encode(bytes(32))},
+            operation_path + "/complete": done,
+        }
+        service = SimpleNamespace(
+            origin="https://nearic.invalid", api=api,
+            request=lambda path, *args, **kwargs: responses[path],
+        )
+
+        def usb_reply(port, frame, prefix, *args, **kwargs):
+            if frame == marker:
+                return [marker, hardware, firmware_version]
+            if frame == f"{marker} {len(app)}":
+                return [*prefix, "0x20000", digest]
+            assert frame.split()[1:6] == [hardware, firmware_version, device, operation, challenge]
+            return [*prefix, encode(bytes(91)), "fixture-proof"]
+
+        prepare = station["prepare"]
+        with (
+            patch.dict(os.environ, {"PATH": str(work)}),
+            patch.dict(prepare.__globals__, {"usb_reply": usb_reply}),
+            patch("esptool.detect_chip", side_effect=AssertionError("The original image is running")),
+            patch("esptool.main", side_effect=AssertionError("Resume must not write again")),
+            closing(sqlite3.connect(":memory:")) as db,
+        ):
+            assert prepare(service, box.device, public, db) == done
 
     assert (root / "marketplace/.agents/plugins/marketplace.json").is_file()
     assert (root / "marketplace/plugins/nearic/skills/nearic/SKILL.md").read_bytes() == skill
