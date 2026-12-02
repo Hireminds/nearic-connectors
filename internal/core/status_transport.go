@@ -38,6 +38,7 @@ const (
 // FirmwareVersion and UptimeMS describe an OK result. RetryAfterMS describes a
 // pending result.
 type StatusResult struct {
+	ChannelID       string
 	RequestID       string
 	Outcome         StatusOutcome
 	FirmwareVersion string
@@ -47,7 +48,8 @@ type StatusResult struct {
 
 // StatusTransport exchanges prepared status requests with Nearic Service.
 type StatusTransport struct {
-	client *http.Client
+	channelID string
+	client    *http.Client
 }
 
 // NewStatusTransport uses the supplied client's TLS configuration and limits
@@ -56,10 +58,17 @@ func NewStatusTransport(client *http.Client) *StatusTransport {
 	return &StatusTransport{client: newConnectorHTTPClient(client)}
 }
 
+// NewChannelStatusTransport correlates successful and accepted responses with
+// both the signed channel and request. Early rejections may omit both.
+func NewChannelStatusTransport(client *http.Client, channelID string) *StatusTransport {
+	return &StatusTransport{client: newConnectorHTTPClient(client), channelID: channelID}
+}
+
 // DoStatus sends a prepared request with its original context. The caller
 // supplies the endpoint and authorization using the connector's trust boundary.
 func (transport *StatusTransport) DoStatus(request *http.Request, requestID string) (StatusResult, error) {
 	if transport == nil || transport.client == nil || requestID == "" ||
+		(transport.channelID != "" && !channelUUID.MatchString(transport.channelID)) ||
 		request == nil || request.Method != http.MethodPost || !validHTTPSURL(request.URL) {
 		return StatusResult{}, ErrInvalidStatusRequest
 	}
@@ -81,11 +90,12 @@ func (transport *StatusTransport) DoStatus(request *http.Request, requestID stri
 		return StatusResult{}, fmt.Errorf("read Nearic status response: %w", err)
 	}
 
-	return decodeStatusResponse(body, requestID, response.StatusCode)
+	return decodeStatusResponse(body, requestID, transport.channelID, response.StatusCode)
 }
 
-func decodeStatusResponse(body []byte, requestID string, statusCode int) (StatusResult, error) {
+func decodeStatusResponse(body []byte, requestID, channelID string, statusCode int) (StatusResult, error) {
 	var response struct {
+		ChannelID       string        `json:"channelId"`
 		RequestID       string        `json:"requestId"`
 		Outcome         StatusOutcome `json:"outcome"`
 		FirmwareVersion string        `json:"firmwareVersion"`
@@ -102,6 +112,9 @@ func decodeStatusResponse(body []byte, requestID string, statusCode int) (Status
 	if response.Outcome == StatusRequestNotFound && statusCode != http.StatusNotFound {
 		return StatusResult{}, fmt.Errorf("%w: outcome %s on HTTP %d",
 			ErrInvalidStatusResponse, response.Outcome, statusCode)
+	}
+	if (response.ChannelID != "" || response.RequestID == requestID) && response.ChannelID != channelID {
+		return StatusResult{}, fmt.Errorf("%w: channel ID mismatch", ErrInvalidStatusResponse)
 	}
 	if response.RequestID != requestID {
 		if response.RequestID == "" && statusCode == http.StatusOK {
@@ -121,7 +134,7 @@ func decodeStatusResponse(body []byte, requestID string, statusCode int) (Status
 		return StatusResult{}, fmt.Errorf("%w: request ID mismatch", ErrInvalidStatusResponse)
 	}
 
-	result := StatusResult{RequestID: response.RequestID, Outcome: response.Outcome}
+	result := StatusResult{RequestID: response.RequestID, ChannelID: response.ChannelID, Outcome: response.Outcome}
 	switch response.Outcome {
 	case StatusOK:
 		if strings.TrimSpace(response.FirmwareVersion) == "" || response.UptimeMS == nil {

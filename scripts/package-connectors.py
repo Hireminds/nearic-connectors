@@ -44,9 +44,11 @@ def build(root, source, destination, revision, platform, architecture, env, stat
     name = f"nearic-{version}-{platform}-{architecture}"
     stage = root / name
     stage.mkdir()
+    shutil.copytree(source / "skills/nearic", stage / "skills/nearic")
     binary = stage / "nearic"
     if platform == "darwin":
         shutil.copytree(source / "distribution/codex", stage, dirs_exist_ok=True)
+        shutil.copytree(stage / "skills/nearic", stage / "plugins/nearic/skills/nearic")
         manifest = stage / "plugins/nearic/.codex-plugin/plugin.json"
         data = json.loads(manifest.read_text(encoding="utf-8"))
         data["version"] = version

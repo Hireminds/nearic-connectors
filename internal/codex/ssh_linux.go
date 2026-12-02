@@ -51,7 +51,7 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 		}
 		return serveSessionChannel(ctx, in, out, version, os.Getenv("NEARIC_MCP_NAMESPACE"), os.Getenv("NEARIC_MCP_SESSION"),
 			func(ctx context.Context, call verifiedOperation) toolsResult {
-				return inst.executeOperation(ctx, call, "Run nearic codex login from the installation owner's terminal.")
+				return inst.executeOperation(ctx, call, "Run nearic owner login in the installation owner's terminal.")
 			})
 	case "mcp-ssh":
 		return serveOperations(ctx, in, out, version, inst.guardChild, func(ctx context.Context, call verifiedOperation) toolsResult {

@@ -13,10 +13,11 @@ var errUnverified = errors.New("context_unverified")
 // verifiedOperation is built from a tool call received on a verified host
 // channel. Tool arguments can select a BOX or a request, never a conversation.
 type verifiedOperation struct {
-	thread    string
-	namespace string
-	name      string
-	args      map[string]string
+	thread       string
+	namespace    string
+	name         string
+	args         map[string]string
+	legacyStatus bool
 }
 
 // serveOperations requires the host adapter to verify and protect this exact
@@ -34,17 +35,17 @@ func serveOperations(
 		{prepare, "Prepare a binding for the BOX explicitly selected by the owner. Supply the active binding ID when switching. Show the owner the verification link returned by Nearic.", schema([]string{"deviceId"}, "expectedBindingId")},
 		{confirm, "Finalize the intent from this conversation after the user explicitly asks to continue following Nearic browser approval.", schema(nil)},
 		{cancel, "Cancel the pending Nearic intent for this conversation when the owner requests cancellation.", schema(nil)},
-		{status, "Ask the selected BOX for live status. Supplying a requestId reads only an earlier result for the same BOX and conversation.", schema([]string{"deviceId"}, "requestId")},
+		statusTool(),
 	}, func(ctx context.Context, call rpcRequest) toolsResult {
 		thread := call.Params.Meta.ThreadID
-		if !threadID.MatchString(thread) {
+		if call.Params.Meta.invalid || !threadID.MatchString(thread) {
 			return toolsResult{Outcome: "context_unverified"}
 		}
 		args, ok := toolArguments(call)
 		if !ok {
 			return toolsResult{Outcome: "invalid_arguments"}
 		}
-		return execute(ctx, verifiedOperation{thread: thread, name: call.Params.Name, args: args})
+		return execute(ctx, verifiedOperation{thread: thread, name: call.Params.Name, args: args, legacyStatus: call.Params.Name == status})
 	})
 }
 
@@ -68,11 +69,15 @@ func toolArguments(call rpcRequest) (map[string]string, bool) {
 		}
 		values[field] = value
 	}
-	return values, name == use || values["deviceId"] != ""
+	return values, name != prepare || values["deviceId"] != ""
 }
 
 func channelTool() tool {
 	return tool{use, "Connect this conversation to your Nearic BOX. Start without arguments. If several devices are available, ask the owner to choose and pass the returned deviceId.", schema(nil, "deviceId")}
+}
+
+func statusTool() tool {
+	return tool{status, "Ask your Nearic BOX for live status in this conversation. Pass deviceId if a selection is required, or requestId to read this conversation's earlier result.", schema(nil, "deviceId", "requestId")}
 }
 
 // A host using ACP supplies a separate stdio endpoint for each conversation.
@@ -83,17 +88,20 @@ func serveSessionChannel(ctx context.Context, in io.Reader, out io.Writer, versi
 	if strings.TrimSpace(namespace) == "" || strings.TrimSpace(session) == "" || len(namespace) > 256 || len(session) > 4096 {
 		return errors.New("provide a host namespace and a persistent session reference for this MCP process")
 	}
-	return serve(ctx, in, out, version, []tool{channelTool()}, func(ctx context.Context, call rpcRequest) toolsResult {
-		if call.Params.Name != use {
+	return serve(ctx, in, out, version, []tool{channelTool(), statusTool()}, func(ctx context.Context, call rpcRequest) toolsResult {
+		if call.Params.Name != use && call.Params.Name != status {
 			return toolsResult{Outcome: "invalid_arguments"}
 		}
 		if id := call.Params.Meta.ThreadID; id != "" && id != session {
+			return toolsResult{Outcome: "context_unverified"}
+		}
+		if id := call.Params.Meta.OpenCodeSession; id != "" && id != session {
 			return toolsResult{Outcome: "context_unverified"}
 		}
 		args, ok := toolArguments(call)
 		if !ok {
 			return toolsResult{Outcome: "invalid_arguments"}
 		}
-		return execute(ctx, verifiedOperation{thread: session, namespace: namespace, name: use, args: args})
+		return execute(ctx, verifiedOperation{thread: session, namespace: namespace, name: call.Params.Name, args: args})
 	})
 }

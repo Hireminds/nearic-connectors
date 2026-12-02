@@ -22,9 +22,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Hireminds/nearic-connectors/internal/core"
 )
 
 func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const (
 		threadA    = "00000000-0000-4000-8000-000000000001"
 		threadB    = "00000000-0000-4000-8000-000000000002"
@@ -104,21 +108,36 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 			}
 			key := fields["channelKey"]
 			if channels[key] == "" {
-				channels[key] = newRequestID()
+				channels[key] = core.NewOperationID()
 			}
 			fmt.Fprintf(w, `{"outcome":"connected","channelId":%q,"device":{"deviceId":%q,"name":"Studio"}}`, channels[key], device)
 			return
 		}
 		var operation struct {
-			Operation, DeviceID, RequestID string
-			Context                        struct{ ThreadID string }
+			Operation, DeviceID, RequestID, ChannelID string
+			Context                                   struct{ ThreadID string }
 		}
 		if json.Unmarshal(body, &operation) != nil || operation.RequestID == "" || !registered {
 			t.Error("invalid operation or installation")
 		}
 		seen[operation.Operation]++
-		if operation.Context.ThreadID != threadA && operation.Context.ThreadID != threadB {
-			t.Error("expected actual host context")
+		route := operation.Context.ThreadID
+		if operation.ChannelID == "" {
+			if route != threadA && route != threadB {
+				t.Error("expected verified legacy conversation")
+			}
+		} else {
+			if route != "" || bytes.Contains(body, []byte(`"context"`)) || operation.DeviceID != device {
+				t.Error("channel status contained native context or the wrong BOX")
+			}
+			known := false
+			for _, id := range channels {
+				known = known || id == operation.ChannelID
+			}
+			if !known {
+				t.Error("operation used a channel that was never issued")
+			}
+			route = operation.ChannelID
 		}
 		if revoked {
 			w.WriteHeader(http.StatusForbidden)
@@ -140,20 +159,20 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 		case "cancel_bind":
 			fmt.Fprintf(w, `{"outcome":"confirmation_cancelled","requestId":%q}`, operation.RequestID)
 		case "get_status":
-			if !bound || operation.Context.ThreadID != threadA {
+			if operation.ChannelID == "" && (!bound || operation.Context.ThreadID != threadA) {
 				io.WriteString(w, `{"outcome":"binding_required"}`)
 				return
 			}
-			acceptedStatus[operation.RequestID] = operation.Context.ThreadID
+			acceptedStatus[operation.RequestID] = route
 			w.WriteHeader(http.StatusAccepted)
-			fmt.Fprintf(w, `{"outcome":"pending","requestId":%q,"retryAfterMs":1}`, operation.RequestID)
+			fmt.Fprintf(w, `{"outcome":"pending","requestId":%q,"retryAfterMs":1,"channelId":%q}`, operation.RequestID, operation.ChannelID)
 		case "read_status_result":
-			if acceptedStatus[operation.RequestID] != operation.Context.ThreadID {
+			if acceptedStatus[operation.RequestID] != route {
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, `{"outcome":"request_not_found"}`)
 				return
 			}
-			fmt.Fprintf(w, `{"outcome":"ok","requestId":%q,"firmwareVersion":"fixture-1","uptimeMs":0}`, operation.RequestID)
+			fmt.Fprintf(w, `{"outcome":"ok","requestId":%q,"firmwareVersion":"fixture-1","uptimeMs":0,"channelId":%q}`, operation.RequestID, operation.ChannelID)
 		default:
 			t.Error("unexpected tool operation")
 		}
@@ -211,8 +230,9 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 			t.Fatalf("outcome=%q, want %q", result.Outcome, want)
 		}
 	}
-	// Opening channels has no mutable local state. Both reads must complete
-	// even while a legacy writer holds its lock.
+	// A legacy client can request status before it opens a channel.
+	assertOutcome(call(status, deviceArg, threadB), "binding_required")
+	// Channel registration proceeds even while a legacy writer holds its own lock.
 	unlock, err := cfg.lock()
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +256,14 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	if channelsOpened[0].ChannelID == channelsOpened[1].ChannelID || call(use, "{}", threadA).ChannelID != channelsOpened[0].ChannelID {
 		t.Fatal("simultaneous A and B must have distinct channels and a repeated A must retain its channel")
 	}
+	// The BOX has no active voice binding. The optional device is inferred
+	// from the calling chat, and the read is forbidden in its neighbor.
+	first := call(status, "{}", threadB)
+	assertOutcome(first, "ok")
+	if first.ChannelID != channelsOpened[1].ChannelID {
+		t.Fatal("response addressed to the wrong channel")
+	}
+	assertOutcome(call(status, fmt.Sprintf(`{"requestId":%q}`, first.RequestID), threadA), "request_not_found")
 	assertOutcome(call(prepare, deviceArg, ""), "context_unverified")
 	assertOutcome(call(status, fmt.Sprintf(`{"deviceId":%q,"threadId":%q}`, device, threadB), threadA), "invalid_arguments")
 	assertOutcome(call(prepare, deviceArg, threadB), "confirmation_pending")
@@ -247,7 +275,7 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	approved = true
 	lock.Unlock()
 	assertOutcome(call(confirm, `{}`, threadA), "ok")
-	assertOutcome(call(status, deviceArg, threadB), "binding_required")
+	assertOutcome(call(status, deviceArg, threadB), "ok")
 	live := call(status, deviceArg, threadA)
 	assertOutcome(live, "ok")
 	if live.FirmwareVersion != "fixture-1" || live.UptimeMS == nil || *live.UptimeMS != 0 {
@@ -263,7 +291,7 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 	assertOutcome(call(status, readArg, threadA), "access_revoked")
 	lock.Lock()
 	defer lock.Unlock()
-	if seen["get_status"] != 3 || seen["read_status_result"] != 4 || seen["bind"] != 2 || seen["cancel_bind"] != 1 {
+	if seen["get_status"] != 5 || seen["read_status_result"] != 7 || seen["bind"] != 2 || seen["cancel_bind"] != 1 {
 		t.Fatalf("unexpected dispatch counts: %+v", seen)
 	}
 }

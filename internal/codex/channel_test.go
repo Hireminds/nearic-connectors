@@ -5,23 +5,12 @@ package codex
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
 )
-
-func TestChannelKeyScopeAndResume(t *testing.T) {
-	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
-	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
-	id := channelKey(key, "alpha", "chat-A")
-	if !threadID.MatchString(id) || id != channelKey(key, "alpha", "chat-A") || id == channelKey(key, "alpha", "chat-B") ||
-		id == channelKey(key, "beta", "chat-A") || id == channelKey(key, "", "chat-A") || id == channelKey(other, "alpha", "chat-A") {
-		t.Fatal("the conversation key must survive restart and separate conversations, namespaces and installations")
-	}
-}
 
 func TestSharedCodexAndDedicatedHostChannels(t *testing.T) {
 	const a = "00000000-0000-4000-8000-000000000001"

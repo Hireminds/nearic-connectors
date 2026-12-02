@@ -2,7 +2,6 @@ name: Spec Kit
 
 on:
   pull_request:
-    branches: [main, 001-common-connector, codex/installable-nearic]
 
 permissions:
   contents: read

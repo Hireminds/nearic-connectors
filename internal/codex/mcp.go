@@ -22,8 +22,38 @@ type rpcRequest struct {
 		ProtocolVersion string
 		Name            string
 		Arguments       map[string]json.RawMessage
-		Meta            struct{ ThreadID string } `json:"_meta"`
+		Meta            hostMetadata `json:"_meta"`
 	}
+}
+
+// A malformed host field denies this call but must still produce an MCP
+// reply so the waiting conversation can see context_unverified.
+type hostMetadata struct {
+	ThreadID, OpenCodeSession string
+	invalid                   bool
+}
+
+func (m *hostMetadata) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		m.invalid = true
+		return nil
+	}
+	for key, raw := range fields {
+		var field *string
+		switch key {
+		case "threadId":
+			field = &m.ThreadID
+		case "ai.opencode/sessionID":
+			field = &m.OpenCodeSession
+		default:
+			continue
+		}
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, field) != nil || *field == "" {
+			m.invalid = true
+		}
+	}
+	return nil
 }
 
 type toolsResult struct {
@@ -79,7 +109,7 @@ var probeChallenge = regexp.MustCompile(`^[0-9a-f]{32}$`)
 func desktopProbe(_ context.Context, call rpcRequest) toolsResult {
 	result := toolsResult{Outcome: "context_unverified", Message: "Codex conversation metadata absent or invalid."}
 	thread := call.Params.Meta.ThreadID
-	if call.Params.Name != probe || len(call.Params.Arguments) > 1 || !threadID.MatchString(thread) {
+	if call.Params.Name != probe || len(call.Params.Arguments) > 1 || call.Params.Meta.invalid || !threadID.MatchString(thread) {
 		return result
 	}
 	if len(call.Params.Arguments) != 0 {

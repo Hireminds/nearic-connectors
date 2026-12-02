@@ -51,7 +51,8 @@ type installationConfig struct {
 	InstallationID   string `json:"installationId"`
 	KeyID            string `json:"keyId"`
 
-	ChannelHostExecutable string `json:"channelHostExecutable,omitempty"`
+	ChannelHostExecutable string      `json:"channelHostExecutable,omitempty"`
+	AgentHosts            []agentHost `json:"agentHosts,omitempty"`
 }
 
 type installation struct {
@@ -292,6 +293,16 @@ func (inst *installation) login(ctx context.Context, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, "Подключение Nearic авторизовано.")
 	return err
+}
+
+// OwnerLogin uses the installation's device authorization flow independently
+// of which agent hosts have been enrolled on this machine.
+func OwnerLogin(ctx context.Context, out io.Writer, directory string) error {
+	inst, err := openInstallation(directory)
+	if err != nil {
+		return err
+	}
+	return inst.login(ctx, out)
 }
 
 func sameScopes(expected, granted string) bool {

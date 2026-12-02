@@ -43,14 +43,23 @@ func (transport *StatusTransport) ReadStatusResult(
 	}
 	var fields map[string]json.RawMessage
 	var operation, id, deviceID string
-	var source BindingSource
 	if json.Unmarshal(body, &fields) != nil ||
 		json.Unmarshal(fields["operation"], &operation) != nil || operation != "read_status_result" ||
 		json.Unmarshal(fields["requestId"], &id) != nil || id != requestID ||
-		json.Unmarshal(fields["deviceId"], &deviceID) != nil || strings.TrimSpace(deviceID) == "" ||
-		json.Unmarshal(fields["context"], &source) != nil || strings.TrimSpace(source.Client) == "" ||
-		strings.TrimSpace(source.InstallationID) == "" || strings.TrimSpace(source.ThreadID) == "" {
+		json.Unmarshal(fields["deviceId"], &deviceID) != nil || strings.TrimSpace(deviceID) == "" {
 		return StatusResult{}, ErrInvalidStatusRequest
+	}
+	if transport.channelID != "" {
+		var channel string
+		if len(fields["context"]) != 0 || json.Unmarshal(fields["channelId"], &channel) != nil || channel != transport.channelID {
+			return StatusResult{}, ErrInvalidStatusRequest
+		}
+	} else {
+		var source BindingSource
+		if len(fields["channelId"]) != 0 || json.Unmarshal(fields["context"], &source) != nil || strings.TrimSpace(source.Client) == "" ||
+			strings.TrimSpace(source.InstallationID) == "" || strings.TrimSpace(source.ThreadID) == "" {
+			return StatusResult{}, ErrInvalidStatusRequest
+		}
 	}
 	request = request.WithContext(ctx)
 	request.Body = io.NopCloser(bytes.NewReader(body))

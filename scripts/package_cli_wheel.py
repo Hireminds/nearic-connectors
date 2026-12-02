@@ -45,6 +45,8 @@ def build_wheel(source, stage, destination, station, tag, version, epoch):
     package = wheel_root / "nearic_cli"
     shutil.copytree(source / "nearic_cli", package)
     shutil.copytree(station, package / "station")
+    share = wheel_root / f"nearic-{version}.data/data/share/nearic/skills"
+    shutil.copytree(stage / "skills/nearic", share / "nearic")
     shutil.copyfile(stage / "VERSION.json", package / "VERSION.json")
     if (stage / "plugins").is_dir():
         marketplace = package / "marketplace"

@@ -2,6 +2,7 @@
 
 import argparse
 from importlib.metadata import version
+import json
 import os
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ class CommandParser(argparse.ArgumentParser):
 
 def parser():
     cli = CommandParser(
-        prog="nearic", description="Подготовка колонки по USB и подключение к Codex.",
+        prog="nearic", description="Подготовка колонки по USB и подключение BOX к разговору.",
         allow_abbrev=False,
     )
     cli.add_argument("--version", action="version", version=version("nearic"))
@@ -41,7 +42,21 @@ def parser():
     label.add_argument("operation", metavar="OPERATION")
     for command in (prepare, label):
         command.add_argument("--pdf", metavar="FILE", help="сохранить этикетку в PDF")
-    commands.add_parser("mcp", help="запустить MCP по stdio для разговора, выбранного хостом")
+    for name, hint in (
+        ("init", "подключить BOX к текущему разговору"),
+        ("ping", "запросить живой статус BOX из текущего разговора"),
+    ):
+        chat = commands.add_parser(name, help=hint, allow_abbrev=False)
+        chat.add_argument("--device", metavar="DEVICE_ID", help="выбрать BOX из предложенного списка")
+    commands.add_parser("mcp", help="запустить Nearic MCP по stdio")
+    claude = commands.add_parser("claude", help="настроить подключение Claude Code")
+    claude.add_subparsers(dest="action", required=True).add_parser(
+        "setup", help="показать настройки PostToolUse для Claude Code на Linux"
+    )
+    owner = commands.add_parser("owner", help="доступ владельца к BOX для коннекторов")
+    owner_actions = owner.add_subparsers(dest="action", required=True)
+    owner_actions.add_parser("login", help="подтвердить вход владельца в Nearic")
+    owner_actions.add_parser("admission", help="показать публичные данные установки")
     connector = commands.add_parser("codex", help="подключить существующий разговор Codex")
     actions = connector.add_subparsers(dest="action", required=True)
     for action, hint in (
@@ -89,21 +104,39 @@ def connector(args, cli):
         print("Откройте существующий разговор и вызовите nearic_check_context. "
               "Этот выпуск плагина поддерживает диагностику.")
         return
+    chat_command = args.command in ("init", "ping", "mcp")
     if sys.platform != "linux":
-        if args.command == "mcp":
-            cli.error("Авторизованный MCP-сервер этого выпуска работает на Linux-хосте подключения.")
+        if args.command == "owner":
+            cli.error("Вход владельца и регистрация коннектора этого выпуска доступны на Linux.")
+        if args.command == "claude":
+            cli.error("Настройка Nearic для Claude Code доступна на Linux.")
+        if chat_command:
+            cli.error("context_unverified: для этого хоста не подтверждён защищённый адаптер. "
+                      "На Mac для диагностики выполните nearic codex desktop.")
         cli.error("Для Codex Desktop на Mac выполните nearic codex desktop. "
                   "Для входа через SSH запустите команду на Linux-хосте.")
     profile = Path(os.environ.get("NEARIC_INSTALL") or Path.home() / ".config/nearic/connector")
     if not profile.is_absolute():
-        cli.error("Укажите абсолютный путь к существующему SSH-профилю в NEARIC_INSTALL.")
-    if not (profile / "installation.json").is_file():
-        cli.error(f"Профиль подключения Codex не настроен в {profile}. "
+        cli.error("Укажите абсолютный путь к существующему профилю коннектора в NEARIC_INSTALL.")
+    binary = str(PACKAGE / "bin/nearic-connector")
+    if args.command == "claude":
+        hook = {"type": "command", "command": binary,
+                "args": ["claude-post-tool", str(profile)], "timeout": 25}
+        print(json.dumps({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}, indent=2))
+        return
+    if not chat_command and not (profile / "installation.json").is_file():
+        cli.error(f"Профиль коннектора Nearic не настроен в {profile}. "
                   "Укажите каталог существующей установки в NEARIC_INSTALL "
                   "или настройте профиль по инструкции выпуска.")
-    binary = str(PACKAGE / "bin/nearic-connector")
-    if args.command == "mcp":
-        command = ["mcp-channel", str(profile)]
+    if args.command == "owner":
+        command = ["owner-login" if args.action == "login" else "admission", str(profile)]
+    elif args.command == "mcp":
+        session_host = "NEARIC_MCP_NAMESPACE" in os.environ or "NEARIC_MCP_SESSION" in os.environ
+        command = ["mcp-channel" if session_host else "mcp-agent", str(profile)]
+    elif args.command in ("init", "ping"):
+        command = ["chat-" + args.command, str(profile)]
+        if args.device is not None:
+            command.append(args.device)
     elif args.action == "resume":
         prompt = args.prompt
         if prompt is None and sys.stdin.isatty():
@@ -127,8 +160,8 @@ def main(argv=None):
         return 0
     if argv[0] == "login":
         cli.error("Для подготовки по USB выполните nearic operator login, "
-                  "для подключения Codex — nearic codex login.")
+                  "для подключения владельца — nearic owner login.")
     args = cli.parse_args(argv)
-    if args.command in ("codex", "mcp"):
+    if args.command in ("codex", "claude", "owner", "mcp", "init", "ping"):
         return connector(args, cli)
     return station(args)

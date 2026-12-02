@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -21,7 +22,7 @@ class DispatchTests(unittest.TestCase):
             with contextlib.redirect_stderr(message), self.assertRaises(SystemExit):
                 cli.main(["login"])
             self.assertIn("nearic operator login", message.getvalue())
-            self.assertIn("nearic codex login", message.getvalue())
+            self.assertIn("nearic owner login", message.getvalue())
             usb.assert_not_called()
             ssh.assert_not_called()
 
@@ -42,6 +43,16 @@ class DispatchTests(unittest.TestCase):
             cli.main(["label", op, "--pdf", "copy.pdf"])
             self.assertEqual(run.call_args.args[1][3:], ["label", op, "--pdf", "copy.pdf"])
 
+    def test_owner_commands_forward_to_agent_independent_native_entrypoints(self):
+        with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
+            (Path(profile) / "installation.json").write_text("{}")
+            with patch.dict(os.environ, NEARIC_INSTALL=profile), patch.object(os, "execv") as run:
+                binary = str(cli.PACKAGE / "bin/nearic-connector")
+                cli.main(["owner", "login"])
+                self.assertEqual(run.call_args.args, (binary, [binary, "owner-login", profile]))
+                cli.main(["owner", "admission"])
+                self.assertEqual(run.call_args.args, (binary, [binary, "admission", profile]))
+
     def test_codex_uses_original_installation_and_separate_arguments(self):
         with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
             (Path(profile) / "installation.json").write_text("{}")
@@ -58,13 +69,58 @@ class DispatchTests(unittest.TestCase):
                         cli.main(["codex", "resume", "thread-id"])
                 self.assertEqual(run.call_count, 2)
 
-    def test_session_host_uses_shared_channel_entrypoint(self):
-        with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
-            (Path(profile) / "installation.json").write_text("{}")
-            with patch.dict(os.environ, NEARIC_INSTALL=profile), patch.object(os, "execv") as run:
-                cli.main(["mcp"])
-                binary = str(cli.PACKAGE / "bin/nearic-connector")
-                run.assert_called_once_with(binary, [binary, "mcp-channel", profile])
+    def test_mcp_chooses_host_mode_even_when_session_configuration_is_incomplete(self):
+        binary = str(cli.PACKAGE / "bin/nearic-connector")
+        for settings, entry in [
+            ({}, "mcp-agent"),
+            ({"NEARIC_MCP_NAMESPACE": "workspace", "NEARIC_MCP_SESSION": "chat-a"}, "mcp-channel"),
+            ({"NEARIC_MCP_SESSION": ""}, "mcp-channel"),
+            ({"NEARIC_MCP_NAMESPACE": "workspace"}, "mcp-channel"),
+        ]:
+            with self.subTest(settings=settings), patch.object(cli.sys, "platform", "linux"):
+                with patch.dict(os.environ, {"NEARIC_INSTALL": "/profile", **settings}, clear=True):
+                    with patch.object(os, "execv") as run:
+                        cli.main(["mcp"])
+                        run.assert_called_once_with(binary, [binary, entry, "/profile"])
+
+    def test_chat_is_forwarded_from_current_host_environment(self):
+        profile = "/private profile"
+        device = "c7e98c42-f128-47b7-ace9-1021a05544d2"
+        binary = str(cli.PACKAGE / "bin/nearic-connector")
+        with patch.object(cli.sys, "platform", "linux"), patch.dict(os.environ, NEARIC_INSTALL=profile):
+            with patch.object(os, "execv") as run:
+                for command in ("init", "ping"):
+                    cli.main([command])
+                    self.assertEqual(run.call_args.args, (binary, [binary, "chat-" + command, profile]))
+                    cli.main([command, "--device", device])
+                    self.assertEqual(run.call_args.args[1], [binary, "chat-" + command, profile, device])
+
+    def test_chat_has_no_manual_context_argument(self):
+        for args in (["init", "thread-a"], ["ping", "--thread", "thread-b"], ["init", "--d", "box"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(os, "execv") as run, self.assertRaises(SystemExit):
+                    cli.main(args)
+                run.assert_not_called()
+
+    def test_mac_fails_closed_for_chat_commands(self):
+        for command in ("init", "ping", "mcp"):
+            message = io.StringIO()
+            with patch.object(cli.sys, "platform", "darwin"), contextlib.redirect_stderr(message):
+                with patch.object(os, "execv") as run, self.assertRaises(SystemExit):
+                    cli.main([command])
+                self.assertIn("context_unverified", message.getvalue())
+                run.assert_not_called()
+
+    def test_claude_setup_prints_direct_hook_for_installed_native_binary(self):
+        output = io.StringIO()
+        with patch.object(cli.sys, "platform", "linux"), patch.dict(os.environ, NEARIC_INSTALL="/private profile"):
+            with contextlib.redirect_stdout(output):
+                cli.main(["claude", "setup"])
+        hook = json.loads(output.getvalue())["hooks"]["PostToolUse"][0]
+        self.assertEqual(hook["matcher"], "Bash")
+        self.assertEqual(hook["hooks"], [{"type": "command", "timeout": 25,
+                                         "command": str(cli.PACKAGE / "bin/nearic-connector"),
+                                         "args": ["claude-post-tool", "/private profile"]}])
 
     def test_desktop_shows_installed_marketplace_and_supported_mode(self):
         target = io.StringIO()

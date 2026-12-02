@@ -110,7 +110,7 @@ func TestStatusTransportRejectsUncorrelatedOrMalformedResults(t *testing.T) {
 	}
 	for name, payload := range tests {
 		t.Run(name, func(t *testing.T) {
-			result, err := decodeStatusResponse([]byte(payload), "req-1", http.StatusOK)
+			result, err := decodeStatusResponse([]byte(payload), "req-1", "", http.StatusOK)
 			if !errors.Is(err, ErrInvalidStatusResponse) || result != (StatusResult{}) {
 				t.Fatalf("decodeStatusResponse = %+v, %v; want an invalid-response error", result, err)
 			}
@@ -238,4 +238,25 @@ func testStatusRequest(t *testing.T, ctx context.Context, endpoint string) *http
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer fixture-grant")
 	return request
+}
+
+func TestChannelStatusCorrelatesEveryAcceptedResult(t *testing.T) {
+	const channel = "00000000-0000-4000-8000-000000000001"
+	const other = "00000000-0000-4000-8000-000000000002"
+	for _, id := range []string{"", other, channel} {
+		for _, payload := range []string{
+			`{"outcome":"pending","requestId":"req","retryAfterMs":1,"channelId":%q}`,
+			`{"outcome":"ok","requestId":"req","firmwareVersion":"1","uptimeMs":0,"channelId":%q}`,
+			`{"outcome":"no_fresh_response","requestId":"req","channelId":%q}`,
+		} {
+			got, err := decodeStatusResponse([]byte(fmt.Sprintf(payload, id)), "req", channel, http.StatusOK)
+			if id == channel {
+				if err != nil || got.ChannelID != channel {
+					t.Fatalf("lost channel: %+v, %v", got, err)
+				}
+			} else if !errors.Is(err, ErrInvalidStatusResponse) {
+				t.Fatalf("accepted unrelated channel %q: %+v", id, got)
+			}
+		}
+	}
 }

@@ -5,12 +5,8 @@ package codex
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -30,9 +26,9 @@ type boundClient struct {
 }
 
 func (inst *installation) executeOperation(parent context.Context, call verifiedOperation, loginHint string) toolsResult {
-	// Existing binding operations mutate local intent files. Opening a channel
-	// only reads the installed key and atomically saved grant.
-	if call.name != use {
+	// Only legacy intent writers need the installation lock. Channel calls
+	// commit independently and never hold it while waiting for a BOX.
+	if call.name != use && call.name != status {
 		unlock, err := inst.lock()
 		if err != nil {
 			return toolsResult{Outcome: "installation_busy"}
@@ -57,56 +53,32 @@ func (inst *installation) executeOperation(parent context.Context, call verified
 	}
 	ctx, cancelCall := context.WithTimeout(parent, 15*time.Second)
 	defer cancelCall()
-	switch call.name {
-	case use:
-		result, err := core.UseChannel(ctx, session.http, channelKey(key, call.namespace, call.thread), call.args["deviceId"],
-			func(ctx context.Context, path string, body []byte) (*http.Request, error) {
-				return inst.signed(ctx, path, body, key, access.Token)
-			})
-		if err != nil {
-			return toolsResult{Outcome: exchangeFailure(ctx, err)}
-		}
-		return toolsResult{Outcome: result.Outcome, ChannelID: result.ChannelID, Device: result.Device, Devices: result.Devices}
-	case status:
-		return session.status(ctx, call.args["deviceId"], call.args["requestId"])
-	default:
-		return session.binding(ctx, call.name, call.args)
+	if call.name == use || call.name == status {
+		return session.channelOperation(ctx, call)
 	}
-}
-
-// The existing installation identity scopes an opaque, deterministic UUIDv8.
-// Empty namespace is reserved for the native Codex per-call conversation ID.
-func channelKey(key ed25519.PrivateKey, namespace, conversation string) string {
-	mac := hmac.New(sha256.New, key.Seed())
-	// JSON array boundaries keep host and conversation identifiers unambiguous.
-	json.NewEncoder(mac).Encode([]string{"nearic-channel-v1", namespace, conversation})
-	sum := mac.Sum(nil)[:16]
-	sum[6] = sum[6]&0x0f | 0x80
-	sum[8] = sum[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:])
-}
-
-func newRequestID() string {
-	var random [16]byte
-	_, _ = rand.Read(random[:])
-	random[6] = (random[6] & 0x0f) | 0x40
-	random[8] = (random[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", random[:4], random[4:6], random[6:8], random[8:10], random[10:])
+	return session.binding(ctx, call.name, call.args)
 }
 
 func (session *boundClient) request(ctx context.Context, body []byte) (*http.Request, error) {
 	return session.signed(ctx, session.OperationPath, body, session.key, session.access.Token)
 }
 
-func (session *boundClient) status(ctx context.Context, deviceID, readID string) toolsResult {
+func (session *boundClient) status(ctx context.Context, deviceID, channelID, readID string) toolsResult {
 	transport := core.NewStatusTransport(session.http)
+	var source *core.BindingSource
+	if channelID == "" {
+		source = &session.source
+	} else {
+		transport = core.NewChannelStatusTransport(session.http, channelID)
+	}
 	makeRequest := func(ctx context.Context, operation, id string) (*http.Request, error) {
 		body, err := json.Marshal(struct {
-			Operation string             `json:"operation"`
-			RequestID string             `json:"requestId"`
-			DeviceID  string             `json:"deviceId"`
-			Source    core.BindingSource `json:"context"`
-		}{operation, id, deviceID, session.source})
+			Operation string              `json:"operation"`
+			RequestID string              `json:"requestId"`
+			DeviceID  string              `json:"deviceId"`
+			ChannelID string              `json:"channelId,omitempty"`
+			Source    *core.BindingSource `json:"context,omitempty"`
+		}{operation, id, deviceID, channelID, source})
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +92,7 @@ func (session *boundClient) status(ctx context.Context, deviceID, readID string)
 	var err error
 	id := readID
 	if id == "" {
-		id = newRequestID()
+		id = core.NewOperationID()
 		request, buildErr := makeRequest(ctx, "get_status", id)
 		if buildErr != nil {
 			return toolsResult{Outcome: "installation_unavailable"}
@@ -139,7 +111,7 @@ func (session *boundClient) status(ctx context.Context, deviceID, readID string)
 	if err != nil {
 		return toolsResult{Outcome: exchangeFailure(ctx, err), RequestID: id}
 	}
-	response := toolsResult{Outcome: string(result.Outcome)}
+	response := toolsResult{Outcome: string(result.Outcome), ChannelID: result.ChannelID}
 	if result.RequestID != "" && result.Outcome != core.StatusAccessRevoked && result.Outcome != core.StatusContextUnverified {
 		response.RequestID = id
 	}
@@ -180,7 +152,7 @@ func (session *boundClient) binding(ctx context.Context, action string, args map
 		selection := core.BindingSelection{DeviceID: args["deviceId"], ExpectedBindingID: args["expectedBindingId"]}
 		if state.PrepareID == "" || !time.Now().Before(state.ExpiresAt) {
 			state = intentState{
-				GrantID: session.access.ID, PrepareID: newRequestID(), ConfirmID: newRequestID(), CancelID: newRequestID(),
+				GrantID: session.access.ID, PrepareID: core.NewOperationID(), ConfirmID: core.NewOperationID(), CancelID: core.NewOperationID(),
 				Selection: selection, ExpiresAt: time.Now().Add(5 * time.Minute),
 			}
 			if err := session.writeJSON(filename, state); err != nil {
