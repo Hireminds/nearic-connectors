@@ -137,7 +137,7 @@ nearic claude setup
 ```bash
 nearic --version
 nearic codex check
-nearic codex login
+nearic owner login
 nearic codex resume "$CODEX_THREAD" 'Начни привязку выбранного BOX с указанным ID.'
 ```
 
@@ -171,6 +171,20 @@ Codex Desktop, выполните выведенную команду `codex plu
 получены ли метаданные. До проверки защищённого запуска ответ остаётся
 `context_unverified`. В этом профиле не размещайте операторские ключи.
 [Установка локального плагина](https://developers.openai.com/plugins/build/plugins#install-a-local-plugin-manually)
+
+### Работа из Desktop на доверенном Linux-хосте
+
+В Codex Desktop откройте существующий разговор на подключённом SSH-хосте.
+Для штатного запуска администратор регистрирует `nearic mcp` в профиле
+Codex на этом хосте и допускает в `agentHosts` фактический нативный
+App Server и каталог его профиля. Инструменты агента должны иметь доступ
+к вызовам MCP в этом разговоре, а ключ, разрешение и конфигурация Nearic
+остаются внутри защищённой установки.
+
+Поле `codexExecutable` используется защищённым запуском `nearic codex resume`.
+Для штатного App Server отдельно настройте [допуск хоста](#допуск-хоста)
+с учётом его исполняемого файла и фактического `CODEX_HOME`.
+[Подключение SSH в Codex Desktop](https://learn.chatgpt.com/docs/remote-connections)
 
 
 ## Переход и удаление
