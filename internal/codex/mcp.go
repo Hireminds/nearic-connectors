@@ -49,7 +49,7 @@ func (m *hostMetadata) UnmarshalJSON(data []byte) error {
 		default:
 			continue
 		}
-		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, field) != nil || *field == "" {
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, field) != nil {
 			m.invalid = true
 		}
 	}

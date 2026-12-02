@@ -49,6 +49,18 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 		if err := guardParent(inst.ChannelHostExecutable, in, out); err != nil {
 			return err
 		}
+		// A shared host providing per-call metadata cannot also select a
+		// self-asserted dedicated target via its model shell environment.
+		dedicated, err := os.Stat(inst.ChannelHostExecutable)
+		if err != nil {
+			return errUnverified
+		}
+		for _, host := range inst.AgentHosts {
+			native, err := os.Stat(host.Executable)
+			if err == nil && os.SameFile(dedicated, native) {
+				return errUnverified
+			}
+		}
 		return serveSessionChannel(ctx, in, out, version, os.Getenv("NEARIC_MCP_NAMESPACE"), os.Getenv("NEARIC_MCP_SESSION"),
 			func(ctx context.Context, call verifiedOperation) toolsResult {
 				return inst.executeOperation(ctx, call, "Run nearic owner login in the installation owner's terminal.")

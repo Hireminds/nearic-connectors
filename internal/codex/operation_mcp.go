@@ -85,12 +85,15 @@ func statusTool() tool {
 func serveSessionChannel(ctx context.Context, in io.Reader, out io.Writer, version, namespace, session string,
 	execute func(context.Context, verifiedOperation) toolsResult,
 ) error {
-	if strings.TrimSpace(namespace) == "" || strings.TrimSpace(session) == "" || len(namespace) > 256 || len(session) > 4096 {
+	if strings.TrimSpace(namespace) == "" || strings.ContainsRune(namespace, 0) || strings.TrimSpace(session) == "" || len(namespace) > 256 || len(session) > 4096 {
 		return errors.New("provide a host namespace and a persistent session reference for this MCP process")
 	}
 	return serve(ctx, in, out, version, []tool{channelTool(), statusTool()}, func(ctx context.Context, call rpcRequest) toolsResult {
 		if call.Params.Name != use && call.Params.Name != status {
 			return toolsResult{Outcome: "invalid_arguments"}
+		}
+		if call.Params.Meta.invalid {
+			return toolsResult{Outcome: "context_unverified"}
 		}
 		if id := call.Params.Meta.ThreadID; id != "" && id != session {
 			return toolsResult{Outcome: "context_unverified"}

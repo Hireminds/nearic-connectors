@@ -83,7 +83,7 @@ func (transport *StatusTransport) WaitStatus(
 	ctx context.Context, pending StatusResult, prepareRead StatusReadRequest,
 ) (StatusResult, error) {
 	if transport == nil || transport.client == nil || pending.Outcome != StatusPending ||
-		pending.RequestID == "" || prepareRead == nil {
+		pending.RequestID == "" || pending.ChannelID != transport.channelID || prepareRead == nil {
 		return StatusResult{}, ErrInvalidStatusRequest
 	}
 

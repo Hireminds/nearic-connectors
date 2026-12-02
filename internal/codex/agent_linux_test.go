@@ -14,7 +14,49 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Hireminds/nearic-connectors/internal/core"
 )
+
+func TestSameAddressInDistinctNativeAndDedicatedProfiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx := context.Background()
+	db, err := core.OpenRoutes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id := "00000000-0000-4000-8000-000000000001"
+	var scopes []string
+	for _, host := range []agentHost{
+		{Platform: "codex"}, {Platform: "codex", ProfileDirectory: "/profiles/a"}, {Platform: "codex", ProfileDirectory: "/profiles/b"},
+		{Platform: "claude", Profile: "work", ProfileDirectory: "/profiles/a"}, {Platform: "claude", Profile: "work", ProfileDirectory: "/profiles/b"},
+		{Platform: "opencode", Profile: "http://127.0.0.1:4001"}, {Platform: "opencode", Profile: "http://127.0.0.1:4002"},
+	} {
+		scopes = append(scopes, host.namespace())
+	}
+	if scopes[0] != "" {
+		t.Fatal("default Codex namespace changed")
+	}
+	scopes = append(scopes, "claude:/profiles/a", "codex:/profiles/a", "opencode:http://127.0.0.1:4001")
+	keys := map[string]bool{}
+	for _, scope := range scopes {
+		a := core.RouteAddress{Origin: "https://example.invalid", Installation: "test", Fingerprint: "fixture", Namespace: scope, Native: id}
+		key, err := a.Key(ctx, db, true)
+		if err != nil || keys[key] {
+			t.Fatalf("alias for %q: %s, %v", scope, key, err)
+		}
+		keys[key] = true
+		again, err := a.Key(ctx, db, false)
+		if err != nil || again != key {
+			t.Fatalf("lost %q", scope)
+		}
+	}
+	if err := serveSessionChannel(ctx, nil, io.Discard, "test", scopes[1], id, nil); err == nil {
+		t.Fatal("dedicated source admitted native namespace")
+	}
+}
 
 func TestAgentChecksEnrolledListener(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -81,6 +123,15 @@ func TestNativeHostFixture(t *testing.T) {
 	}
 	config := installationConfig{Origin: "https://example.invalid", DeviceCodePath: "/device", TokenPath: "/token", RegistrationPath: "/register", OperationPath: "/operations", OwnerIntentPath: "/verify/{intentId}", ClientID: "fixture", Scope: "nearic:connector", InstallationID: "fixture", KeyID: "fixture"}
 	config.AgentHosts = []agentHost{{Platform: "codex", Executable: exe, ProfileDirectory: dir}}
+	alternate := t.TempDir()
+	sameExecutable, _ := os.Stat(exe)
+	enrolled := &installation{installationConfig: installationConfig{AgentHosts: []agentHost{
+		{Platform: "codex", Executable: exe, ProfileDirectory: alternate}, config.AgentHosts[0],
+	}}}
+	host, ok := enrolled.agentForExecutable(os.Getpid(), sameExecutable)
+	if !ok || host.ProfileDirectory != dir {
+		t.Fatal("same executable matched another profile")
+	}
 	data, _ := json.Marshal(config)
 	if err := os.WriteFile(filepath.Join(dir, "installation.json"), data, 0600); err != nil {
 		t.Fatal(err)

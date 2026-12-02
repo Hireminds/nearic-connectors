@@ -65,9 +65,11 @@ func (inst *installation) agentForExecutable(pid int, parent os.FileInfo) (agent
 			if host.Profile != "" {
 				return agentHost{}, false
 			}
-			if !matchesProfile(pid, host.ProfileDirectory, "CODEX_HOME", ".codex") {
+			profile, ok := verifiedProfile(pid, host.ProfileDirectory, "CODEX_HOME", ".codex")
+			if !ok {
 				continue
 			}
+			host.ProfileDirectory = profile
 		case "opencode", "claude":
 			if len(host.Profile) > 240 || host.Profile == "" || strings.TrimSpace(host.Profile) != host.Profile ||
 				strings.IndexFunc(host.Profile, func(r rune) bool { return r < ' ' || r == 127 }) >= 0 {
@@ -81,9 +83,11 @@ func (inst *installation) agentForExecutable(pid int, parent os.FileInfo) (agent
 				if host.ProfileDirectory == "" && host.Profile != "default" {
 					continue
 				}
-				if !matchesProfile(pid, host.ProfileDirectory, "CLAUDE_CONFIG_DIR", ".claude") {
+				profile, ok := verifiedProfile(pid, host.ProfileDirectory, "CLAUDE_CONFIG_DIR", ".claude")
+				if !ok {
 					continue
 				}
+				host.ProfileDirectory = profile
 			}
 		default:
 			return agentHost{}, false
@@ -98,10 +102,10 @@ func (inst *installation) agentForExecutable(pid int, parent os.FileInfo) (agent
 
 // Read only the two non-secret fields needed to identify the actual parent's
 // profile. No value from the calling agent shell participates in this decision.
-func matchesProfile(pid int, enrolled, variable, defaultDir string) bool {
+func verifiedProfile(pid int, enrolled, variable, defaultDir string) (string, bool) {
 	f, err := os.Open(fmt.Sprintf("/proc/%d/environ", pid))
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer f.Close()
 	var home, profile string
@@ -118,33 +122,43 @@ func matchesProfile(pid int, enrolled, variable, defaultDir string) bool {
 		}
 		if err != nil {
 			if err != io.EOF {
-				return false
+				return "", false
 			}
 			break
 		}
 	}
+	owner, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+	if err != nil || !filepath.IsAbs(owner.HomeDir) {
+		return "", false
+	}
+	standard := filepath.Join(owner.HomeDir, defaultDir)
 	if enrolled == "" {
-		owner, err := user.LookupId(strconv.Itoa(os.Geteuid()))
-		if err != nil || !filepath.IsAbs(owner.HomeDir) {
-			return false
-		}
-		enrolled = filepath.Join(owner.HomeDir, defaultDir)
+		enrolled = standard
 	}
 	if profile == "" {
 		if !filepath.IsAbs(home) {
-			return false
+			return "", false
 		}
 		profile = filepath.Join(home, defaultDir)
 	}
 	if !filepath.IsAbs(enrolled) || !filepath.IsAbs(profile) {
-		return false
+		return "", false
 	}
 	want, err := os.Stat(enrolled)
 	if err != nil || !want.IsDir() {
-		return false
+		return "", false
 	}
 	actual, err := os.Stat(profile)
-	return err == nil && os.SameFile(want, actual)
+	if err != nil || !os.SameFile(want, actual) {
+		return "", false
+	}
+	if variable == "CODEX_HOME" {
+		if standardDir, err := os.Stat(standard); err == nil && os.SameFile(standardDir, actual) {
+			return "", true
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(enrolled)
+	return canonical, err == nil
 }
 
 // A local OpenCode address includes the listening server. Several processes

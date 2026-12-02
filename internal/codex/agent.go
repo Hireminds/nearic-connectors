@@ -21,10 +21,16 @@ type agentHost struct {
 }
 
 func (host agentHost) namespace() string {
-	if host.Platform == "codex" {
+	if host.Platform == "codex" && host.ProfileDirectory == "" {
 		return ""
 	}
-	return host.Platform + ":" + host.Profile
+	scope := host.ProfileDirectory
+	if host.Platform == "opencode" {
+		scope = host.Profile
+	}
+	// Dedicated stdio namespaces arrive via an exec environment, which cannot
+	// contain NUL. Retain every existing name and distinguish native addresses.
+	return host.Platform + "\x00" + scope
 }
 
 var openCodeID = regexp.MustCompile(`^ses_[a-zA-Z0-9_-]{1,128}$`)

@@ -61,6 +61,9 @@ func NewStatusTransport(client *http.Client) *StatusTransport {
 // NewChannelStatusTransport correlates successful and accepted responses with
 // both the signed channel and request. Early rejections may omit both.
 func NewChannelStatusTransport(client *http.Client, channelID string) *StatusTransport {
+	if !channelUUID.MatchString(channelID) {
+		return nil
+	}
 	return &StatusTransport{client: newConnectorHTTPClient(client), channelID: channelID}
 }
 
@@ -68,7 +71,6 @@ func NewChannelStatusTransport(client *http.Client, channelID string) *StatusTra
 // supplies the endpoint and authorization using the connector's trust boundary.
 func (transport *StatusTransport) DoStatus(request *http.Request, requestID string) (StatusResult, error) {
 	if transport == nil || transport.client == nil || requestID == "" ||
-		(transport.channelID != "" && !channelUUID.MatchString(transport.channelID)) ||
 		request == nil || request.Method != http.MethodPost || !validHTTPSURL(request.URL) {
 		return StatusResult{}, ErrInvalidStatusRequest
 	}

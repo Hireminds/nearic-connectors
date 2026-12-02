@@ -295,3 +295,41 @@ func TestVerifiedHostOperationsOverStdioAndHTTPS(t *testing.T) {
 		t.Fatalf("unexpected dispatch counts: %+v", seen)
 	}
 }
+
+func TestPingChoosesBetweenThisChatsBoxes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx := context.Background()
+	inst := &installation{installationConfig: installationConfig{Origin: "https://fixture.invalid", InstallationID: "local"}}
+	session := &boundClient{installation: inst, access: grant{ID: "owner", Fingerprint: "key"}}
+	call := verifiedOperation{name: status, namespace: "client", thread: "A", args: map[string]string{}}
+	missing := session.channelOperation(ctx, call)
+	if missing.Outcome != "channel_required" {
+		t.Fatalf("ping before use: %+v", missing)
+	}
+	db, err := core.OpenRoutes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := core.RouteAddress{Origin: inst.Origin, Installation: inst.InstallationID, Fingerprint: "key", Namespace: "client", Native: "A"}
+	key, err := a.Key(ctx, db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Workshop", "Office"} {
+		box := core.ChannelDevice{ID: core.NewOperationID(), Name: name}
+		response := core.ChannelResult{Outcome: "connected", ChannelID: core.NewOperationID(), Device: &box}
+		if err := core.RememberChannel(ctx, db, key, "owner", response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := session.channelOperation(ctx, call)
+	if result.Outcome != "selection_required" || len(result.Devices) != 2 || result.Devices[0].Name != "Office" {
+		t.Fatalf("selection: %+v", result)
+	}
+	call.thread = "B"
+	if result = session.channelOperation(ctx, call); result.Outcome != "channel_required" || len(result.Devices) != 0 {
+		t.Fatalf("another chat saw A's devices: %+v", result)
+	}
+}

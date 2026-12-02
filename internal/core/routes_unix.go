@@ -125,6 +125,9 @@ func (a RouteAddress) Key(ctx context.Context, db *sql.DB, create bool) (string,
 }
 
 func RememberChannel(ctx context.Context, db *sql.DB, key, grantID string, result ChannelResult) error {
+	if result.Outcome != "connected" || !channelUUID.MatchString(result.ChannelID) || result.Device == nil || !result.Device.valid() {
+		return ErrInvalidChannelResponse
+	}
 	// A second response may refresh a name but cannot move an established route.
 	written, err := db.ExecContext(ctx, `INSERT INTO channels(channel_key, grant_id, device_id, channel_id, device_name)
 		VALUES (?, ?, ?, ?, ?)

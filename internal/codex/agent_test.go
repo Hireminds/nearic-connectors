@@ -17,7 +17,7 @@ func TestAgentMCPUsesEnrolledPlatformAndPerCallAddress(t *testing.T) {
 		field, a, b, namespace string
 	}{
 		{agentHost{Platform: "codex"}, "threadId", a, b, ""},
-		{agentHost{Platform: "opencode", Profile: "server-a"}, "ai.opencode/sessionID", "ses_first", "ses_second", "opencode:server-a"},
+		{agentHost{Platform: "opencode", Profile: "server-a"}, "ai.opencode/sessionID", "ses_first", "ses_second", "opencode\x00server-a"},
 	} {
 		var input, output bytes.Buffer
 		for i, v := range []struct{ name, meta, args string }{
@@ -99,7 +99,7 @@ func TestClaudeUsesExactCompletedShellCall(t *testing.T) {
 	} {
 		event, _ := json.Marshal(map[string]any{"hook_event_name": "PostToolUse", "session_id": tc.session, "tool_name": "Bash", "tool_use_id": tc.toolID,
 			"tool_input": map[string]any{"command": tc.cmd}, "tool_response": map[string]any{"stdout": tc.proof}})
-		host := agentHost{Platform: "claude", Profile: "work"}
+		host := agentHost{Platform: "claude", Profile: "work", ProfileDirectory: "/profile/work"}
 		if !tc.trusted {
 			host = agentHost{}
 		}
@@ -107,7 +107,7 @@ func TestClaudeUsesExactCompletedShellCall(t *testing.T) {
 		called := false
 		err := claudeCompletion(context.Background(), bytes.NewReader(event), &out, host, func(_ context.Context, op verifiedOperation) toolsResult {
 			called = true
-			if op.thread != thread || op.namespace != "claude:work" || op.name != status || op.args["deviceId"] != device || op.legacyStatus {
+			if op.thread != thread || op.namespace != "claude\x00/profile/work" || op.name != status || op.args["deviceId"] != device || op.legacyStatus {
 				t.Fatalf("%+v", op)
 			}
 			return toolsResult{Outcome: "connected"}
