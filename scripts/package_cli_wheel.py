@@ -11,10 +11,12 @@ import sys
 from urllib.request import urlopen
 
 
+# The Mac wheels contain Python and Marketplace data. Native dependencies
+# are resolved for the target OS when the wheel is installed.
 PLATFORMS = {
     ("linux", "amd64"): "linux_x86_64",
-    ("darwin", "arm64"): "macosx_15_0_arm64",
-    ("darwin", "amd64"): "macosx_15_0_x86_64",
+    ("darwin", "arm64"): "macosx_14_0_arm64",
+    ("darwin", "amd64"): "macosx_14_0_x86_64",
 }
 STATION_FILES = (
     "scripts/nearic-station.py",

@@ -100,6 +100,21 @@ jobs:
           test "$version" = "$(jq -r .version "$(dirname "$probe")/VERSION.json")"
           test "$(jq -r .revision "$(dirname "$probe")/VERSION.json")" = "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
 
+      - name: Resolve USB dependencies for macOS Sonoma
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          for architecture in arm64 x86_64; do
+            case "$architecture" in
+              arm64) target=aarch64-apple-darwin ;;
+              x86_64) target=x86_64-apple-darwin ;;
+            esac
+            uv pip install --python-version 3.12 --python-platform "$target" \
+              --target "$RUNNER_TEMP/nearic-sonoma-$architecture" \
+              "$RUNNER_TEMP"/nearic-first/*-macosx_14_0_"$architecture".whl
+          done
+
       - name: Install the user CLI on Linux
         run: sh tests/fixtures/installed-cli.sh "$RUNNER_TEMP"/nearic-first/*-linux_x86_64.whl
 
@@ -150,7 +165,7 @@ jobs:
           npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
           native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
           test -x "$native"
-          sh tests/fixtures/installed-cli.sh ./*-macosx_15_0_"$(uname -m)".whl "$native"
+          sh tests/fixtures/installed-cli.sh ./*-macosx_14_0_"$(uname -m)".whl "$native"
 
   desktop-app:
     name: Downloaded Desktop bundle OAuth
