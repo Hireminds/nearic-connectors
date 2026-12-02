@@ -72,6 +72,16 @@ subprocess.run(
     env={**os.environ, "NEARIC_UNIFIED_CLI": "1"},
     check=True,
 )
+refused = subprocess.run(
+    ["nearic", "operator", "reset"],
+    env={
+        **os.environ,
+        "NEARIC_STATION_ORIGIN": "https://nearic.invalid",
+        "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+    },
+    capture_output=True, text=True, timeout=10,
+)
+assert refused.returncode != 0 and "nearic operator login" in refused.stderr
 station = run_path(str(station_path))
 station_port = station["station_port"]
 box = SimpleNamespace(device="/dev/cu.usbmodem-fixture", vid=0x303A, pid=0x1001)
