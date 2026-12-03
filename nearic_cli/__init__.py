@@ -1,0 +1,1 @@
+"""Installed Nearic command."""
