@@ -50,6 +50,8 @@ type installationConfig struct {
 	Scope            string `json:"scope"`
 	InstallationID   string `json:"installationId"`
 	KeyID            string `json:"keyId"`
+
+	ChannelHostExecutable string `json:"channelHostExecutable,omitempty"`
 }
 
 type installation struct {

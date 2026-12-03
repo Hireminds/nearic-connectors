@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+
+	"github.com/Hireminds/nearic-connectors/internal/core"
 )
 
 var threadID = regexp.MustCompile(`^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
@@ -25,16 +27,20 @@ type rpcRequest struct {
 }
 
 type toolsResult struct {
-	Outcome         string  `json:"outcome"`
-	Message         string  `json:"message,omitempty"`
-	RequestID       string  `json:"requestId,omitempty"`
-	BindingID       string  `json:"bindingId,omitempty"`
-	FirmwareVersion string  `json:"firmwareVersion,omitempty"`
-	UptimeMS        *uint64 `json:"uptimeMs,omitempty"`
-	ContextDigest   string  `json:"contextDigest,omitempty"`
+	ChannelID       string               `json:"channelId,omitempty"`
+	Device          *core.ChannelDevice  `json:"device,omitempty"`
+	Devices         []core.ChannelDevice `json:"devices,omitempty"`
+	Outcome         string               `json:"outcome"`
+	Message         string               `json:"message,omitempty"`
+	RequestID       string               `json:"requestId,omitempty"`
+	BindingID       string               `json:"bindingId,omitempty"`
+	FirmwareVersion string               `json:"firmwareVersion,omitempty"`
+	UptimeMS        *uint64              `json:"uptimeMs,omitempty"`
+	ContextDigest   string               `json:"contextDigest,omitempty"`
 }
 
 const (
+	use     = "nearic_use"
 	probe   = "nearic_check_context"
 	prepare = "nearic_prepare_bind"
 	confirm = "nearic_confirm_bind"
@@ -121,7 +127,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 			}
 			reply["result"] = map[string]any{
 				"content": []map[string]string{{"type": "text", "text": string(payload)}},
-				"isError": result.Outcome != "ok" && result.Outcome != "confirmation_pending",
+				"isError": !successfulOutcome(result.Outcome),
 			}
 		default:
 			reply["error"] = map[string]any{"code": -32601, "message": "Method not found"}
@@ -131,4 +137,13 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 		}
 	}
 	return scanner.Err()
+}
+
+func successfulOutcome(outcome string) bool {
+	switch outcome {
+	case "ok", "confirmation_pending", "connected", "selection_required", "no_devices":
+		return true
+	default:
+		return false
+	}
 }

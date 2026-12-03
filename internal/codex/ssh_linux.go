@@ -25,7 +25,7 @@ const (
 // have no command or IPC endpoint that accepts a conversation ID for signing.
 func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version string, args []string) error {
 	switch args[0] {
-	case "mcp-ssh", "admission", "check", "login":
+	case "mcp-channel", "mcp-ssh", "admission", "check", "login":
 		if len(args) != 2 {
 			return errInstallation
 		}
@@ -42,6 +42,17 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 		return err
 	}
 	switch args[0] {
+	case "mcp-channel":
+		if inst.ChannelHostExecutable == "" || !filepath.IsAbs(inst.ChannelHostExecutable) {
+			return errors.New("configure channelHostExecutable for the session-scoped MCP host")
+		}
+		if err := guardParent(inst.ChannelHostExecutable, in, out); err != nil {
+			return err
+		}
+		return serveSessionChannel(ctx, in, out, version, os.Getenv("NEARIC_MCP_NAMESPACE"), os.Getenv("NEARIC_MCP_SESSION"),
+			func(ctx context.Context, call verifiedOperation) toolsResult {
+				return inst.executeOperation(ctx, call, "Run nearic codex login from the installation owner's terminal.")
+			})
 	case "mcp-ssh":
 		return serveOperations(ctx, in, out, version, inst.guardChild, func(ctx context.Context, call verifiedOperation) toolsResult {
 			return inst.executeOperation(ctx, call, "Run nearic login in the SSH terminal.")
@@ -60,6 +71,10 @@ func RunSSH(ctx context.Context, in io.Reader, out, stderr io.Writer, version st
 }
 
 func (inst *installation) guardChild(in io.Reader, out io.Writer) error {
+	return guardParent(inst.CodexExecutable, in, out)
+}
+
+func guardParent(executable string, in io.Reader, out io.Writer) error {
 	if in != os.Stdin || out != os.Stdout {
 		return errUnverified
 	}
@@ -74,8 +89,8 @@ func (inst *installation) guardChild(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return errUnverified
 	}
-	codex, err := os.Stat(inst.CodexExecutable)
-	if err != nil || !os.SameFile(codex, parent) {
+	host, err := os.Stat(executable)
+	if err != nil || !os.SameFile(host, parent) {
 		return errUnverified
 	}
 	stdio, err := os.Stdin.Stat()
@@ -155,7 +170,7 @@ func (inst *installation) launch(ctx context.Context, operation string, userArgs
 	configOverrides = append(configOverrides, "-c", `web_search="disabled"`)
 	// These tools already enforce the Nearic service authorization. A separate
 	// Codex prompt cannot substitute for the browser owner's binding approval.
-	approvedTools := `tools={nearic_status={approval_mode="approve"},nearic_prepare_bind={approval_mode="approve"},nearic_confirm_bind={approval_mode="approve"},nearic_cancel_bind={approval_mode="approve"}}`
+	approvedTools := `tools={nearic_use={approval_mode="approve"},nearic_status={approval_mode="approve"},nearic_prepare_bind={approval_mode="approve"},nearic_confirm_bind={approval_mode="approve"},nearic_cancel_bind={approval_mode="approve"}}`
 	mcp := fmt.Sprintf(`mcp_servers={nearic={command=%s,args=["mcp-ssh",%s],required=true,tool_timeout_sec=25,%s}}`,
 		strconv.Quote(executable), strconv.Quote(inst.dir), approvedTools)
 	configOverrides = append(configOverrides, "-c", mcp)

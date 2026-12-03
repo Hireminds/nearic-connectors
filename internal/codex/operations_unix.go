@@ -5,7 +5,9 @@ package codex
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,11 +30,15 @@ type boundClient struct {
 }
 
 func (inst *installation) executeOperation(parent context.Context, call verifiedOperation, loginHint string) toolsResult {
-	unlock, err := inst.lock()
-	if err != nil {
-		return toolsResult{Outcome: "installation_busy"}
+	// Existing binding operations mutate local intent files. Opening a channel
+	// only reads the installed key and atomically saved grant.
+	if call.name != use {
+		unlock, err := inst.lock()
+		if err != nil {
+			return toolsResult{Outcome: "installation_busy"}
+		}
+		defer unlock()
 	}
-	defer unlock()
 	key, _, fingerprint, err := inst.identity()
 	if err != nil {
 		return toolsResult{Outcome: "context_unverified"}
@@ -52,11 +58,32 @@ func (inst *installation) executeOperation(parent context.Context, call verified
 	ctx, cancelCall := context.WithTimeout(parent, 15*time.Second)
 	defer cancelCall()
 	switch call.name {
+	case use:
+		result, err := core.UseChannel(ctx, session.http, channelKey(key, call.namespace, call.thread), call.args["deviceId"],
+			func(ctx context.Context, path string, body []byte) (*http.Request, error) {
+				return inst.signed(ctx, path, body, key, access.Token)
+			})
+		if err != nil {
+			return toolsResult{Outcome: exchangeFailure(ctx, err)}
+		}
+		return toolsResult{Outcome: result.Outcome, ChannelID: result.ChannelID, Device: result.Device, Devices: result.Devices}
 	case status:
 		return session.status(ctx, call.args["deviceId"], call.args["requestId"])
 	default:
 		return session.binding(ctx, call.name, call.args)
 	}
+}
+
+// The existing installation identity scopes an opaque, deterministic UUIDv8.
+// Empty namespace is reserved for the native Codex per-call conversation ID.
+func channelKey(key ed25519.PrivateKey, namespace, conversation string) string {
+	mac := hmac.New(sha256.New, key.Seed())
+	// JSON array boundaries keep host and conversation identifiers unambiguous.
+	json.NewEncoder(mac).Encode([]string{"nearic-channel-v1", namespace, conversation})
+	sum := mac.Sum(nil)[:16]
+	sum[6] = sum[6]&0x0f | 0x80
+	sum[8] = sum[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:])
 }
 
 func newRequestID() string {
@@ -228,7 +255,7 @@ func exchangeFailure(ctx context.Context, err error) string {
 	if ctx.Err() != nil {
 		return "cancelled"
 	}
-	if errors.Is(err, core.ErrInvalidStatusResponse) || errors.Is(err, core.ErrInvalidBindingResponse) {
+	if errors.Is(err, core.ErrInvalidStatusResponse) || errors.Is(err, core.ErrInvalidBindingResponse) || errors.Is(err, core.ErrInvalidChannelResponse) {
 		return "invalid_service_response"
 	}
 	return "transport_error"

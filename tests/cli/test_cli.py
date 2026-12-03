@@ -58,6 +58,14 @@ class DispatchTests(unittest.TestCase):
                         cli.main(["codex", "resume", "thread-id"])
                 self.assertEqual(run.call_count, 2)
 
+    def test_session_host_uses_shared_channel_entrypoint(self):
+        with tempfile.TemporaryDirectory() as profile, patch.object(cli.sys, "platform", "linux"):
+            (Path(profile) / "installation.json").write_text("{}")
+            with patch.dict(os.environ, NEARIC_INSTALL=profile), patch.object(os, "execv") as run:
+                cli.main(["mcp"])
+                binary = str(cli.PACKAGE / "bin/nearic-connector")
+                run.assert_called_once_with(binary, [binary, "mcp-channel", profile])
+
     def test_desktop_shows_installed_marketplace_and_supported_mode(self):
         target = io.StringIO()
         with patch.object(cli.sys, "platform", "darwin"), contextlib.redirect_stdout(target):
