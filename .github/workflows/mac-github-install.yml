@@ -36,7 +36,7 @@ jobs:
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           mkdir "$HOME"
           ! command -v uv
-          previous="https://raw.githubusercontent.com/Hireminds/nearic-connectors/feab3aebcd02d3212401f576a2d233bfcb0be0a1/install.sh"
+          previous="https://raw.githubusercontent.com/Hireminds/nearic-connectors/6a1b031909869d87af93a90233511564dfdc1b17/install.sh"
           curl -fsSL "$previous" | sh
           previous_version=$(/bin/zsh -lic 'nearic --version')
           export NEARIC_INSTALLER="https://raw.githubusercontent.com/Hireminds/nearic-connectors/$INSTALL_REF/install.sh"
