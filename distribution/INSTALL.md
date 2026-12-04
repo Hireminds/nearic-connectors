@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/in
 Установщик выбирает и проверяет пакет для Apple Silicon или Intel.
 Для установки он использует uv из PATH либо скачивает проверенный uv
 на время запуска. Откройте новый терминал и выполните `nearic --version`.
-Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-42573d5)
+Для обновления повторите команду установки. [Выпуск CLI](https://github.com/Hireminds/nearic-connectors/releases/tag/cli-preview-1842175)
 
 Чтобы удалить команду, выполните:
 
