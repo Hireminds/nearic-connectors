@@ -100,18 +100,35 @@ for ports in ([unrelated], [box, box]):
 
 login_output = StringIO()
 credential_fixture = json.dumps({"stationToken": "A" * 43})
-login_arguments = [str(station_path), "login", "https://nearic.invalid", "--credential-stdin"]
-session_fixture = SimpleNamespace(request=lambda path: {"operatorName": "Оператор проверки"})
+pilot_origin = "https://nearic.ru"
+login_arguments = [str(station_path), "login", pilot_origin, "--credential-stdin"]
+with patch("nearic_cli.cli.os.execve") as execute:
+    main(["operator", *login_arguments[1:]])
+assert execute.call_args.args[1][3:] == login_arguments[1:]
+
+def station_session(path):
+    assert path == "/station/v2/session"
+    return {"operatorName": "Оператор проверки"}
+
+def station_service(origin, token):
+    assert origin == pilot_origin and token == "A" * 43
+    return SimpleNamespace(request=station_session)
+
 with (
-    patch.dict(station["main"].__globals__, {"Service": lambda *_: session_fixture}),
+    patch.dict(station["main"].__globals__, {"Service": station_service}),
     patch.dict(os.environ, {"NEARIC_UNIFIED_CLI": "1"}),
     patch.object(sys, "argv", login_arguments),
     patch.object(sys, "stdin", StringIO(credential_fixture)),
     patch.object(os, "umask"),
-    patch("keyring.set_password"),
+    patch("keyring.get_password", side_effect=AssertionError("Explicit origin needs no saved credentials")),
+    patch("keyring.set_password") as store,
     redirect_stdout(login_output),
 ):
     station["main"]()
+assert [call.args for call in store.call_args_list] == [
+    ("nearic-station", pilot_origin, "v2:" + "A" * 43),
+    ("nearic-station-profile", "origin", pilot_origin),
+]
 assert "выполните nearic operator prepare." in login_output.getvalue()
 
 if metadata["os"] == "darwin":
@@ -212,7 +229,7 @@ if metadata["os"] == "darwin":
     assert (root / "marketplace/plugins/nearic/skills/nearic/SKILL.md").read_bytes() == skill
     server = json.loads((root / "marketplace/plugins/nearic/.mcp.json").read_text())["mcpServers"]["nearic"]
     assert metadata["desktopMode"] == "mcp-oauth-ping" and server["type"] == "streamable-http"
-    assert server["url"] == "https://nearic.sabotovich.pro/connector/mcp"
+    assert server["url"] == "https://nearic.ru/connector/mcp"
     assert server["scopes"] == ["nearic:channel:ping"]
     assert set(server["enabled_tools"]) == {"nearic_use", "nearic_status"}
 else:

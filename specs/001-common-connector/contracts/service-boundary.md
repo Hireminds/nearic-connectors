@@ -12,7 +12,7 @@
 
 ## Codex Desktop. MCP для канального пинга
 
-Codex подключает `https://nearic.sabotovich.pro/connector/mcp` по Streamable HTTP поверх TLS. Штатный OAuth Authorization Code с PKCE выдаёт отзываемое `nearic:channel:ping` с ресурсом MCP и аккаунтом владельца. Неавторизованный запрос получает HTTP 401 и Bearer challenge с адресом OAuth Protected Resource Metadata. Недостаточный scope даёт HTTP 403. OpenAI управляет входом и хранением разрешения в профиле Codex. Один OAuth-вход используется во всех его разговорах.
+Codex подключает `https://nearic.ru/connector/mcp` по Streamable HTTP поверх TLS. Штатный OAuth Authorization Code с PKCE выдаёт отзываемое `nearic:channel:ping` с ресурсом MCP и аккаунтом владельца. Неавторизованный запрос получает HTTP 401 и Bearer challenge с адресом OAuth Protected Resource Metadata. Недостаточный scope даёт HTTP 403. OpenAI управляет входом и хранением разрешения в профиле Codex. Один OAuth-вход используется во всех его разговорах.
 
 | Инструмент | Аргументы | Результат |
 | --- | --- | --- |
