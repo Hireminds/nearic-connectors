@@ -8,7 +8,7 @@ workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
 export UV_TOOL_DIR="$workspace/tools" UV_TOOL_BIN_DIR="$workspace/bin"
 export PATH="$UV_TOOL_BIN_DIR:$PATH"
-uv tool install --python "$(command -v python3)" "$wheel"
+uv tool install --python "${NEARIC_TEST_PYTHON:-$(command -v python3)}" "$wheel"
 uv_python="$UV_TOOL_DIR/nearic/bin/python"
 expected=$("$uv_python" -c 'from importlib.metadata import version; print(version("nearic"))')
 mkdir "$workspace/elsewhere"
@@ -62,12 +62,12 @@ for name, checksum in station_lock["sha256"].items():
 # Verify the default invocation and the USB selection without touching devices.
 with patch("nearic_cli.cli.os.execve") as execute:
     main(["operator", "prepare"])
-assert execute.call_args.args[1][3:] == ["prepare"]
+assert execute.call_args.args[1][1:] == ["-I", "-m", "nearic_cli.station_entry", "prepare"]
 
 station_path = root / "station/scripts/nearic-station.py"
 with patch("nearic_cli.cli.os.execve") as execute:
     main(["operator", "reset"])
-assert execute.call_args.args[1][3:] == ["reset"]
+assert execute.call_args.args[1][1:] == ["-I", "-m", "nearic_cli.station_entry", "reset"]
 subprocess.run(
     [sys.executable, "-I", str(station_path), "reset", "--help"],
     env={**os.environ, "NEARIC_UNIFIED_CLI": "1"},
@@ -111,7 +111,7 @@ def run_station(arguments, settings, **fixture):
     with (
         patch.dict(station["main"].__globals__, fixture),
         patch.dict(os.environ, env, clear=True),
-        patch.object(sys, "argv", command[2:]),
+        patch.object(sys, "argv", [str(station_path), *command[4:]]),
         patch.object(os, "umask"),
     ):
         station["main"]()
@@ -315,6 +315,8 @@ for action in ("init", "ping"):
         assert receipt["outcome"] == "context_unverified" and receipt["operation"] == action
         assert "channelId" not in receipt
 PY
+
+"$uv_python" -I "$repository/tests/fixtures/installed-station-tls.py" "$UV_TOOL_BIN_DIR/nearic"
 
 if [ "$(uname -s)" = Linux ]; then
     "$uv_python" "$repository/tests/fixtures/installed-owner.py"

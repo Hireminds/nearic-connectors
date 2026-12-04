@@ -61,6 +61,7 @@ def build_wheel(source, stage, destination, station, tag, version, epoch):
     info = wheel_root / f"nearic-{version}.dist-info"
     info.mkdir()
     requirements = (station / "scripts/station-requirements.txt").read_text().splitlines()
+    requirements.append("truststore==0.10.5; sys_platform == 'darwin'")
     metadata = [
         "Metadata-Version: 2.1",
         "Name: nearic",
