@@ -12,6 +12,7 @@ import sys
 
 
 PACKAGE = Path(__file__).resolve().parent
+DEFAULT_STATION_ORIGIN = "https://nearic.ru"
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -41,7 +42,7 @@ def parser():
         "login", help="сохранить личный токен в системном хранилище"
     )
     login.add_argument("origin", nargs="?", metavar="HTTPS_ORIGIN",
-                       help="адрес сервиса для первого входа")
+                       help=f"адрес стенда, обычный вход использует {DEFAULT_STATION_ORIGIN}")
     login.add_argument("--credential-stdin", action="store_true",
                        help="прочитать выданный сервисом JSON из канала stdin")
     prepare = operator_actions.add_parser("prepare", help="прошить подключённую колонку и напечатать этикетку")
@@ -86,8 +87,9 @@ def station(args):
     script = PACKAGE / "station/scripts/nearic-station.py"
     command = [args.action]
     if args.action == "login":
-        if args.origin:
-            command.append(args.origin)
+        if args.origin or not os.environ.get("NEARIC_STATION_ORIGIN"):
+            # A fresh token must go to the default pilot or an explicit override.
+            command.append(args.origin or DEFAULT_STATION_ORIGIN)
         if args.credential_stdin:
             command.append("--credential-stdin")
     elif args.action == "label":

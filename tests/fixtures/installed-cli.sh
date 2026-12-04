@@ -30,7 +30,7 @@ nearic codex --help
 export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
 "$uv_python" - "$repository/skills/nearic/SKILL.md" "$repository/distribution/station-source.json" <<'PY'
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 from io import BytesIO, StringIO
 import json
@@ -43,6 +43,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 import zipfile
 
 import esptool, keyring, reportlab
@@ -72,16 +73,14 @@ subprocess.run(
     env={**os.environ, "NEARIC_UNIFIED_CLI": "1"},
     check=True,
 )
-refused = subprocess.run(
-    ["nearic", "operator", "reset"],
-    env={
-        **os.environ,
-        "NEARIC_STATION_ORIGIN": "https://nearic.invalid",
-        "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
-    },
-    capture_output=True, text=True, timeout=10,
-)
-assert refused.returncode != 0 and "nearic operator login" in refused.stderr
+no_credentials = {key: val for key, val in os.environ.items() if key != "NEARIC_STATION_ORIGIN"}
+no_credentials["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+for settings in ({}, {"NEARIC_STATION_ORIGIN": "https://stand.invalid"}):
+    for action in ("prepare", "reset"):
+        refused = subprocess.run(["nearic", "operator", action], env=no_credentials | settings,
+                                 capture_output=True, text=True, timeout=10)
+        assert refused.returncode != 0 and "Сначала выполните nearic operator login." in refused.stderr
+        assert "с HTTPS-адресом" not in refused.stderr
 station = run_path(str(station_path))
 station_port = station["station_port"]
 box = SimpleNamespace(device="/dev/cu.usbmodem-fixture", vid=0x303A, pid=0x1001)
@@ -98,38 +97,93 @@ for ports in ([unrelated], [box, box]):
             raise AssertionError("USB auto-selection requires exactly one matching port")
         assert station_port(box.device) == box.device
 
-login_output = StringIO()
-credential_fixture = json.dumps({"stationToken": "A" * 43})
 pilot_origin = "https://nearic.ru"
-login_arguments = [str(station_path), "login", pilot_origin, "--credential-stdin"]
-with patch("nearic_cli.cli.os.execve") as execute:
-    main(["operator", *login_arguments[1:]])
-assert execute.call_args.args[1][3:] == login_arguments[1:]
+old_origin = "https://old-pilot.invalid"
+stand_origin = "https://stand.invalid"
+fixture_token = "A" * 43
+profile_key = ("nearic-station-profile", "origin")
 
-def station_session(path):
-    assert path == "/station/v2/session"
-    return {"operatorName": "Оператор проверки"}
+def run_station(arguments, settings, **fixture):
+    env = {key: val for key, val in os.environ.items() if key != "NEARIC_STATION_ORIGIN"}
+    with patch.dict(os.environ, env | settings, clear=True), patch("nearic_cli.cli.os.execve") as execute:
+        main(["operator", *arguments])
+    _, command, env = execute.call_args.args
+    with (
+        patch.dict(station["main"].__globals__, fixture),
+        patch.dict(os.environ, env, clear=True),
+        patch.object(sys, "argv", command[2:]),
+        patch.object(os, "umask"),
+    ):
+        station["main"]()
 
-def station_service(origin, token):
-    assert origin == pilot_origin and token == "A" * 43
-    return SimpleNamespace(request=station_session)
+def check_operator_login(options, settings, target, saved=None, *, denied=False):
+    state = {} if saved is None else {profile_key: saved, ("nearic-station", saved): "v2:old-fixture"}
+    previous = state.copy()
+    requests = []
 
-with (
-    patch.dict(station["main"].__globals__, {"Service": station_service}),
-    patch.dict(os.environ, {"NEARIC_UNIFIED_CLI": "1"}),
-    patch.object(sys, "argv", login_arguments),
-    patch.object(sys, "stdin", StringIO(credential_fixture)),
-    patch.object(os, "umask"),
-    patch("keyring.get_password", side_effect=AssertionError("Explicit origin needs no saved credentials")),
-    patch("keyring.set_password") as store,
-    redirect_stdout(login_output),
-):
-    station["main"]()
-assert [call.args for call in store.call_args_list] == [
-    ("nearic-station", pilot_origin, "v2:" + "A" * 43),
-    ("nearic-station-profile", "origin", pilot_origin),
-]
-assert "выполните nearic operator prepare." in login_output.getvalue()
+    def session(path):
+        requests.append(path)
+        assert state == previous, "Write credentials only after the session is authorized"
+        if denied:
+            raise HTTPError(target + path, 401, "denied", {}, None)
+        return {"operatorName": "Оператор проверки"}
+
+    def service(origin, token):
+        assert (origin, token) == (target, fixture_token)
+        return SimpleNamespace(request=session)
+
+    stdin_login = "--credential-stdin" in options
+    stdin = StringIO(json.dumps({"stationToken": fixture_token}) if stdin_login else "")
+    login_output = StringIO()
+    with (
+        patch.object(stdin, "isatty", return_value=not stdin_login),
+        patch.object(sys, "stdin", stdin),
+        patch("builtins.input", side_effect=AssertionError("Unexpected address prompt")),
+        patch("getpass.getpass", return_value=fixture_token) as token_prompt,
+        patch("keyring.get_password", side_effect=lambda *key: state.get(key)) as read,
+        patch("keyring.set_password", side_effect=lambda scope, key, value: state.update({(scope, key): value})),
+        redirect_stderr(StringIO()),
+        redirect_stdout(login_output),
+    ):
+        try:
+            run_station(["login", *options], settings, Service=service)
+        except SystemExit as error:
+            assert denied and error.code == 1
+        else:
+            assert not denied and "выполните nearic operator prepare." in login_output.getvalue()
+        read.assert_not_called()
+        if stdin_login:
+            token_prompt.assert_not_called()
+        else:
+            token_prompt.assert_called_once_with("Служебный токен Nearic: ")
+    if denied:
+        assert requests == ["/station/v2/session", "/station/v1/session"]
+        assert state == previous
+    else:
+        assert requests == ["/station/v2/session"]
+        assert state == previous | {profile_key: target, ("nearic-station", target): "v2:" + fixture_token}
+    return state
+
+check_operator_login([], {}, pilot_origin)
+check_operator_login([], {}, pilot_origin, old_origin)
+check_operator_login([], {}, pilot_origin, old_origin, denied=True)
+check_operator_login([], {"NEARIC_STATION_ORIGIN": stand_origin}, stand_origin, old_origin)
+operator_state = check_operator_login([stand_origin, "--credential-stdin"],
+                                      {"NEARIC_STATION_ORIGIN": old_origin}, stand_origin, old_origin)
+
+operation = "A" * 22
+
+def station_label(path):
+    assert path == f"{station['PERSONAL_API']}/{operation}/label"
+    return {"operationId": operation, "deviceId": operation}
+
+def label_service(origin, token, *, api):
+    assert (origin, token) == (stand_origin, fixture_token)
+    assert api == station["PERSONAL_API"]
+    return SimpleNamespace(api=api, request=station_label)
+
+with patch("keyring.get_password", side_effect=lambda *key: operator_state.get(key)):
+    run_station(["label", operation], {}, Service=label_service, print_label=lambda reply, pdf: None)
 
 if metadata["os"] == "darwin":
     import espsecure
