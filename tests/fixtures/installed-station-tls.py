@@ -76,17 +76,21 @@ def tls_fixture(directory):
 def trusted_ci_root(ca_path, fingerprint):
     # Only used on disposable GitHub-hosted macOS runners.
     system_keychain = "/Library/Keychains/System.keychain"
-    security = ["sudo", "security"]
-    subprocess.run([*security, "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl",
-                    "-k", system_keychain, str(ca_path)], check=True, timeout=20)
+    security = ["sudo", "-n", "security"]
+    list_certs = [*security, "find-certificate", "-a", "-Z", system_keychain]
     try:
+        subprocess.run([*security, "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl",
+                        "-k", system_keychain, str(ca_path)], check=True, timeout=20)
         yield
     finally:
-        try:
-            subprocess.run([*security, "remove-trusted-cert", "-d", str(ca_path)], check=True, timeout=20)
-        finally:
+        # remove-trusted-cert can wait for a GUI on hosted macOS runners.
+        # This CA is unique to a disposable VM and its signing key stays in memory.
+        if fingerprint in subprocess.check_output(list_certs, text=True, timeout=20).upper():
             subprocess.run([*security, "delete-certificate", "-Z", fingerprint, system_keychain],
                            check=True, timeout=20)
+            assert fingerprint not in subprocess.check_output(list_certs, text=True, timeout=20).upper(), (
+                "The temporary CA is still in the System keychain"
+            )
 
 
 def main(nearic):
@@ -162,7 +166,9 @@ def main(nearic):
                     with trusted_ci_root(ca_path, fingerprint):
                         check(trusted=True)
                         check(trusted=False, host="127.0.0.1")
-                    print("Station login and both bundle downloads use native macOS trust and verify the hostname.")
+                    check(trusted=False)
+                    print("Station login and both bundle downloads use native macOS trust and verify the hostname. "
+                          "The temporary CA is rejected again after cleanup.")
                 print("Station rejects unknown issuers and wrong hosts. SSL_CERT_FILE and SSL_CERT_DIR work.")
             finally:
                 server.shutdown()
