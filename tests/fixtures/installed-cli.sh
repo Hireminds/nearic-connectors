@@ -212,7 +212,7 @@ if metadata["os"] == "darwin":
     assert (root / "marketplace/plugins/nearic/skills/nearic/SKILL.md").read_bytes() == skill
     server = json.loads((root / "marketplace/plugins/nearic/.mcp.json").read_text())["mcpServers"]["nearic"]
     assert metadata["desktopMode"] == "mcp-oauth-ping" and server["type"] == "streamable-http"
-    assert server["url"] == "https://nearic.sabotovich.pro/connector/mcp"
+    assert server["url"] == "https://nearic.ru/connector/mcp"
     assert server["scopes"] == ["nearic:channel:ping"]
     assert set(server["enabled_tools"]) == {"nearic_use", "nearic_status"}
 else:

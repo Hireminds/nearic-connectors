@@ -469,7 +469,7 @@ def main():
         }
         manifest = marketplace / "plugins/nearic/.mcp.json"
         document = json.loads(manifest.read_text())
-        assert document["mcpServers"][SERVER]["url"] == "https://nearic.sabotovich.pro/connector/mcp"
+        assert document["mcpServers"][SERVER]["url"] == "https://nearic.ru/connector/mcp"
         document["mcpServers"][SERVER]["url"] = service.url
         manifest.write_text(json.dumps(document), encoding="utf-8")
         workers = [threading.Thread(target=server.serve_forever, daemon=True) for server in (model, service)]
