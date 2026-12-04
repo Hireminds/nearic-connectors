@@ -161,6 +161,8 @@ jobs:
           set -euo pipefail
           shasum -a 256 -c SHA256SUMS
           python3 -m pip install 'uv==0.13.9'
+          uv python install 3.12
+          export NEARIC_TEST_PYTHON="$(uv python find --managed-python 3.12)"
           nearic_codex="$RUNNER_TEMP/nearic-codex"
           npm install --prefix "$nearic_codex" --no-audit --no-fund --ignore-scripts @openai/codex@0.162.0
           native=$(find "$nearic_codex/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)

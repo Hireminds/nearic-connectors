@@ -84,7 +84,6 @@ def parser():
 
 
 def station(args):
-    script = PACKAGE / "station/scripts/nearic-station.py"
     command = [args.action]
     if args.action == "login":
         if args.origin or not os.environ.get("NEARIC_STATION_ORIGIN"):
@@ -100,7 +99,7 @@ def station(args):
     if getattr(args, "pdf", None):
         command.extend(["--pdf", args.pdf])
     env = dict(os.environ, NEARIC_UNIFIED_CLI="1")
-    os.execve(sys.executable, [sys.executable, "-I", str(script), *command], env)
+    os.execve(sys.executable, [sys.executable, "-I", "-m", "nearic_cli.station_entry", *command], env)
 
 
 def connector(args, cli, *, legacy_owner_login=False):

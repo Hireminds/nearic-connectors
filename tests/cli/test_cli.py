@@ -28,18 +28,18 @@ class DispatchTests(unittest.TestCase):
             cli.main(["operator", "login", "https://nearic.example", "--credential-stdin"])
             interpreter, command, env = run.call_args.args
             self.assertEqual(interpreter, cli.sys.executable)
-            self.assertEqual(command[1:3], ["-I", str(cli.PACKAGE / "station/scripts/nearic-station.py")])
-            self.assertEqual(command[3:], ["login", "https://nearic.example", "--credential-stdin"])
+            self.assertEqual(command[1:4], ["-I", "-m", "nearic_cli.station_entry"])
+            self.assertEqual(command[4:], ["login", "https://nearic.example", "--credential-stdin"])
             self.assertEqual(env["NEARIC_UNIFIED_CLI"], "1")
             self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
             for prefix in ([], ["operator"]):
                 cli.main([*prefix, "prepare", "--pdf", "my label.pdf", "--port", "/dev/example"])
-                self.assertEqual(run.call_args.args[1][3:], [
+                self.assertEqual(run.call_args.args[1][4:], [
                     "prepare", "--port", "/dev/example", "--pdf", "my label.pdf",
                 ])
                 op = "--" + "A" * 20
                 cli.main([*prefix, "label", op, "--pdf", "copy.pdf"])
-                self.assertEqual(run.call_args.args[1][3:], ["label", op, "--pdf", "copy.pdf"])
+                self.assertEqual(run.call_args.args[1][4:], ["label", op, "--pdf", "copy.pdf"])
 
     def test_reset_forwards_only_the_optional_port_to_the_packaged_station(self):
         with patch.object(os, "execve") as usb:
@@ -48,8 +48,8 @@ class DispatchTests(unittest.TestCase):
                     cli.main(["operator", "reset", *options])
                     python, command, env = usb.call_args.args
                     self.assertEqual(python, cli.sys.executable)
-                    self.assertEqual(command[1:3], ["-I", str(cli.PACKAGE / "station/scripts/nearic-station.py")])
-                    self.assertEqual(command[3:], ["reset", *options])
+                    self.assertEqual(command[1:4], ["-I", "-m", "nearic_cli.station_entry"])
+                    self.assertEqual(command[4:], ["reset", *options])
                     self.assertEqual(env["NEARIC_UNIFIED_CLI"], "1")
 
     def test_reset_has_no_alias_or_arguments_for_bypassing_confirmation(self):
