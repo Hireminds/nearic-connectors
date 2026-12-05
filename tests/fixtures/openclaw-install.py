@@ -48,6 +48,16 @@ cp "$PAYLOAD" "$2"
         state = home / ".openclaw"
         assert "SHA-256" in install(fail=True, PAYLOAD=str(assets / "SKILL.md"))
         assert not state.exists(), "tampered archive reached OpenClaw"
+        # Invalid profiles fall back to default in the SDK. Preserve even
+        # unregistered files there before invoking OpenClaw with --force.
+        orphan_home = root / "orphan home"
+        marker = orphan_home / ".openclaw/extensions/nearic/existing"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("keep")
+        for profile in ("bad/profile", "-bad", "x" * 65, " space "):
+            assert "Invalid OPENCLAW_PROFILE" in install(
+                fail=True, HOME=str(orphan_home), OPENCLAW_PROFILE=profile)
+            assert marker.read_text() == "keep"
         assert "openclaw gateway restart" in install()
         plugin = state / "extensions/nearic"
         assert (plugin / "skills/nearic/SKILL.md").read_bytes() == (assets / "SKILL.md").read_bytes()

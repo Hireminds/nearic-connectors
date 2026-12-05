@@ -4,6 +4,15 @@ set -eu
 install_nearic() {
     command -v openclaw >/dev/null || { echo 'Install OpenClaw first.' >&2; exit 1; }
     command -v node >/dev/null || { echo 'OpenClaw requires Node.js on PATH.' >&2; exit 1; }
+    # An invalid profile falls back to the default in OpenClaw. Never
+    # preflight a different directory from the one --force could replace.
+    node -e '
+        const profile = process.env.OPENCLAW_PROFILE;
+        if (profile && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(profile)) {
+            console.error("Invalid OPENCLAW_PROFILE. Check the profile name before installing.");
+            process.exit(1);
+        }
+    '
     umask 077
     work=$(mktemp -d "${TMPDIR:-/tmp}/nearic-openclaw.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -35,7 +44,7 @@ function expand(value, home) {
     return path.resolve(value.replace(/^~(?=\/|$)/, () => home));
 }
 const home = expand(process.env.OPENCLAW_HOME?.trim() || process.env.HOME, process.env.HOME);
-const profile = process.env.OPENCLAW_PROFILE?.trim();
+const profile = process.env.OPENCLAW_PROFILE;
 const suffix = profile && profile.toLowerCase() !== "default" ? "-" + profile : "";
 const state = expand(process.env.OPENCLAW_STATE_DIR?.trim() || path.join(home, ".openclaw" + suffix), home);
 const target = path.join(state, "extensions", "nearic");
