@@ -16,6 +16,8 @@ Nearic CLI и адаптеры обоих клиентов используют 
 
 ## Codex Desktop. MCP для канального пинга
 
+**Legacy.** Удалённый MCP-сервер `/connector/mcp` сохраняется для совместимости с текущим плагином Codex Desktop. Его OAuth-вход продолжает работать. Срок отключения не установлен. Для новых интеграций используйте локальный `nearic mcp` из Nearic CLI на поддерживаемых платформах.
+
 Это описание выпущенного диагностического маршрута. Codex подключает `https://nearic.ru/connector/mcp` по Streamable HTTP поверх TLS. Штатный OAuth Authorization Code с PKCE выдаёт отзываемое `nearic:channel:ping` с ресурсом MCP и аккаунтом владельца. Неавторизованный запрос получает HTTP 401 и Bearer challenge с адресом OAuth Protected Resource Metadata. Недостаточный scope даёт HTTP 403. OpenAI управляет входом и хранением разрешения в профиле Codex. Один OAuth-вход используется во всех его разговорах.
 
 | Инструмент | Аргументы | Результат |
