@@ -5,10 +5,14 @@ import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime"
 
 const launcher = fileURLToPath(new URL("./bin/nearic", import.meta.url));
 const actions = {
-  nearic_use: ["connect", "Connect this conversation to a BOX. Return its name."],
-  nearic_status: ["ping", "Request a fresh diagnostic response when the owner asks for one."],
-  nearic_continue: ["continue", "Continue the pending action or read its result in this conversation."],
-  nearic_cancel: ["cancel", "Cancel this conversation's pending action."],
+  nearic_use: ["connect", "Connect this chat to a BOX. Omit session unless selected by the user. Only after explicit consent to move it, repeat with that session and its returned transfer challenge.", ["deviceId", "session", "transfer"]],
+  nearic_status: ["ping", "Request a fresh diagnostic response when the owner asks for one.", ["deviceId", "requestId"]],
+  nearic_continue: ["continue", "Continue the pending action or read its result in this conversation.", ["deviceId", "requestId"]],
+  nearic_cancel: ["cancel", "Cancel this conversation's pending action.", ["requestId"]],
+  nearic_session_status: ["status", "Show sign-in, active session, BOX and recovery without pinging.", []],
+  nearic_sessions: ["sessions", "List available Nearic sessions and mark the active one.", []],
+  nearic_disconnect: ["disconnect", "Disconnect this chat only when requested. Keep profile access.", []],
+  nearic_logout: ["logout", "Sign out the entire installation profile, affecting all conversations. Use only at the owner's explicit request.", []],
 };
 
 function identifier(value) {
@@ -85,16 +89,15 @@ function bridge(request, signal) {
   });
 }
 
-function tool(ctx, name, action, description) {
-  const properties = { deviceId: { type: "string" } };
-  if (action !== "connect") properties.requestId = { type: "string" };
+function tool(ctx, name, action, description, fields) {
+  const properties = Object.fromEntries(fields.map(field => [field, { type: "string" }]));
   return {
     name,
     label: "Nearic",
     description,
     parameters: { type: "object", properties, additionalProperties: false },
     async execute(_callId, args, signal) {
-      if (!args || typeof args !== "object" || Array.isArray(args) ||
+      if (!args || typeof args !== "object" || Array.isArray(args) || (args.transfer && !args.session) ||
           Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key) || !identifier(value))) {
         return result({ outcome: "invalid_request" });
       }
@@ -119,10 +122,10 @@ export default {
   id: "nearic",
   name: "Nearic",
   register(api) {
-    for (const [name, [action, description]] of Object.entries(actions)) {
+    for (const [name, definition] of Object.entries(actions)) {
       api.registerTool({
         contextVersion: 2,
-        create: (ctx) => tool(ctx, name, action, description),
+        create: (ctx) => tool(ctx, name, ...definition),
       }, { name, workspaceAccess: false });
     }
   },
