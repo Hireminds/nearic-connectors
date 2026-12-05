@@ -326,3 +326,29 @@ jobs:
           npm install --prefix "$client" --no-audit --no-fund @anthropic-ai/claude-code@2.1.337
           python3 -B tests/fixtures/claude-runtime.py "$RUNNER_TEMP/runtime" --claude "$client/node_modules/.bin/claude"
           python3 -B tests/fixtures/openclaw-runtime.py "$RUNNER_TEMP/runtime"
+
+  gateway:
+    name: Install and run OpenClaw Gateway
+    needs: runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
+
+      - name: Verify the GitHub installer and exercise the installed Gateway
+        run: |
+          client="$RUNNER_TEMP/nearic-gateway"
+          npm install --prefix "$client" --no-audit --no-fund node@24.23.0
+          export PATH="$client/node_modules/.bin:$PATH"
+          npm install --prefix "$client" --no-audit --no-fund openclaw@2026.12.3
+          openclaw --version
+          python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/runtime"
+          python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/runtime"
