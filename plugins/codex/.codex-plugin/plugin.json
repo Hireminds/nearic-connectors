@@ -1,0 +1,11 @@
+{
+  "name": "nearic",
+  "version": "0.2.0-preview.gf9acab8533c2",
+  "description": "Connect this conversation to your Nearic BOX and check its live status on request.",
+  "author": {
+    "name": "Nearic"
+  },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}
