@@ -2,5 +2,10 @@
 
 Здесь хранятся поддерживаемые `spec.md` общего коннектора и клиентских адаптеров. Планы, данные, контракты и задачи располагаются рядом со спецификацией соответствующего домена.
 
-- [Общий коннектор Nearic и адаптер Codex](001-common-connector/spec.md)
-- [Единая команда nearic для подготовки BOX и подключения Codex](002-unified-cli/spec.md)
+- [Действующие коннекторы Nearic](001-common-connector/spec.md)
+- [Единая команда nearic для подготовки BOX и подключения агента](002-unified-cli/spec.md)
+
+## На ревью
+
+- [Единый CLI, Codex, Claude Code, OpenClaw и переносимый скилл](001-common-connector/proposal.md)
+- [Состав работ и проверки](001-common-connector/tasks.md#единый-cli-и-нативные-плагины)
