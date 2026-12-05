@@ -9,3 +9,5 @@
 
 - [Единый CLI, Codex, Claude Code, OpenClaw и переносимый скилл](001-common-connector/proposal.md)
 - [Состав работ и проверки](001-common-connector/tasks.md#единый-cli-и-нативные-плагины)
+
+- [Активные сессии CLI, плагинов и переносимого скилла](001-common-connector/sessions.md)
