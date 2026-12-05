@@ -24,8 +24,6 @@
 2. Укажите `https://github.com/Hireminds/nearic-connectors.git`.
 3. Найдите **Nearic** и нажмите **+**. Плагин появится в установленных.
 
-Если уже пробовали прежний плагин из `nearic-local`, отключите его в этом профиле. Оставьте включённым Nearic из каталога `nearic`.
-
 Если приложение просит папку, [скачайте каталог](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.2.0-preview.gf9acab8533c2/nearic-catalog.tar.gz), распакуйте и выберите папку `nearic-catalog`.
 
 </details>
