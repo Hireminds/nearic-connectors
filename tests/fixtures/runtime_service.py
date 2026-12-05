@@ -35,14 +35,21 @@ class Handler(BaseHTTPRequestHandler):
                               expires_in=600, interval=1)
         if self.path == "/oauth/token":
             form = parse_qs(body.decode())
-            assert form["device_code"] == ["private-fixture-device-code"]
-            if form["grant_type"] == ["urn:nearic:grant-type:cancel_device_code"]:
-                return self.reply(outcome="cancelled")
-            if not service.approved:
-                return self.reply(400, error="authorization_pending")
-            service.exchanges += 1
+            if form["grant_type"] == ["refresh_token"]:
+                assert form["refresh_token"] == [service.refresh_token] and service.exchanges
+                if service.revoked:
+                    return self.reply(400, error="invalid_grant")
+                service.refreshes += 1
+                service.refresh_token = f"fixture-refresh-{service.refreshes}"
+            else:
+                assert form["device_code"] == ["private-fixture-device-code"]
+                if form["grant_type"] == ["urn:nearic:grant-type:cancel_device_code"]:
+                    return self.reply(outcome="cancelled")
+                if not service.approved:
+                    return self.reply(400, error="authorization_pending")
+                service.exchanges += 1
             return self.reply(grantId=service.grant, scope=SCOPE, token_type="Bearer",
-                              access_token="fixture-access", refresh_token="fixture-refresh", expires_in=3600)
+                              access_token="fixture-access", refresh_token=service.refresh_token, expires_in=3600)
         assert self.headers["Authorization"] == "Bearer fixture-access"
         if service.revoked:
             return self.reply(403, outcome="access_revoked")
@@ -70,7 +77,8 @@ def fixture(root):
         service.cert = configure_tls(service, root)
         service.origin = f"https://127.0.0.1:{service.server_port}"
         service.grant = str(uuid4())
-        service.starts = service.exchanges = service.pings = 0
+        service.refresh_token = "fixture-refresh"
+        service.starts = service.exchanges = service.refreshes = service.pings = 0
         service.approved = service.revoked = False
         service.channels = {}
         service.requests = {}

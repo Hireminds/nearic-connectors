@@ -126,7 +126,7 @@ jobs:
 
   desktop:
     name: macOS Marketplace OAuth
-    needs: connectors
+    needs: [connectors, runtime]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -155,7 +155,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
+
       - name: Install the wheel and its marketplace through native Codex
+        env:
+          NEARIC_RUNTIME_ASSETS: ${{ runner.temp }}/runtime
         shell: bash
         run: |
           set -euo pipefail
@@ -310,7 +317,7 @@ jobs:
           npm install --prefix "$client" --no-audit --no-fund --ignore-scripts @openai/codex@0.174.0
           native=$(find "$client/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
           test -x "$native"
-          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native"
+          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native" --git
 
       - name: Exercise Claude Code and Gateway adapters from the runtime catalog
         if: matrix.runner == 'ubuntu-24.04'

@@ -325,5 +325,10 @@ elif [ "$#" -eq 2 ]; then
         --codex "$2" --installed-nearic "$UV_TOOL_BIN_DIR/nearic"
 fi
 
+if [ -n "${NEARIC_RUNTIME_ASSETS:-}" ]; then
+    python3 -B "$repository/tests/fixtures/runtime-package.py" "$NEARIC_RUNTIME_ASSETS" \
+        --operator "$UV_TOOL_BIN_DIR/nearic"
+fi
+
 uv tool uninstall nearic
 test ! -e "$UV_TOOL_BIN_DIR/nearic"

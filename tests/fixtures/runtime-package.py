@@ -12,6 +12,8 @@ import tarfile
 import tempfile
 import zipfile
 
+from runtime_service import fixture
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -62,7 +64,7 @@ def verify_catalog(assets, root, release):
     return catalog
 
 
-def verify_install(assets, root, release, catalog, shell):
+def verify_install(assets, root, release, catalog, shell, operator):
     home = root / (Path(shell).name + " clean home")
     home.mkdir()
     tools = home / "tools"
@@ -124,10 +126,38 @@ cp "$PAYLOAD" "$2"
     assert run(launcher, "--version") == version
     assert run(shell, "-c", install).splitlines()[-1] == version
     link.unlink()
-    link.write_text("another distribution")
-    run(shell, "-c", install, fail=True)
-    run(shell, "-c", 'source "$INSTALLER" --uninstall', fail=True)
-    assert link.read_text() == "another distribution"
+    if operator:
+        link.symlink_to(operator)
+    else:
+        link.write_text("another distribution")
+    original = digest(link)
+    alternate = link.with_name("nearic-runtime")
+    install_alternate = 'source "$INSTALLER" install && nearic-runtime --version'
+    output = run(shell, "-c", install_alternate)
+    assert "nearic-runtime login" in output and output.splitlines()[-1] == version
+    assert digest(link) == original
+    assert run(shell, "-c", install_alternate).splitlines()[-1] == version
+    installed_path = str(link.parent) + ":" + env["PATH"]
+    if operator:
+        run("nearic", "operator", "login", "--help", PATH=installed_path)
+    with fixture(home) as service:
+        service.approved = True
+        settings = {"PATH": installed_path, "NEARIC_ORIGIN": service.origin,
+                    "NEARIC_CA_FILE": str(service.cert)}
+        login = run("nearic-runtime", "login", **settings)
+        assert service.origin + "/oauth/device" in login and "private-fixture-device-code" not in login
+        run("nearic-runtime", "login", **settings)
+        denial = json.loads(run("nearic-runtime", "connect", **settings))
+        assert denial["outcome"] == "context_unverified"
+        assert service.starts == service.exchanges == service.refreshes == 1 and not service.channels and not service.pings
+    run(shell, "-c", 'source "$INSTALLER" --uninstall')
+    assert not alternate.is_symlink() and digest(link) == original
+    if operator:
+        run("nearic", "operator", "prepare", "--help", PATH=installed_path)
+        print("Installed operator wheel retained alongside nearic-runtime login, refresh and context rejection")
+    alternate.write_text("occupied")
+    run(shell, "-c", install_alternate, fail=True)
+    assert alternate.read_text() == "occupied" and digest(link) == original
 
     # An identical CLI on PATH lets every plugin work even with an empty cache.
     shutil.rmtree(home / ".local/share/nearic/runtime")
@@ -143,6 +173,7 @@ cp "$PAYLOAD" "$2"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
+    parser.add_argument("--operator", type=Path, help="also check coexistence with the installed operator wheel")
     args = parser.parse_args()
     assets = args.assets.resolve()
     release = json.loads((assets / "release.json").read_text())
@@ -153,7 +184,7 @@ def main():
         catalog = verify_catalog(assets, root, release)
         for shell in ("/bin/bash", "/bin/zsh"):
             if Path(shell).exists():
-                verify_install(assets, root, release, catalog, shell)
+                verify_install(assets, root, release, catalog, shell, args.operator)
 
 
 if __name__ == "__main__":
