@@ -82,7 +82,7 @@ func run(ctx context.Context, args []string) error {
 			q.Conversation = thread
 			q.Profile, err = codex.RuntimeProfile()
 			if err != nil {
-				return err
+				return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{"outcome": "context_unverified"})
 			}
 		}
 	default:

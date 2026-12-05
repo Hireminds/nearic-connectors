@@ -13,7 +13,8 @@ import (
 type runtimeAction struct {
 	ID, Route, Action, Device, Channel, Grant string
 	Deadline                                  time.Time
-	Sent, Cancelling                          bool
+	Sent, Accepted, Cancelling                bool
+	RetryUntil                                time.Time
 	Result                                    RuntimeResult
 }
 
@@ -69,10 +70,10 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	if done {
 		return s.reopen(ctx, &a)
 	}
-	if q.Action == "cancel" || a.Cancelling {
+	if q.Action == "cancel" {
 		return s.cancel(ctx, &a)
 	}
-	if time.Now().After(a.Deadline) {
+	if !a.Sent && !time.Now().Before(a.Deadline) {
 		return s.finish(&a, outcome("expired"))
 	}
 	if q.DeviceID != "" {
@@ -93,27 +94,33 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 		return s.finish(&a, outcome("access_revoked"))
 	}
 	a.Grant = s.p.Token.GrantID
+	if err = s.store(&a, false); err != nil {
+		return nil, err
+	}
+	checked, err := s.check(ctx, &a)
+	if err != nil {
+		return nil, err
+	}
+	if checked.Outcome == "access_revoked" {
+		return s.clearAccess(checked.Outcome)
+	}
+	if checked.Outcome != "ok" && checked.Outcome != "connected" {
+		return s.finish(&a, outcome(checked.Outcome))
+	}
 	if a.Channel == "" {
-		if a.Device == "" {
-			channels, err := ChannelsFor(ctx, s.db, route, a.Grant, "")
-			if err != nil {
-				return nil, err
-			}
-			if len(channels) == 1 {
-				a.Device = channels[0].Device.ID
-			}
-			if len(channels) > 1 {
-				devices := make([]ChannelDevice, 0, len(channels))
-				for _, c := range channels {
-					devices = append(devices, c.Device)
-				}
-				return RuntimeResult{"outcome": "selection_required", "devices": devices, "requestId": a.ID}, nil
-			}
+		reply, err := s.choose(ctx, &a, checked.Devices)
+		if err != nil || reply != nil {
+			return reply, err
 		}
 		if err = s.store(&a, false); err != nil {
 			return nil, err
 		}
-		result, err := UseChannel(ctx, s.client, route, a.Device, s.signed)
+		if !time.Now().Before(a.Deadline) {
+			return s.finish(&a, outcome("expired"))
+		}
+		dispatch, cancel := context.WithDeadline(ctx, a.Deadline)
+		defer cancel()
+		result, err := UseChannel(dispatch, s.client, route, a.Device, s.signed)
 		if err != nil {
 			return nil, err
 		}
@@ -138,38 +145,39 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	return s.diagnose(ctx, &a)
 }
 
-// A locally retained success identifies the original result. Recheck the
-// current grant at Service before revealing it, even in a resumed conversation.
+// Local cancellation and enrollment decisions have no device payload.
+// All grant-bound results require fresh authorization, including failures.
 func (s *runtimeSession) reopen(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
 	if a.Result == nil {
 		return nil, errUnsafeRoutes
 	}
 	a.Result["requestId"] = a.ID
-	if a.Result["outcome"] != "ok" && a.Result["outcome"] != "connected" {
+	if a.Grant == "" || a.Result["outcome"] == "cancelled" {
 		return a.Result, nil
 	}
-	if a.Grant == "" || a.Grant != s.p.Token.GrantID {
+	if a.Grant != s.p.Token.GrantID {
 		return outcome("access_revoked"), nil
 	}
 	auth, err := s.authorize(ctx)
 	if err != nil || auth["outcome"] != "authorized" {
 		return auth, err
 	}
-	if a.Sent {
-		return s.diagnose(ctx, a)
-	}
-	channel, err := UseChannel(ctx, s.client, a.Route, a.Device, s.signed)
+	checked, err := s.check(ctx, a)
 	if err != nil {
 		return nil, err
 	}
-	if channel.Outcome == "access_revoked" || channel.Outcome == "authorization_required" {
-		return s.clearAccess(channel.Outcome)
+	switch checked.Outcome {
+	case "access_revoked":
+		return s.clearAccess(checked.Outcome)
+	case "ok", "connected":
+	default:
+		return outcome(checked.Outcome), nil
 	}
-	if channel.Outcome != "connected" {
-		return outcome(channel.Outcome), nil
+	if a.Result["outcome"] == "connected" {
+		a.Result["device"] = checked.Device
 	}
-	if channel.ChannelID != a.Channel {
-		return outcome("request_conflict"), nil
+	if a.Result["outcome"] == "ok" {
+		return s.readDiagnostic(ctx, a)
 	}
 	return a.Result, nil
 }
@@ -179,39 +187,109 @@ func (s *runtimeSession) signed(ctx context.Context, path string, body []byte) (
 }
 
 func (s *runtimeSession) diagnose(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
-	operation := "read_status_result"
-	if !a.Sent {
-		operation = "get_status"
+	if a.Sent {
+		// Recover a lost response by reading first. A missing record can only
+		// restart an unacknowledged dispatch inside its original retry window.
+		result, err := s.status(ctx, a, "read_status_result")
+		if err != nil {
+			return nil, err
+		}
+		if result.Outcome != StatusRequestNotFound || a.Accepted || !time.Now().Before(a.RetryUntil) {
+			return s.statusReply(a, result)
+		}
+	} else {
+		a.RetryUntil = time.Now().Add(10 * time.Second)
+		if a.Deadline.Before(a.RetryUntil) {
+			a.RetryUntil = a.Deadline
+		}
 		a.Sent = true
-		a.Deadline = time.Now().Add(24 * time.Hour)
 		if err := s.store(a, false); err != nil {
 			return nil, err
 		}
 	}
-	body, err := json.Marshal(map[string]string{"operation": operation, "requestId": a.ID, "channelId": a.Channel, "deviceId": a.Device})
+	if !time.Now().Before(a.RetryUntil) {
+		return s.finish(a, outcome("expired"))
+	}
+	dispatch, cancel := context.WithDeadline(ctx, a.RetryUntil)
+	defer cancel()
+	result, err := s.status(dispatch, a, "get_status")
 	if err != nil {
 		return nil, err
+	}
+	return s.statusReply(a, result)
+}
+
+func (s *runtimeSession) readDiagnostic(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
+	result, err := s.status(ctx, a, "read_status_result")
+	if err != nil {
+		return nil, err
+	}
+	return s.statusReply(a, result)
+}
+
+func (s *runtimeSession) status(ctx context.Context, a *runtimeAction, operation string) (StatusResult, error) {
+	body, err := json.Marshal(map[string]string{"operation": operation, "requestId": a.ID, "channelId": a.Channel, "deviceId": a.Device})
+	if err != nil {
+		return StatusResult{}, err
 	}
 	req, err := s.signed(ctx, "/connector/v1/operation", body)
 	if err != nil {
-		return nil, err
+		return StatusResult{}, err
 	}
-	result, err := NewChannelStatusTransport(s.client, a.Channel).DoStatus(req, a.ID)
-	if err != nil {
-		return nil, err
-	}
+	return NewChannelStatusTransport(s.client, a.Channel).DoStatus(req, a.ID)
+}
+
+func (s *runtimeSession) statusReply(a *runtimeAction, result StatusResult) (RuntimeResult, error) {
 	reply := RuntimeResult{"outcome": string(result.Outcome), "requestId": a.ID, "channelId": a.Channel}
 	switch result.Outcome {
 	case StatusPending:
 		reply["retryAfterMs"] = result.RetryAfterMS
-		return reply, nil
+		a.Accepted = true
+		return reply, s.store(a, false)
 	case StatusOK:
 		reply["firmwareVersion"] = result.FirmwareVersion
 		reply["uptimeMs"] = result.UptimeMS
 	case StatusAccessRevoked:
 		return s.clearAccess("access_revoked")
+	case StatusAccessDenied, StatusContextUnverified:
+		return s.finish(a, outcome(string(result.Outcome)))
 	}
 	return s.finish(a, reply)
+}
+
+// Resolve abandoned actions before matching a new request or counting the
+// remaining login waiters. An attempted diagnostic can still be read.
+func (s *runtimeSession) expireAndRecover(ctx context.Context) error {
+	if s.p.Pending != nil && !time.Now().Before(s.p.Pending.Prompt.ExpiresAt) {
+		_, err := s.clearAccess("authorization_expired")
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE runtime_actions
+ SET finished=1,data=json_set(data,'$.Result',json_object('outcome','expired'))
+ WHERE finished=0 AND json_extract(data,'$.Sent')=0 AND json_extract(data,'$.Cancelling')=0
+ AND julianday(json_extract(data,'$.Deadline'))<=julianday('now')
+ AND route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, s.origin, s.p.ID)
+	if err != nil {
+		return err
+	}
+	// A lost cancellation reply must be resolved before any exchange can
+	// consume that code or attach a later request to it.
+	var data string
+	err = s.db.QueryRow(`SELECT data FROM runtime_actions WHERE finished=0
+ AND json_extract(data,'$.Cancelling')=1
+ AND route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, s.origin, s.p.ID).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var a runtimeAction
+	if err = json.Unmarshal([]byte(data), &a); err != nil {
+		return err
+	}
+	_, err = s.cancel(ctx, &a)
+	return err
 }
 
 func (s *runtimeSession) cancel(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
@@ -240,15 +318,18 @@ func (s *runtimeSession) cancel(ctx context.Context, a *runtimeAction) (RuntimeR
 	if err != nil {
 		return nil, err
 	}
-	if status == 200 && response.Outcome == "cancelled" {
-		s.p.Pending = nil
-		if err := s.save(); err != nil {
-			return nil, err
-		}
-		return s.finish(a, outcome("cancelled"))
+	reason := "cancelled"
+	switch {
+	case status == 200 && response.Outcome == "cancelled":
+	case status == 400 && (response.Error == "expired_token" || response.Error == "access_denied"):
+	case status == 400 && response.Error == "invalid_grant":
+		reason = "check_owner_access"
+	default:
+		return nil, ErrInvalidDeviceAuthorizationResponse
 	}
-	if response.Error == "invalid_grant" {
-		return s.finish(a, outcome("check_owner_access"))
+	s.p.Pending = nil
+	if err := s.save(); err != nil {
+		return nil, err
 	}
-	return nil, ErrInvalidDeviceAuthorizationResponse
+	return s.finish(a, outcome(reason))
 }

@@ -1,0 +1,93 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+)
+
+const channelCheckPath = "/connector/v1/channels/check"
+
+// Check is read-only even after a BOX reset. Only an explicit new operation
+// can call UseChannel and establish a route.
+func (s *runtimeSession) check(ctx context.Context, a *runtimeAction) (ChannelResult, error) {
+	fields := map[string]string{"channelKey": a.Route}
+	if a.Channel != "" {
+		fields["deviceId"] = a.Device
+		fields["channelId"] = a.Channel
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return ChannelResult{}, err
+	}
+	req, err := s.signed(ctx, channelCheckPath, body)
+	if err != nil {
+		return ChannelResult{}, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return ChannelResult{}, err
+	}
+	defer resp.Body.Close()
+	data, err := readConnectorResponse(resp.Body)
+	if err != nil {
+		return ChannelResult{}, err
+	}
+	var result ChannelResult
+	if json.Unmarshal(data, &result) != nil {
+		return ChannelResult{}, ErrInvalidChannelResponse
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		switch result.Outcome {
+		case "access_revoked", "access_denied", "context_unverified":
+			return ChannelResult{Outcome: result.Outcome}, nil
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ChannelResult{}, ErrInvalidChannelResponse
+	}
+	if a.Channel != "" {
+		if result.Outcome != "connected" || result.ChannelID != a.Channel || result.Device == nil || !result.Device.valid() || result.Device.ID != a.Device {
+			return ChannelResult{}, ErrInvalidChannelResponse
+		}
+		return result, nil
+	}
+	if result.Outcome != "ok" || result.Devices == nil {
+		return ChannelResult{}, ErrInvalidChannelResponse
+	}
+	seen := make(map[string]bool)
+	for _, device := range result.Devices {
+		if !device.valid() || seen[device.ID] {
+			return ChannelResult{}, ErrInvalidChannelResponse
+		}
+		seen[device.ID] = true
+	}
+	return result, nil
+}
+
+func (s *runtimeSession) choose(ctx context.Context, a *runtimeAction, devices []ChannelDevice) (RuntimeResult, error) {
+	if len(devices) == 0 {
+		return s.finish(a, outcome("no_devices"))
+	}
+	if a.Device == "" {
+		channels, err := ChannelsFor(ctx, s.db, a.Route, a.Grant, "")
+		if err != nil {
+			return nil, err
+		}
+		if len(channels) == 1 {
+			a.Device = channels[0].Device.ID
+		}
+		if len(channels) == 0 && len(devices) == 1 {
+			a.Device = devices[0].ID
+		}
+	}
+	if a.Device == "" {
+		return RuntimeResult{"outcome": "selection_required", "devices": devices, "requestId": a.ID}, nil
+	}
+	for _, device := range devices {
+		if device.ID == a.Device {
+			return nil, nil
+		}
+	}
+	return s.finish(a, outcome("access_denied"))
+}

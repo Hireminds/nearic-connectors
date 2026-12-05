@@ -98,6 +98,9 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	if err = s.load(ctx); err != nil {
 		return outcome("installation_unavailable")
 	}
+	if err = s.expireAndRecover(ctx); err != nil {
+		return outcome("temporarily_unavailable")
+	}
 	var result RuntimeResult
 	if login {
 		// Explicit login must discover revocation even while the cached token is young.

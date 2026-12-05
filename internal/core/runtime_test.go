@@ -13,12 +13,14 @@ import (
 
 type runtimeFixture struct {
 	sync.Mutex
-	origin                                         string
-	starts, exchanges, cancels, pings, reads, uses int
-	denied, revoked, losePing, loseRefresh         bool
-	grant, rotation, device                        string
-	devices                                        int
-	channels                                       map[string]string
+	reset, offline, dropBefore, missing, expireCancel, loseCancel bool
+	firstID                                                       string
+	origin                                                        string
+	starts, exchanges, cancels, pings, reads, uses                int
+	denied, revoked, losePing, loseRefresh                        bool
+	grant, rotation, device                                       string
+	devices                                                       int
+	channels                                                      map[string]string
 }
 
 func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,6 +45,15 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.FormValue("grant_type") {
 		case "urn:nearic:grant-type:cancel_device_code":
 			f.cancels++
+			if f.loseCancel {
+				f.loseCancel = false
+				http.Error(w, "lost", 503)
+				return
+			}
+			if f.expireCancel {
+				write(400, map[string]string{"error": "expired_token"})
+				return
+			}
 			write(200, outcome("cancelled"))
 			return
 		case "refresh_token":
@@ -66,6 +77,30 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.exchanges++
 		}
 		write(200, map[string]any{"grantId": f.grant, "token_type": "Bearer", "scope": runtimeScope, "access_token": "private-access", "refresh_token": refresh, "expires_in": 3600})
+	case channelCheckPath:
+		if f.revoked {
+			write(403, outcome("access_revoked"))
+			return
+		}
+		var q struct{ ChannelKey, DeviceID, ChannelID string }
+		json.NewDecoder(r.Body).Decode(&q)
+		device := ChannelDevice{ID: f.device, Name: "Kitchen"}
+		if q.ChannelID != "" {
+			if f.reset || q.ChannelID != f.channels[q.ChannelKey] || q.DeviceID != device.ID {
+				write(403, outcome("access_denied"))
+				return
+			}
+			write(200, ChannelResult{Outcome: "connected", ChannelID: q.ChannelID, Device: &device})
+			return
+		}
+		devices := []ChannelDevice{}
+		if f.devices > 0 {
+			devices = append(devices, device)
+		}
+		if f.devices > 1 {
+			devices = append(devices, ChannelDevice{ID: NewOperationID(), Name: "Office"})
+		}
+		write(200, RuntimeResult{"outcome": "ok", "devices": devices})
 	case ChannelUsePath:
 		if f.revoked {
 			write(403, outcome("access_revoked"))
@@ -98,6 +133,23 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch q.Operation {
 		case "get_status":
 			f.pings++
+			if f.dropBefore {
+				f.firstID = q.RequestID
+				f.dropBefore = false
+				f.missing = true
+				http.Error(w, "before acceptance", 503)
+				return
+			}
+			if f.firstID != "" && q.RequestID != f.firstID {
+				http.Error(w, "request changed", 400)
+				return
+			}
+			f.missing = false
+			if f.offline {
+				reply["outcome"] = "device_unavailable"
+				write(200, reply)
+				return
+			}
 			if f.losePing {
 				http.Error(w, "lost", 503)
 				return
@@ -107,6 +159,10 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(202, reply)
 		case "read_status_result":
 			f.reads++
+			if f.missing {
+				write(404, outcome("request_not_found"))
+				return
+			}
 			reply["outcome"] = "ok"
 			reply["firmwareVersion"] = "fixture"
 			reply["uptimeMs"] = 12
@@ -305,5 +361,112 @@ func TestConcurrentRuntimeStartAndSharedCancellation(t *testing.T) {
 	expectRuntime(t, f.invoke(ctx, r, a), "cancelled")
 	if f.uses != 1 {
 		t.Fatal("cancelled operation resumed")
+	}
+}
+
+func TestRuntimeReadOnlyAndRetry(t *testing.T) {
+	for _, scenario := range []string{"reset", "offline-revoked", "selection-revoked", "lost-before", "accepted-missing", "deadline"} {
+		t.Run(scenario, func(t *testing.T) {
+			r, f := newRuntimeFixture(t)
+			ctx := context.Background()
+			q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID()}
+			call := func(action, want string) RuntimeResult {
+				t.Helper()
+				q.Action = action
+				return expectRuntime(t, f.invoke(ctx, r, q), want)
+			}
+			call("connect", "authorization_pending")
+			allowPoll(t, r)
+			call("continue", "connected")
+			switch scenario {
+			case "reset":
+				f.reset = true
+				call("continue", "access_denied")
+				if f.uses != 1 {
+					t.Fatal("read recreated channel")
+				}
+			case "offline-revoked":
+				f.offline = true
+				call("ping", "device_unavailable")
+				f.revoked = true
+				if call("continue", "access_revoked")["channelId"] != nil {
+					t.Fatal("leaked channel")
+				}
+			case "selection-revoked":
+				// Reproduce two saved routes. Neither cached device may be disclosed.
+				db, err := OpenRoutes(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(`INSERT INTO channels SELECT channel_key,grant_id,?,?,? FROM channels LIMIT 1`, NewOperationID(), NewOperationID(), "Former BOX")
+				db.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.devices = 2
+				f.revoked = true
+				if call("connect", "access_revoked")["devices"] != nil {
+					t.Fatal("leaked choices")
+				}
+			case "lost-before":
+				f.dropBefore = true
+				call("ping", "temporarily_unavailable")
+				call("continue", "pending")
+				call("continue", "ok")
+				if f.pings != 2 {
+					t.Fatal("unacknowledged request was not retried")
+				}
+			case "accepted-missing":
+				call("ping", "pending")
+				f.missing = true
+				call("continue", "request_not_found")
+				if f.pings != 1 {
+					t.Fatal("reissued accepted request")
+				}
+			case "deadline":
+				f.dropBefore = true
+				call("ping", "temporarily_unavailable")
+				expireAction(t, "RetryUntil")
+				call("continue", "request_not_found")
+				if f.pings != 1 {
+					t.Fatal("dispatched after deadline")
+				}
+			}
+		})
+	}
+}
+
+func expireAction(t *testing.T, field string) {
+	t.Helper()
+	db, err := OpenRoutes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`UPDATE runtime_actions SET data=json_set(data,?,?) WHERE finished=0`, "$."+field, time.Now().Add(-24*time.Hour).UTC().Format(time.RFC3339))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeExpiredWaitersAndLostCancellation(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	ctx := context.Background()
+	a := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+	b := a
+	b.Conversation = NewOperationID()
+	expectRuntime(t, f.invoke(ctx, r, a), "authorization_pending")
+	expireAction(t, "Deadline")
+	expectRuntime(t, f.invoke(ctx, r, b), "authorization_pending")
+	f.loseCancel = true
+	b.Action = "cancel"
+	expectRuntime(t, f.invoke(ctx, r, b), "temporarily_unavailable")
+	f.expireCancel = true
+	a.Action = "ping"
+	expectRuntime(t, f.invoke(ctx, r, a), "authorization_pending")
+	b.Action = "continue"
+	expectRuntime(t, f.invoke(ctx, r, b), "cancelled")
+	if f.starts != 2 || f.cancels != 2 || f.exchanges != 0 || f.pings != 0 {
+		t.Fatal("expired waiter retained or late grant consumed")
 	}
 }
