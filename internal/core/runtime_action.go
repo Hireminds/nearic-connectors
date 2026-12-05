@@ -150,44 +150,45 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	if checked.Outcome != "ok" && checked.Outcome != "connected" {
 		return s.finish(&a, outcome(checked.Outcome))
 	}
-	if a.Channel == "" {
-		reply, err := s.choose(ctx, &a, checked.Devices)
-		if err != nil || reply != nil {
-			return reply, err
-		}
-		if err = s.store(&a, false); err != nil {
-			return nil, err
-		}
-		if !time.Now().Before(a.Deadline) {
-			return s.finish(&a, outcome("expired"))
-		}
-		dispatch, cancel := context.WithDeadline(ctx, a.Deadline)
-		defer cancel()
-		result, err := UseChannel(dispatch, s.client, a.Key, a.Device, s.signed)
-		if err != nil {
-			return nil, err
-		}
-		switch result.Outcome {
-		case "connected":
-			if err = RememberChannel(ctx, s.db, a.Key, a.Grant, result); err != nil {
-				return nil, err
-			}
-			a.Channel = result.ChannelID
-			a.Device = result.Device.ID
-			if a.Action == "connect" {
-				return s.activate(ctx, &a, result.Device)
-			}
-		case "no_devices":
-			return s.finish(&a, RuntimeResult{"outcome": "no_devices", "bindingUrl": s.origin + "/box"})
-		case "selection_required":
-			return RuntimeResult{"outcome": result.Outcome, "devices": result.Devices, "requestId": a.ID}, nil
-		case "access_revoked", "authorization_required":
-			return s.clearAccess(result.Outcome)
-		default:
-			return s.finish(&a, outcome(result.Outcome))
-		}
+	if a.Action == "ping" {
+		return s.diagnose(ctx, &a)
 	}
-	return s.diagnose(ctx, &a)
+	if a.Channel != "" {
+		return s.activate(ctx, &a, checked.Device)
+	}
+	reply, err := s.choose(ctx, &a, checked.Devices)
+	if err != nil || reply != nil {
+		return reply, err
+	}
+	if err = s.store(&a, false); err != nil {
+		return nil, err
+	}
+	if !time.Now().Before(a.Deadline) {
+		return s.finish(&a, outcome("expired"))
+	}
+	dispatch, cancel := context.WithDeadline(ctx, a.Deadline)
+	defer cancel()
+	result, err := UseChannel(dispatch, s.client, a.Key, a.Device, s.signed)
+	if err != nil {
+		return nil, err
+	}
+	switch result.Outcome {
+	case "connected":
+		if err = RememberChannel(ctx, s.db, a.Key, a.Grant, result); err != nil {
+			return nil, err
+		}
+		a.Channel = result.ChannelID
+		a.Device = result.Device.ID
+		return s.activate(ctx, &a, result.Device)
+	case "no_devices":
+		return s.finish(&a, RuntimeResult{"outcome": "no_devices", "bindingUrl": s.origin + "/box"})
+	case "selection_required":
+		return RuntimeResult{"outcome": result.Outcome, "devices": result.Devices, "requestId": a.ID}, nil
+	case "access_revoked", "authorization_required":
+		return s.clearAccess(result.Outcome)
+	default:
+		return s.finish(&a, outcome(result.Outcome))
+	}
 }
 
 // Local cancellation and enrollment decisions have no device payload.
@@ -228,6 +229,14 @@ func (s *runtimeSession) reopen(ctx context.Context, a *runtimeAction) (RuntimeR
 		return s.cancelled(ctx, a)
 	}
 	if a.Result["outcome"] == "connected" {
+		active, err := s.active(a.Route)
+		if err != nil {
+			return nil, err
+		}
+		if active.Key != a.Key || active.Channel != a.Channel || active.Device != a.Device {
+			return outcome("connect_required"), nil
+		}
+		a.Result["session"] = active.Name
 		a.Result["device"] = checked.Device
 	}
 	if a.Result["outcome"] == "ok" {
@@ -252,7 +261,8 @@ func (s *runtimeSession) diagnose(ctx context.Context, a *runtimeAction) (Runtim
 		if err != nil {
 			return nil, err
 		}
-		if active.Channel != a.Channel || a.Generation != "" && active.Generation != a.Generation || result.Outcome != StatusRequestNotFound || a.Accepted || !time.Now().Before(a.RetryUntil) {
+		sameDestination := active.Owner == a.Route && active.Key == a.Key && active.Generation == a.Generation && active.Device == a.Device && active.Channel == a.Channel
+		if !sameDestination || result.Outcome != StatusRequestNotFound || a.Accepted || !time.Now().Before(a.RetryUntil) {
 			return s.statusReply(a, result)
 		}
 	} else {

@@ -62,9 +62,15 @@ func (s *runtimeSession) manage(ctx context.Context, q RuntimeRequest, route str
 	if s.p.Token.GrantID == "" {
 		return result, nil
 	}
-	active, err := s.active(route)
-	if err != nil {
-		return nil, err
+	// Listing is independent of the caller's current BOX. A removed BOX
+	// must not prevent discovery of other authorized sessions.
+	var active localSession
+	if q.Action == "status" {
+		var err error
+		active, err = s.active(route)
+		if err != nil {
+			return nil, err
+		}
 	}
 	verified, err := s.verify(ctx, active)
 	if err != nil || (verified["outcome"] != "connected" && verified["outcome"] != "ok") {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 )
 
 type sessionTest struct {
@@ -107,6 +108,7 @@ func TestExclusiveTransferRace(t *testing.T) {
 		t.Fatal(first, second)
 	}
 	x.call(a, "ping", "connect_required")
+	x.call(a, "continue", "connect_required")
 	x.call(b, "connect", "request_conflict")
 	x.call(c, "connect", "request_conflict")
 }
@@ -147,7 +149,17 @@ func TestDisconnectLogoutAndRevocation(t *testing.T) {
 	if x.call(b, "status", "status")["session"] == nil {
 		t.Fatal("disconnect affected another caller")
 	}
+	var before runtimeProfile
+	editProfile(t, x.r, func(p *runtimeProfile) { before = *p })
 	x.call(RuntimeRequest{}, "logout", "logged_out")
+	editProfile(t, x.r, func(p *runtimeProfile) {
+		if p.ID == before.ID || p.KeyID == before.KeyID || p.Key.Equal(before.Key) || p.Token.GrantID != "" || p.Pending != nil {
+			t.Fatal("logout retained installation credentials")
+		}
+	})
+	old := a
+	old.RequestID = first["requestId"].(string)
+	x.call(old, "continue", "request_not_found")
 	x.call(b, "ping", "connect_required")
 	if x.call(b, "status", "status")["signedIn"] != false {
 		t.Fatal("still signed in")
@@ -252,5 +264,93 @@ func TestNoRedispatchAfterDisconnect(t *testing.T) {
 	x.call(a, "continue", "request_not_found")
 	if x.f.pings != 1 {
 		t.Fatal("retried on disconnected channel")
+	}
+}
+
+func TestNoRedispatchAfterTransfer(t *testing.T) {
+	x, a, b := scenario(t)
+	x.enroll(a, "design")
+	x.f.dropBefore = true
+	x.call(a, "ping", "temporarily_unavailable")
+	b.Session = "design"
+	b.Transfer = x.call(b, "connect", "transfer_required")["transfer"].(string)
+	x.call(b, "connect", "connected")
+	x.call(a, "continue", "request_not_found")
+	if x.f.pings != 1 || x.f.reads != 1 {
+		t.Fatal("expected historical read only")
+	}
+}
+
+func TestLogoutDuringEnrollment(t *testing.T) {
+	x, a, b := scenario(t)
+	pending := x.call(a, "connect", "authorization_pending")
+	x.call(RuntimeRequest{}, "logout", "logged_out")
+	next := x.call(b, "connect", "authorization_pending")
+	if next["installationId"] == pending["installationId"] || next["fingerprint"] == pending["fingerprint"] {
+		t.Fatal("reused enrollment identity")
+	}
+	allowPoll(t, x.r)
+	x.call(b, "continue", "connected")
+	x.call(a, "continue", "request_not_found")
+	x.call(a, "ping", "connect_required")
+}
+
+func TestResetCannotRecreateSavedChannel(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "design")
+	x.f.reset = true
+	x.call(a, "connect", "access_denied")
+	x.call(a, "ping", "access_denied")
+	if x.f.uses != 1 || x.f.pings != 0 {
+		t.Fatal("recreated denied destination")
+	}
+}
+
+func TestListDespiteRemovedActiveDevice(t *testing.T) {
+	x, a, b := scenario(t)
+	x.enroll(a, "design")
+	x.f.device = NewOperationID()
+	b.Session = "docs"
+	x.call(b, "connect", "connected")
+	x.call(a, "status", "access_denied")
+	list := x.call(a, "sessions", "sessions")["sessions"].([]RuntimeResult)
+	if len(list) != 1 || list[0]["session"] != "docs" || list[0]["active"] != false {
+		t.Fatal(list)
+	}
+}
+
+func TestDelayedCheckCannotCommitExpiredRestore(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "design")
+	ctx := context.Background()
+	db, err := OpenRoutes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := runtimeSession{Runtime: x.r, db: db}
+	if err = s.load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := scanSession(db.QueryRow(selectSession + "WHERE l.name='design'"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.f.checkDelay = 40 * time.Millisecond
+	op := runtimeAction{ID: NewOperationID(), Route: before.Owner, Key: before.Key, Grant: s.p.Token.GrantID, Generation: before.Generation, Channel: before.Channel, Device: before.Device, Action: "connect", Deadline: time.Now().Add(20 * time.Millisecond)}
+	x.f.Unlock()
+	checked, err := s.check(ctx, &op)
+	x.f.Lock()
+	if err != nil || checked.Outcome != "connected" {
+		t.Fatal(checked, err)
+	}
+	result, err := s.activate(ctx, &op, checked.Device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectRuntime(t, result, "expired")
+	after, err := s.active(before.Owner)
+	if err != nil || before != after {
+		t.Fatal("expired restore changed binding", err)
 	}
 }

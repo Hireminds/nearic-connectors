@@ -38,15 +38,21 @@ func TestAddressPrecedence(t *testing.T) {
 	check("portable", "agent", "chat")
 	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("CODEX_THREAD_ID", id)
+	check("conflict", "", "")
+	os.Unsetenv("NEARIC_CONTEXT_ID")
+	check("conflict", "", "")
+	os.Unsetenv("NEARIC_CONTEXT_PROFILE")
 	profile, err := filepath.EvalSymlinks(os.Getenv("CODEX_HOME"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("codex", profile, id)
 	t.Setenv("CLAUDECODE", "1")
-	check("codex", "", "")
+	check("conflict", "", "")
 	os.Unsetenv("CODEX_THREAD_ID")
 	check("claude", "", "")
+	t.Setenv("NEARIC_CONTEXT_ID", "chat")
+	check("conflict", "", "")
 }
 
 func TestCommandOptions(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -30,7 +31,8 @@ func (s *runtimeSession) registerShell(id string, pid int) bool {
 	if pid <= 0 || int(int32(pid)) != pid || syscall.Kill(pid, 0) != nil {
 		return false
 	}
-	if _, err := s.db.Exec("INSERT OR IGNORE INTO shells VALUES(?,?)", id, pid); err != nil {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO shells SELECT ?,? WHERE NOT EXISTS
+ (SELECT 1 FROM conversations WHERE namespace='["terminal","shell"]' AND native=?)`, id, pid, id); err != nil {
 		return false
 	}
 	var saved int
@@ -217,6 +219,11 @@ func (s *runtimeSession) resolve(ctx context.Context, a *runtimeAction) (Runtime
 	if a.Device == "" {
 		a.Device = v.Device
 	}
+	// Reopening an established session verifies the exact saved channel.
+	// A reset or denial cannot silently register a replacement.
+	if a.Device == v.Device {
+		a.Channel = v.Channel
+	}
 	return nil, nil
 }
 
@@ -226,6 +233,14 @@ func (s *runtimeSession) activate(ctx context.Context, a *runtimeAction, device 
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Both a fresh registration and a read-only restore can return after
+	// the original local deadline. Neither may replace the active binding.
+	if !time.Now().Before(a.Deadline) {
+		if err = tx.Rollback(); err != nil {
+			return nil, err
+		}
+		return s.finish(a, outcome("expired"))
+	}
 	if _, err = tx.Exec("UPDATE local_sessions SET owner=NULL,generation=? WHERE owner=? AND key<>?", NewOperationID(), a.Route, a.Key); err != nil {
 		return nil, err
 	}

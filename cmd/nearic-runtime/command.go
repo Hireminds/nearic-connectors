@@ -51,9 +51,10 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 	claude := present("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "NEARIC_CLAUDE_BIN")
 	thread := os.Getenv("CODEX_THREAD_ID")
 	nativeCodex := present("CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI", "CODEX_TOOL_CALL_ID")
+	portable := present("NEARIC_CONTEXT_PROFILE", "NEARIC_CONTEXT_ID")
 	switch {
-	case claude && nativeCodex:
-		q.Platform = "codex" // Incomplete address, rejected even for profile-wide commands.
+	case (claude && nativeCodex) || (portable && (claude || nativeCodex)):
+		q.Platform = "conflict" // Incomplete address, rejected even for profile-wide commands.
 	case claude:
 		q.Platform = "claude"
 		claudeAddress(&q)
@@ -62,7 +63,7 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 		if profile, err := codex.RuntimeProfile(); err == nil && thread != "" {
 			q.Platform, q.Profile, q.Conversation = "codex", profile, thread
 		}
-	case present("NEARIC_CONTEXT_PROFILE", "NEARIC_CONTEXT_ID"):
+	case portable:
 		q.Platform, q.Profile, q.Conversation = "portable", os.Getenv("NEARIC_CONTEXT_PROFILE"), os.Getenv("NEARIC_CONTEXT_ID")
 	case os.Getenv("NEARIC_SHELL_ID") != "":
 		q.Platform, q.Profile, q.Conversation = "terminal", "shell", os.Getenv("NEARIC_SHELL_ID")

@@ -108,6 +108,14 @@ func (s *runtimeSession) clearAccess(reason string) (RuntimeResult, error) {
 	s.p.Pending = nil
 	s.p.Token = DeviceAccessToken{}
 	s.p.Rotation = ""
+	// The service binds an installation to its original account even after
+	// revocation. Explicit logout must allow enrollment by another owner.
+	if reason == "logged_out" {
+		s.p, err = newProfile()
+		if err != nil {
+			return nil, err
+		}
+	}
 	data, err := json.Marshal(s.p)
 	if err != nil {
 		return nil, err

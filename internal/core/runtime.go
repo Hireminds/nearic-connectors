@@ -194,6 +194,14 @@ func (s *runtimeSession) save() error {
 	return err
 }
 
+func newProfile() (runtimeProfile, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return runtimeProfile{}, err
+	}
+	return runtimeProfile{ID: NewOperationID(), KeyID: NewOperationID(), Key: key}, nil
+}
+
 func (s *runtimeSession) load(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, runtimeSchema+sessionSchema); err != nil {
 		return err
@@ -201,11 +209,11 @@ func (s *runtimeSession) load(ctx context.Context) error {
 	var data []byte
 	err := s.db.QueryRowContext(ctx, "SELECT data FROM runtime_profile WHERE origin=?", s.origin).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, key, err := ed25519.GenerateKey(rand.Reader)
+		s.p, err = newProfile()
 		if err != nil {
 			return err
 		}
-		s.p = runtimeProfile{ID: NewOperationID(), KeyID: NewOperationID(), Key: key}
+
 		if err = s.save(); err != nil {
 			return err
 		}

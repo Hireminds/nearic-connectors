@@ -12,6 +12,7 @@ import (
 )
 
 type runtimeFixture struct {
+	checkDelay time.Duration
 	sync.Mutex
 	reset, offline, dropBefore, missing, expireCancel, loseCancel, loseExchange bool
 	firstID                                                                     string
@@ -82,6 +83,7 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		write(200, map[string]any{"grantId": f.grant, "token_type": "Bearer", "scope": runtimeScope, "access_token": "private-access", "refresh_token": refresh, "expires_in": 3600})
 	case channelCheckPath:
+		time.Sleep(f.checkDelay)
 		if f.revoked {
 			write(403, outcome("access_revoked"))
 			return
