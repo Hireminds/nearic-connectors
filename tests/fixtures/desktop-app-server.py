@@ -122,6 +122,8 @@ class AppServer:
         self.inbox = queue.Queue()
         self.pending = []
         self.approval_thread = None
+        self.approval_server = SERVER
+        self.approval_tools = TOOLS
         self.tool_approvals = 0
         self.process = subprocess.Popen(
             [codex, "app-server", "--stdio", "--disable", "apps", "--disable", "hooks",
@@ -170,8 +172,8 @@ class AppServer:
             if "method" in message and "id" in message:
                 params = message.get("params", {})
                 if (message["method"] == "mcpServer/elicitation/request" and self.approval_thread
-                    and params.get("threadId") == self.approval_thread and params.get("serverName") == SERVER
-                    and any(tool in json.dumps(params) for tool in TOOLS)):
+                    and params.get("threadId") == self.approval_thread and params.get("serverName") == self.approval_server
+                    and any(tool in json.dumps(params) for tool in self.approval_tools)):
                     self.send({"id":message["id"],"result":{"action":"accept"}})
                     self.tool_approvals += 1
                     continue

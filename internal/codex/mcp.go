@@ -126,6 +126,13 @@ func desktopProbe(_ context.Context, call rpcRequest) toolsResult {
 }
 
 func serve(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) toolsResult) error {
+	return serveTools(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
+		result := callTool(ctx, call)
+		return result, successfulOutcome(result.Outcome)
+	})
+}
+
+func serveTools(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) (any, bool)) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if stream, ok := in.(io.ReadCloser); ok {
@@ -166,7 +173,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 		}
 	}
 	callReply := func(call rpcRequest, reply map[string]any) {
-		result := callTool(ctx, call)
+		result, success := callTool(ctx, call)
 		payload, err := json.Marshal(result)
 		if err != nil {
 			cancel(err)
@@ -174,7 +181,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 		}
 		reply["result"] = map[string]any{
 			"content": []map[string]string{{"type": "text", "text": string(payload)}},
-			"isError": !successfulOutcome(result.Outcome),
+			"isError": !success,
 		}
 		write(reply)
 	}
@@ -208,7 +215,7 @@ readRequests:
 		case "tools/list":
 			reply["result"] = map[string]any{"tools": tools}
 		case "tools/call":
-			if call.Params.Name != status {
+			if call.Params.Name != status && call.Params.Name != continueOperation {
 				callReply(call, reply)
 				continue
 			}

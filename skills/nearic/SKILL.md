@@ -1,21 +1,23 @@
 ---
 name: nearic
-description: Connect this conversation to the user's Nearic BOX or check whether the BOX responds now. Use for requests to connect, ping, or get a live device status, including «подключи колонку» and «проверь связь с BOX».
+description: Connect this conversation to a Nearic BOX, continue or cancel a waiting connection, or request a live diagnostic. Use for «подключи колонку», «проверь связь с BOX» and similar requests.
 ---
 
-Run the requested action in the current conversation. Prefer the Nearic MCP tools. If the host provides an addressable shell instead, run the equivalent command as a single Bash call.
+Act in the current conversation. Choose one integration per request, even when both a project skill and a plugin are installed. Prefer the native Nearic tools. In Codex choose the local `nearic_runtime` server. Use the older hosted integration only when the user has chosen that integration. If the local plugin fails, report the failure and help repair its installation.
 
-| Action | MCP | Shell |
+| Request | Native tool | Addressable CLI |
 | --- | --- | --- |
-| Connect this chat | `nearic_use` | `nearic init` |
-| Ask the BOX for a fresh status | `nearic_status` | `nearic ping` |
+| Connect this chat | `nearic_use` | `nearic connect` |
+| Check the BOX now, only on a diagnostic request | `nearic_status` | `nearic ping` |
+| Continue or recover a saved operation | `nearic_continue` | `nearic continue` |
+| Cancel at the user's request | `nearic_cancel` | `nearic cancel` |
 
-Start without arguments. For a fresh ping that returns `channel_required`, connect this chat once, then repeat the ping after `connected`. Do this within the original request. If a BOX was already selected, use it for both steps.
+Use the CLI only when this host supplies the conversation to shell commands. In Claude Code use `"$NEARIC_CLAUDE_BIN"` in place of `nearic` when provided by the plugin. When the full operator package owns the command name, use the standalone `nearic-runtime` for the table above. An older signed shell installation uses `nearic init` for connection. If the available integration is unclear, check its tools or CLI help first. If missing, offer the Nearic plugin for this client or the standalone CLI where supported. OpenClaw needs its Gateway adapter for the conversation address. Keep credentials and state outside the project.
 
-If MCP returns `pending` with a `requestId`, call `nearic_status` again with that same `requestId` in this chat. Continue reading that request within the same user turn until a terminal result or the client's deadline. Keep the chosen BOX if one was supplied. The service waits for the result on reads. Do not start another ping or ask the user to repeat the request. If the client deadline expires, report that no fresh answer was received.
+Start without arguments. On `connected`, tell the user the selected BOX name and finish the connection request. Leave voice settings alone.
 
-On `selection_required`, show the returned device names, ask which BOX to use, then continue with its returned `deviceId` (shell: `--device DEVICE_ID`). On `no_devices`, tell the user their account has no available BOX.
-
-For a connection request, report the selected BOX. For a ping, report the fresh device response. Registration alone or an earlier status cannot confirm the current ping. To read an earlier result, use its request ID in the original chat. Only start a channel automatically for a fresh ping returning `channel_required`.
-
-If Nearic needs authorization in Codex Desktop, ask the user to connect the plugin through the browser once. The same access is used in other chats in this Codex profile. If the Linux installation reports that ping authorization is required, ask the user to run `nearic login` in their own terminal and approve it in a browser. One approval covers other chats on that installation. Stop and report an access refusal, unverified context or network failure. Never request keys, tokens or a conversation ID.
+- On `authorization_pending`, immediately show the returned browser link, user code and any installation comparison fields. Explain what to approve. While the conversation stays active, wait the indicated interval and continue the saved request here until resolved or the client deadline. Keep secrets, callback URLs, tokens and conversation IDs out of chat.
+- On `selection_required`, show the available names, ask which BOX to use, then continue with its returned `deviceId` (CLI `--device`). For older integrations with only connect and status, repeat the requested action with that selection. On `no_devices`, explain that this account has no available BOX.
+- On `pending`, respect `retryAfterMs` and continue with the returned `requestId` (CLI `--request-id`). For older MCP integrations read a pending diagnostic with `nearic_status` and that same request ID. A fresh diagnostic that returns `channel_required` needs one connection followed by the requested diagnostic.
+- After a timeout or interruption, offer **Continue** in this conversation. Resume by conversation alone when the ID is unavailable. Never start another diagnostic to recover an earlier answer.
+- Report a live response only for a successful diagnostic, including firmware and uptime. Distinguish unavailable BOX, missing fresh answer, cancellation, expiry, refusal and revoked access. On `context_unverified`, explain that the host needs a conversation-aware adapter. Never infer or supply a conversation address.
