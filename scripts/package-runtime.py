@@ -107,7 +107,11 @@ def build_catalog(source, root, destination, revision, version, checksums):
     write_archive(destination / "nearic-skill.tar.gz", catalog / "skills/nearic")
     package = root / "package"
     shutil.copytree(catalog / "plugins/openclaw", package)
-    write_archive(destination / "nearic-openclaw.tgz", package)
+    gateway = destination / "nearic-openclaw.tgz"
+    write_archive(gateway, package)
+    template = (templates / "install-openclaw.sh.in").read_text()
+    installer = template.replace("@VERSION@", version).replace("@SHA256@", digest(gateway))
+    (destination / "install-openclaw.sh").write_text(installer, encoding="utf-8")
     shutil.copyfile(source / "skills/nearic/SKILL.md", destination / "SKILL.md")
 
 
