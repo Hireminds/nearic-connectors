@@ -16,10 +16,10 @@ nearic_binary() (
     esac
     target="$os-$arch"
     case "$target" in
-        linux-amd64) expected=97a9b59fe43a5fd11fed5cf7779d0cd1bde3fe601fc8d2d03fbfe68528527f88 ;;
-        linux-arm64) expected=4e598042fd90a59d7ee335e2bc5bdd32e986fab1e51f857a71e855d37fc06a28 ;;
-        darwin-amd64) expected=26d186573ddd23d3008c1e617085e352790291d27cc0cb711744cb52de99de98 ;;
-        darwin-arm64) expected=a855dff8fdaae20b96f958cd5f8348002ca28a682a0556129a25a07c3f69aeff ;;
+        linux-amd64) expected=41977a7657fa8d0d72c2d55a0fc01c7832b3244e2d8278090c1d1260325a6aae ;;
+        linux-arm64) expected=cea64178611cbc194c0d90480c23471a1fc9dc7b59b6101622755ab03beb8962 ;;
+        darwin-amd64) expected=c43ddc3fd1615ccb243d743b0732b4d6421c525779b513e51f342b04e7267f85 ;;
+        darwin-arm64) expected=f7c4f341484e84d8fb28c4c750be269084699becff7081ebd2f36e947f02e620 ;;
     esac
     verified() {
         [ -f "$1" ] && [ -x "$1" ] || return 1
@@ -47,7 +47,7 @@ nearic_binary() (
         trap 'rm -f "$temporary"' EXIT
         trap 'exit 1' HUP INT TERM
         curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.0-preview.g4de1f511f216/nearic-'"$target"
+            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.0-preview.g72ea901e75f5/nearic-'"$target"
         chmod 700 "$temporary"
         if ! verified "$temporary"; then
             echo 'Nearic download failed SHA-256 verification.' >&2
