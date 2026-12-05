@@ -1,0 +1,309 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type runtimeFixture struct {
+	sync.Mutex
+	origin                                         string
+	starts, exchanges, cancels, pings, reads, uses int
+	denied, revoked, losePing, loseRefresh         bool
+	grant, rotation, device                        string
+	devices                                        int
+	channels                                       map[string]string
+}
+
+func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.Lock()
+	defer f.Unlock()
+	if r.Header.Get("Signature") == "" || r.Header.Get("Content-Digest") == "" {
+		http.Error(w, "signature required", 403)
+		return
+	}
+	write := func(code int, v any) { w.WriteHeader(code); json.NewEncoder(w).Encode(v) }
+	switch r.URL.Path {
+	case "/oauth/device/code":
+		r.ParseForm()
+		if len(r.PostForm) != 6 || r.FormValue("scope") != runtimeScope || r.Header.Get("Authorization") != "Bearer "+r.FormValue("installation_key_fingerprint") {
+			http.Error(w, "bad proof", 400)
+			return
+		}
+		f.starts++
+		write(200, map[string]any{"device_code": "private-code", "user_code": "ABCD-1234", "verification_uri": f.origin + "/oauth/device", "verification_uri_complete": f.origin + "/oauth/device?user_code=ABCD-1234", "expires_in": 600, "interval": 5})
+	case "/oauth/token":
+		refresh := "private-refresh"
+		switch r.FormValue("grant_type") {
+		case "urn:nearic:grant-type:cancel_device_code":
+			f.cancels++
+			write(200, outcome("cancelled"))
+			return
+		case "refresh_token":
+			id := r.FormValue("request_id")
+			if f.rotation != "" && f.rotation != id {
+				http.Error(w, "rotation changed", 400)
+				return
+			}
+			f.rotation = id
+			if f.loseRefresh {
+				f.loseRefresh = false
+				http.Error(w, "retry", 503)
+				return
+			}
+			refresh = "rotated-refresh"
+		default:
+			if f.denied {
+				write(400, map[string]string{"error": "access_denied"})
+				return
+			}
+			f.exchanges++
+		}
+		write(200, map[string]any{"grantId": f.grant, "token_type": "Bearer", "scope": runtimeScope, "access_token": "private-access", "refresh_token": refresh, "expires_in": 3600})
+	case ChannelUsePath:
+		if f.revoked {
+			write(403, outcome("access_revoked"))
+			return
+		}
+		var q struct{ ChannelKey, DeviceID string }
+		json.NewDecoder(r.Body).Decode(&q)
+		f.uses++
+		device := ChannelDevice{ID: f.device, Name: "Kitchen"}
+		if f.devices == 0 {
+			write(200, outcome("no_devices"))
+			return
+		}
+		if f.devices > 1 && q.DeviceID == "" {
+			write(200, ChannelResult{Outcome: "selection_required", Devices: []ChannelDevice{device, {ID: NewOperationID(), Name: "Office"}}})
+			return
+		}
+		if f.channels[q.ChannelKey] == "" {
+			f.channels[q.ChannelKey] = NewOperationID()
+		}
+		write(200, ChannelResult{Outcome: "connected", Device: &device, ChannelID: f.channels[q.ChannelKey]})
+	case "/connector/v1/operation":
+		if f.revoked {
+			write(403, outcome("access_revoked"))
+			return
+		}
+		var q struct{ Operation, RequestID, ChannelID string }
+		json.NewDecoder(r.Body).Decode(&q)
+		reply := RuntimeResult{"requestId": q.RequestID, "channelId": q.ChannelID}
+		switch q.Operation {
+		case "get_status":
+			f.pings++
+			if f.losePing {
+				http.Error(w, "lost", 503)
+				return
+			}
+			reply["outcome"] = "pending"
+			reply["retryAfterMs"] = 1000
+			write(202, reply)
+		case "read_status_result":
+			f.reads++
+			reply["outcome"] = "ok"
+			reply["firmwareVersion"] = "fixture"
+			reply["uptimeMs"] = 12
+			write(200, reply)
+		default:
+			http.Error(w, "unexpected operation", 400)
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func newRuntimeFixture(t *testing.T) (*Runtime, *runtimeFixture) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := &runtimeFixture{device: NewOperationID(), grant: NewOperationID(), devices: 1, channels: map[string]string{}}
+	server := httptest.NewTLSServer(f)
+	t.Cleanup(server.Close)
+	f.Lock()
+	t.Cleanup(f.Unlock)
+	f.origin = server.URL
+	runtime, err := NewRuntime(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtime, f
+}
+
+func editProfile(t *testing.T, r *Runtime, edit func(*runtimeProfile)) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := OpenRoutes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	session := runtimeSession{Runtime: r, db: db}
+	if err = session.load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	edit(&session.p)
+	if err = session.save(); err != nil {
+		t.Fatal(err)
+	}
+}
+func allowPoll(t *testing.T, r *Runtime) {
+	editProfile(t, r, func(p *runtimeProfile) { p.Pending.Next = time.Time{} })
+}
+func expectRuntime(t *testing.T, result RuntimeResult, want string) RuntimeResult {
+	t.Helper()
+	data, _ := json.Marshal(result)
+	if strings.Contains(string(data), "private-") {
+		t.Fatal("private OAuth data escaped")
+	}
+	if result["outcome"] != want {
+		t.Fatalf("got %s, want %s", data, want)
+	}
+	return result
+}
+func TestRuntimeResumeAndIsolation(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	ctx := context.Background()
+	a := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+	b := a
+	b.Platform = "claude"
+	call := func(q RuntimeRequest, want string) RuntimeResult {
+		t.Helper()
+		return expectRuntime(t, f.invoke(ctx, r, q), want)
+	}
+	missing := a
+	missing.Conversation = ""
+	call(missing, "context_unverified")
+	pending := call(a, "authorization_pending")
+	call(b, "authorization_pending")
+	allowPoll(t, r)
+	a.Action = "continue"
+	b.Action = "continue"
+	first := call(a, "connected")
+	second := call(b, "connected")
+	if first["channelId"] == second["channelId"] || f.starts != 1 || f.exchanges != 1 || f.pings != 0 {
+		t.Fatal("unexpected route, consent or diagnostic")
+	}
+	b.RequestID = pending["requestId"].(string)
+	call(b, "request_not_found")
+	b.RequestID = ""
+	a.Action = "ping"
+	b.Action = "ping"
+	f.losePing = true
+	call(a, "temporarily_unavailable")
+	f.losePing = false
+	call(b, "pending")
+	b.Action = "continue"
+	a.Action = "continue"
+	call(b, "ok")
+	call(a, "ok")
+	call(a, "ok")
+	if f.pings != 2 || f.reads != 3 {
+		t.Fatal("duplicate dispatch or missing read")
+	}
+	editProfile(t, r, func(p *runtimeProfile) { p.Expires = time.Time{} })
+	f.loseRefresh = true
+	call(a, "temporarily_unavailable")
+	call(a, "ok")
+	f.revoked = true
+	call(a, "access_revoked")
+	call(b, "access_revoked")
+	f.revoked = false
+	f.grant = NewOperationID()
+	c := a
+	c.Conversation = NewOperationID()
+	c.Action = "connect"
+	call(c, "authorization_pending")
+	allowPoll(t, r)
+	call(c, "connected")
+	call(a, "access_revoked")
+}
+
+func TestRuntimeDecisions(t *testing.T) {
+	for _, decision := range []string{"cancel", "deny", "expire", "choose", "empty"} {
+		t.Run(decision, func(t *testing.T) {
+			r, f := newRuntimeFixture(t)
+			ctx := context.Background()
+			q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+			call := func(want string) { t.Helper(); expectRuntime(t, f.invoke(ctx, r, q), want) }
+			call("authorization_pending")
+			allowPoll(t, r)
+			q.Action = "continue"
+			switch decision {
+			case "cancel":
+				q.Action = "cancel"
+				call("cancelled")
+				q.Action = "continue"
+				call("cancelled")
+				if f.cancels != 1 {
+					t.Fatal("missing service cancellation")
+				}
+			case "deny":
+				f.denied = true
+				call("access_denied")
+				call("access_denied")
+			case "expire":
+				editProfile(t, r, func(p *runtimeProfile) { p.Pending.Prompt.ExpiresAt = time.Now().Add(-time.Minute) })
+				call("authorization_expired")
+			case "choose":
+				f.devices = 2
+				call("selection_required")
+				q.DeviceID = f.device
+				call("connected")
+				return
+			case "empty":
+				f.devices = 0
+				call("no_devices")
+				return
+			}
+			if f.uses != 0 || f.pings != 0 {
+				t.Fatal("terminal decision triggered a device operation")
+			}
+		})
+	}
+}
+
+// Synchronize fixture configuration and counters with completed HTTP handlers.
+func (f *runtimeFixture) invoke(ctx context.Context, r *Runtime, q RuntimeRequest) RuntimeResult {
+	f.Unlock()
+	defer f.Lock()
+	return r.Handle(ctx, q)
+}
+
+func TestConcurrentRuntimeStartAndSharedCancellation(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	ctx := context.Background()
+	a := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+	b := a
+	b.Conversation = NewOperationID()
+	results := make(chan RuntimeResult, 2)
+	f.Unlock()
+	go func() { results <- r.Handle(ctx, a) }()
+	go func() { results <- r.Handle(ctx, b) }()
+	first, second := <-results, <-results
+	f.Lock()
+	expectRuntime(t, first, "authorization_pending")
+	expectRuntime(t, second, "authorization_pending")
+	if f.starts != 1 || first["requestId"] == second["requestId"] {
+		t.Fatal("expected two operations sharing one login")
+	}
+	a.Action = "cancel"
+	expectRuntime(t, f.invoke(ctx, r, a), "cancelled")
+	if f.cancels != 0 {
+		t.Fatal("cancelled another conversation's login")
+	}
+	allowPoll(t, r)
+	b.Action = "continue"
+	expectRuntime(t, f.invoke(ctx, r, b), "connected")
+	a.Action = "continue"
+	expectRuntime(t, f.invoke(ctx, r, a), "cancelled")
+	if f.uses != 1 {
+		t.Fatal("cancelled operation resumed")
+	}
+}
