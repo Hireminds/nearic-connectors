@@ -13,7 +13,8 @@ plugin.register({
   },
 });
 assert.deepEqual([...factories.keys()].sort(), [
-  "nearic_cancel", "nearic_continue", "nearic_status", "nearic_use",
+  "nearic_cancel", "nearic_continue", "nearic_disconnect", "nearic_logout",
+  "nearic_session_status", "nearic_sessions", "nearic_status", "nearic_use",
 ]);
 
 const { tool, args, context, resetDuringCall } = JSON.parse(readFileSync(0, "utf8"));

@@ -29,12 +29,21 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("nearic login | mcp | connect | ping | continue | cancel | --version")
+		fmt.Println("nearic login | connect [--session NAME] [--transfer TOKEN] | status | sessions | ping | continue | cancel | disconnect | logout | mcp | --version\nUse --device ID or --request-id ID for an operation. Append --json for a single noninteractive step.")
 		return nil
 	}
 	if args[0] == "--version" {
 		fmt.Println(version)
 		return nil
+	}
+	if args[0] == "shell-init" && len(args) == 1 {
+		// Opening a shell must not open SQLite or create persistent state.
+		fmt.Println(core.NewOperationID())
+		return nil
+	}
+	single := len(args)%2 == 0 && args[len(args)-1] == "--json"
+	if single {
+		args = args[:len(args)-1]
 	}
 	origin := os.Getenv("NEARIC_ORIGIN")
 	if origin == "" {
@@ -54,6 +63,9 @@ func run(ctx context.Context, args []string) error {
 		if len(args) != 1 {
 			return fmt.Errorf("usage: nearic login")
 		}
+		if single {
+			return json.NewEncoder(os.Stdout).Encode(runtime.Login(ctx))
+		}
 		return login(ctx, runtime)
 	case "mcp":
 		if len(args) != 1 {
@@ -69,24 +81,24 @@ func run(ctx context.Context, args []string) error {
 		if q.Platform != "openclaw" {
 			return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{"outcome": "context_unverified"})
 		}
-	case "connect", "ping", "continue", "cancel":
-		q, err = claudeRequest(args)
+	default:
+		q, err = commandRequest(args)
 		if err != nil {
 			return err
 		}
-		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
-			if os.Getenv("CLAUDE_CODE_SESSION_ID") != "" {
-				return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{"outcome": "context_unverified"})
-			}
-			q.Platform = "codex"
-			q.Conversation = thread
-			q.Profile, err = codex.RuntimeProfile()
+		var result core.RuntimeResult
+		if !single && q.Platform == "terminal" && tty(os.Stdin) && tty(os.Stdout) && tty(os.Stderr) {
+			result, err = interact(ctx, q, runtime.Handle, os.Stdin, os.Stderr)
 			if err != nil {
-				return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{"outcome": "context_unverified"})
+				return err
 			}
+		} else {
+			result = runtime.Handle(ctx, q)
 		}
-	default:
-		return fmt.Errorf("unknown command, see nearic --help")
+		if result["outcome"] == "context_unverified" {
+			result["message"] = "Check the current client conversation. In a terminal, source the Nearic installer or open an initialized interactive Bash or Zsh. For another agent, provide stable NEARIC_CONTEXT_PROFILE and per-conversation NEARIC_CONTEXT_ID on every call."
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 	return json.NewEncoder(os.Stdout).Encode(runtime.Handle(ctx, q))
 }
@@ -101,7 +113,7 @@ func login(ctx context.Context, r *core.Runtime) error {
 			return nil
 		case "authorization_pending":
 			if !shown {
-				fmt.Printf("Open %s\nCode %s\nInstallation %s\nFingerprint %s\n", result["verificationUri"], result["userCode"], result["installationId"], result["fingerprint"])
+				showLogin(os.Stdout, result)
 				shown = true
 			}
 			select {

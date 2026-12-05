@@ -105,7 +105,7 @@ def exercise(claude, catalog, root, server, mode, service):
         raise AssertionError("Claude did not return a tool result")
 
     first, second = str(uuid.uuid4()), str(uuid.uuid4())
-    pending = turn("--session-id", first, "connect")
+    pending = turn("--session-id", first, "connect --session design")
     assert pending["outcome"] == "authorization_pending", pending
     assert pending["verificationUri"].startswith(service.origin)
     service.approved = True
@@ -114,6 +114,8 @@ def exercise(claude, catalog, root, server, mode, service):
     assert connected["outcome"] == "connected" and connected["device"]["name"] == "Fixture BOX"
     other = turn("--session-id", second, "connect")
     assert other["channelId"] != connected["channelId"]
+    status = turn("--resume", first, "status")
+    assert status["outcome"] == "status" and status["session"] == "design"
     assert service.pings == 0
     diagnostic = turn("--resume", first, "ping")
     assert diagnostic["outcome"] == "ok" and diagnostic["channelId"] == connected["channelId"]

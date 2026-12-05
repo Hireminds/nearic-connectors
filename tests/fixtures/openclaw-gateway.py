@@ -83,7 +83,8 @@ def exercise(root, assets, client, service, model):
     }}}
     settings["agents"] = {"defaults": {"model": {"primary": "fixture/fixture"}}}
     settings["plugins"]["allow"] = ["nearic", "openai", "memory-core"]
-    settings["tools"] = {"allow": ["nearic_use", "nearic_continue", "nearic_status", "nearic_cancel"]}
+    settings["tools"] = {"allow": ["nearic_use", "nearic_continue", "nearic_status", "nearic_cancel",
+                                     "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"]}
     config.write_text(json.dumps(settings))
 
     def turn(key, action, expected, *, owner_call=True):
@@ -123,9 +124,11 @@ def exercise(root, assets, client, service, model):
             first = turn("owner-a", "nearic_continue", "connected")
             second = turn("owner-b", "nearic_use", "connected")
             assert first["device"]["name"] and first["channelId"] != second["channelId"]
+            assert turn("owner-a", "nearic_session_status", "status")["session"]
             assert service.starts == service.exchanges == 1 and service.pings == 0
             assert turn("owner-a", "nearic_status", "ok")["channelId"] == first["channelId"]
             turn("restricted", "nearic_use", "context_unverified", owner_call=False)
+            turn("restricted", "nearic_logout", "context_unverified", owner_call=False)
             assert len(service.channels) == 2 and service.pings == 1
         finally:
             process.terminate()

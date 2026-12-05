@@ -19,7 +19,8 @@ from runtime_service import fixture
 
 host = importlib.import_module("desktop-app-server")
 SERVER = "nearic_runtime"
-TOOLS = {"nearic_use", "nearic_continue", "nearic_cancel", "nearic_status"}
+TOOLS = {"nearic_use", "nearic_continue", "nearic_cancel", "nearic_status",
+         "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"}
 
 
 def call(server, thread, tool, expected, **arguments):
@@ -39,6 +40,7 @@ def resume(server, thread):
     result = server.rpc("mcpServerStatus/list", {"threadId": thread, "detail": "toolsAndAuthOnly"})
     nearic, = [entry for entry in result["data"] if entry["name"] == SERVER]
     assert set(nearic["tools"]) == TOOLS, nearic.get("toolsError")
+    assert set(nearic["tools"]["nearic_use"]["inputSchema"]["properties"]) == {"deviceId", "session", "transfer"}
     for tool in nearic["tools"].values():
         assert "threadId" not in tool["inputSchema"]["properties"]
 
@@ -132,7 +134,7 @@ def exercise(codex, root, catalog, model, service, use_git):
         waiting = host.reply_outcome(item["result"], "authorization_pending")
         assert waiting["verificationUri"].startswith(service.origin + "/oauth/device?")
         assert "private-fixture-device-code" not in json.dumps(waiting)
-        other = call(server, second, "nearic_use", "authorization_pending")
+        other = call(server, second, "nearic_use", "authorization_pending", session="design")
         assert other["requestId"] != waiting["requestId"]
         assert service.starts == 1 and not service.channels
 
@@ -148,6 +150,17 @@ def exercise(codex, root, catalog, model, service, use_git):
         assert first_result["device"]["name"] == "Fixture BOX"
         assert first_result["channelId"] != second_result["channelId"]
         assert service.exchanges == 1 and len(service.channels) == 2 and service.pings == 0
+        status = call(server, second, "nearic_session_status", "status")
+        assert status["session"] == "design" and status["availability"] == "unknown"
+        # A shell command with this host-provided thread shares the MCP selection.
+        binary = root / ("fixture-binary" if use_git else "bin/nearic")
+        shell_env = dict(env, CODEX_THREAD_ID=second, NEARIC_ORIGIN=service.origin,
+                         NEARIC_CA_FILE=str(service.cert))
+        cli_status = subprocess.check_output([binary, "status"], cwd=root, env=shell_env, timeout=30)
+        assert json.loads(cli_status) == status
+        sessions = call(server, second, "nearic_sessions", "sessions")["sessions"]
+        assert [s["session"] for s in sessions if s["active"]] == ["design"]
+        assert service.pings == 0
         ping = call(server, first, "nearic_status", "ok")
         assert ping["firmwareVersion"] == "fixture-firmware"
         call(server, second, "nearic_continue", "request_not_found", requestId=ping["requestId"])

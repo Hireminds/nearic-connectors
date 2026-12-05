@@ -123,7 +123,7 @@ def main():
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     revision = output("git", "rev-parse", "--verify", "--end-of-options", args.revision + "^{commit}", cwd=repo)
-    version = args.version or "0.2.0-preview.g" + revision[:12]
+    version = args.version or "0.3.0-preview.g" + revision[:12]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
         parser.error("expected a release version such as 0.2.0 or 0.2.0-rc.1")
     if output("go", "env", "GOVERSION", env=dict(os.environ, GOTOOLCHAIN="local")) != GO_VERSION:

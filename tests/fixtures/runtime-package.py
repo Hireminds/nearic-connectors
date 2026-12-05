@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+from uuid import UUID
 
 from runtime_service import fixture
 
@@ -106,7 +107,9 @@ cp "$PAYLOAD" "$2"
     assert (home / "downloads").read_text().splitlines() == ["fetch", "fetch"]
     assert not (home / ".local/bin/nearic").exists()
 
-    install = 'source "$INSTALLER" install && cd "$HOME" && nearic --version'
+    startup = home / (".zshrc" if shell.endswith("zsh") else ".bashrc")
+    startup.write_text("# user settings\n")
+    install = 'source "$INSTALLER" install && test -n "$NEARIC_SHELL_ID" && cd "$HOME" && nearic --version'
     assert run(shell, "-c", install).splitlines()[-1] == version
     link = home / ".local/bin/nearic"
     assert digest(link) == digest(binary)
@@ -121,7 +124,19 @@ cp "$PAYLOAD" "$2"
     link.symlink_to(old / "nearic")
     assert run(shell, "-c", install).splitlines()[-1] == version
     assert profile.read_text().count("# Nearic CLI") == 1
-    run(shell, "-c", 'source "$INSTALLER" --uninstall')
+    # Immediate activation, update in place, and a nested independent shell.
+    ids = run(shell, "-ic", """
+        source "$INSTALLER" install >/dev/null || exit 1
+        echo "$NEARIC_SHELL_ID"
+        source "$INSTALLER" install >/dev/null || exit 1
+        echo "$NEARIC_SHELL_ID"
+        "$SHELL" -ic 'echo "$NEARIC_SHELL_ID"'
+    """).splitlines()
+    assert len(ids) == 3 and UUID(ids[0]) == UUID(ids[1]) != UUID(ids[2]), ids
+    assert not list(home.rglob("routes.sqlite3")), "unused shells should not initialize SQLite"
+    run(shell, "-ic", 'source "$INSTALLER" --uninstall && test -z "${NEARIC_SHELL_ID:-}"')
+    assert startup.read_text() == "# user settings\n"
+    assert "# Nearic CLI" not in profile.read_text()
     assert not link.is_symlink()
     assert run(launcher, "--version") == version
     assert run(shell, "-c", install).splitlines()[-1] == version
@@ -148,8 +163,31 @@ cp "$PAYLOAD" "$2"
         assert service.origin + "/oauth/device" in login and "private-fixture-device-code" not in login
         run("nearic-runtime", "login", **settings)
         denial = json.loads(run("nearic-runtime", "connect", **settings))
-        assert denial["outcome"] == "context_unverified"
+        assert denial["outcome"] == "context_unverified" and "NEARIC_CONTEXT_ID" in denial["message"]
         assert service.starts == service.exchanges == service.refreshes == 1 and not service.channels and not service.pings
+
+        # Each command starts a new process. Nested shells inherit the parent
+        # environment, yet must get distinct contexts, even in the same cwd.
+        responses = run(shell, "-ic", """
+            nearic-runtime connect --session design
+            "$SHELL" -ic 'nearic-runtime connect --session docs
+                nearic-runtime connect --session design
+                nearic-runtime status'
+            cd "$HOME"
+            nearic-runtime status
+        """, **settings)
+        first, second, conflict, inner, outer = map(json.loads, responses.splitlines())
+        assert first["channelId"] != second["channelId"]
+        assert conflict["outcome"] == "transfer_required"
+        assert inner["session"] == "docs" and outer["session"] == "design"
+        resumed = json.loads(run(shell, "-ic", "nearic-runtime connect --session design", **settings))
+        assert resumed["channelId"] == first["channelId"]
+        assert service.starts == 1 and not service.pings
+        portable = dict(settings, NEARIC_CONTEXT_PROFILE="example", NEARIC_CONTEXT_ID="thread-a")
+        connected = json.loads(run("nearic-runtime", "connect", "--session", "design", **portable))
+        assert connected["channelId"] not in (first["channelId"], second["channelId"])
+        assert json.loads(run("nearic-runtime", "status", **portable))["session"] == "design"
+        assert json.loads(run("nearic-runtime", "disconnect", **portable))["outcome"] == "disconnected"
     run(shell, "-c", 'source "$INSTALLER" --uninstall')
     assert not alternate.is_symlink() and digest(link) == original
     if operator:

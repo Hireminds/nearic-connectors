@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
@@ -14,6 +16,10 @@ import (
 const (
 	continueOperation = "nearic_continue"
 	cancelOperation   = "nearic_cancel"
+	sessionStatus     = "nearic_session_status"
+	listSessions      = "nearic_sessions"
+	disconnect        = "nearic_disconnect"
+	logout            = "nearic_logout"
 )
 
 // RuntimeProfile namespaces conversations by the same Codex home across
@@ -38,46 +44,65 @@ func RuntimeProfile() (string, error) {
 func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version string,
 	handle func(context.Context, core.RuntimeRequest) core.RuntimeResult) error {
 	profile, err := RuntimeProfile()
-	tools := []tool{
-		{use, "Connect this chat to a Nearic BOX. Show the selected name and finish. A connection request needs no diagnostic.", schema(nil, "deviceId")},
-		{status, "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result.", schema(nil, "deviceId", "requestId")},
-		{continueOperation, "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", schema(nil, "deviceId", "requestId")},
-		{cancelOperation, "Cancel this chat's waiting operation when the user requests cancellation.", schema(nil, "requestId")},
+	type operation struct {
+		name, action, description string
+		fields                    []string
+	}
+	operations := []operation{
+		{use, "connect", "Connect this chat to a BOX. Omit session unless the user selects a Nearic session. Only after explicit consent to move it from another context, repeat with that session and its returned transfer challenge.", []string{"deviceId", "session", "transfer"}},
+		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result.", []string{"deviceId", "requestId"}},
+		{continueOperation, "continue", "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", []string{"deviceId", "requestId"}},
+		{cancelOperation, "cancel", "Cancel this chat's waiting operation when the user requests cancellation.", []string{"requestId"}},
+		{sessionStatus, "status", "Show sign-in, active session, BOX and recovery for this chat without pinging.", nil},
+		{listSessions, "sessions", "List available Nearic sessions and mark the active one.", nil},
+		{disconnect, "disconnect", "Disconnect this chat only when requested. Keep profile access.", nil},
+		{logout, "logout", "Sign out the whole installation profile, affecting all conversations. Use only at the user's explicit request.", nil},
+	}
+	var tools []tool
+	byName := make(map[string]operation)
+	for _, op := range operations {
+		tools = append(tools, tool{op.name, op.description, schema(nil, op.fields...)})
+		byName[op.name] = op
 	}
 	return serveTools(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
 		meta := call.Params.Meta
 		if err != nil || meta.invalid || meta.OpenCodeSession != "" || !threadID.MatchString(meta.ThreadID) {
 			return toolsResult{Outcome: "context_unverified"}, false
 		}
-		request := core.RuntimeRequest{Platform: "codex", Profile: profile, Conversation: meta.ThreadID}
-		switch call.Params.Name {
-		case use:
-			request.Action = "connect"
-		case status:
-			request.Action = "ping"
-		case continueOperation:
-			request.Action = "continue"
-		case cancelOperation:
-			request.Action = "cancel"
-		default:
+		op, ok := byName[call.Params.Name]
+		if !ok {
 			return toolsResult{Outcome: "invalid_arguments"}, false
 		}
+		request := core.RuntimeRequest{Platform: "codex", Profile: profile, Conversation: meta.ThreadID, Action: op.action}
 		for name, raw := range call.Params.Arguments {
 			var value string
-			if json.Unmarshal(raw, &value) != nil || !threadID.MatchString(value) {
+			if !slices.Contains(op.fields, name) || json.Unmarshal(raw, &value) != nil || value == "" || strings.TrimSpace(value) != value {
 				return toolsResult{Outcome: "invalid_arguments"}, false
 			}
-			switch {
-			case name == "deviceId" && call.Params.Name != cancelOperation:
+			if (name == "deviceId" || name == "requestId") && !threadID.MatchString(value) {
+				return toolsResult{Outcome: "invalid_arguments"}, false
+			}
+			switch name {
+			case "deviceId":
 				request.DeviceID = value
-			case name == "requestId" && call.Params.Name != use:
+			case "requestId":
 				request.RequestID = value
-			default:
-				return toolsResult{Outcome: "invalid_arguments"}, false
+			case "session":
+				request.Session = value
+			case "transfer":
+				request.Transfer = value
 			}
+		}
+		if request.Transfer != "" && request.Session == "" {
+			return toolsResult{Outcome: "invalid_arguments"}, false
 		}
 		result := handle(ctx, request)
 		outcome, _ := result["outcome"].(string)
-		return result, successfulOutcome(outcome) || outcome == "pending" || outcome == "authorization_pending" || outcome == "cancelled"
+		switch outcome {
+		case "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out":
+			return result, true
+		default:
+			return result, successfulOutcome(outcome)
+		}
 	})
 }
