@@ -15,7 +15,7 @@
 
 | Продукт | Инструкция |
 | --- | --- |
-| **Nearic CLI** | [Войти из терминала на компьютере или VPS](distribution/CLI.md) |
+| **Nearic CLI** | [Подключить терминал на компьютере или VPS](distribution/CLI.md) |
 | **Плагин Codex** | [Desktop](distribution/CODEX.md#codex-desktop) · [Codex CLI](distribution/CODEX.md#codex-cli) |
 | **Плагин Claude Code** | [Установить в Claude Code](distribution/CLAUDE.md) |
 | **Плагин OpenClaw** | [Подключить личный Gateway](distribution/OPENCLAW.md) |
@@ -27,7 +27,7 @@
 
 [Подготовить BOX по USB, напечатать этикетку или сбросить устройство](distribution/OPERATOR.md)
 
-[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.2.0-preview.gf9acab8533c2)
+[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.3.0-preview.g72ea901e75f5)
 
 ## Разработка
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nearic",
-  "version": "0.2.0-preview.gf9acab8533c2",
-  "description": "Connect this conversation to your Nearic BOX and check its live status on request."
+  "version": "0.3.0-preview.g72ea901e75f5",
+  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics."
 }
