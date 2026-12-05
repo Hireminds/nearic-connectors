@@ -27,7 +27,7 @@
 
 [Подготовить BOX по USB, напечатать этикетку или сбросить устройство](distribution/OPERATOR.md)
 
-[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.3.0-preview.g72ea901e75f5)
+[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.3.1-preview.gb08daa1a48fc)
 
 ## Разработка
 
