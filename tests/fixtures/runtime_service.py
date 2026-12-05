@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 from urllib.parse import parse_qs
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from desktop_mcp_fixture import configure_tls, DEVICE, SCOPE
 
@@ -54,10 +54,29 @@ class Handler(BaseHTTPRequestHandler):
         if service.revoked:
             return self.reply(403, outcome="access_revoked")
         params = json.loads(body)
+        device = {"deviceId": DEVICE, "name": service.device_name}
+        if self.path == "/connector/v1/channels/check":
+            if not isinstance(params, dict) or set(params) not in (
+                {"channelKey"}, {"channelKey", "deviceId", "channelId"}
+            ):
+                return self.reply(400, outcome="invalid_request")
+            try:
+                for value in params.values():
+                    if not isinstance(value, str) or str(UUID(value)) != value:
+                        return self.reply(400, outcome="invalid_request")
+            except ValueError:
+                return self.reply(400, outcome="invalid_request")
+            if "deviceId" not in params:
+                return self.reply(outcome="ok", devices=[device] if service.owned else [])
+            channel = service.channels.get(params["channelKey"])
+            if not service.owned or params["deviceId"] != DEVICE or channel != params["channelId"]:
+                return self.reply(403, outcome="access_denied")
+            return self.reply(outcome="connected", channelId=channel, device=device)
         if self.path == "/connector/v1/channels/use":
+            if not service.owned or params.get("deviceId", DEVICE) != DEVICE:
+                return self.reply(403, outcome="access_denied")
             channel = service.channels.setdefault(params["channelKey"], str(uuid4()))
-            return self.reply(outcome="connected", channelId=channel,
-                              device={"deviceId": DEVICE, "name": "Fixture BOX"})
+            return self.reply(outcome="connected", channelId=channel, device=device)
         assert self.path == "/connector/v1/operation"
         channel = params["channelId"]
         request = params["requestId"]
@@ -80,6 +99,8 @@ def fixture(root):
         service.refresh_token = "fixture-refresh"
         service.starts = service.exchanges = service.refreshes = service.pings = 0
         service.approved = service.revoked = False
+        service.owned = True
+        service.device_name = "Fixture BOX"
         service.channels = {}
         service.requests = {}
         worker = threading.Thread(target=service.serve_forever, daemon=True)
