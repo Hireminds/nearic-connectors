@@ -15,7 +15,7 @@ from runtime_service import fixture
 
 def exercise(binary, root, service):
     env = dict(HOME=str(root), PATH="/usr/bin:/bin", NEARIC_ORIGIN=service.origin,
-               SSL_CERT_FILE=str(service.cert), NEARIC_CONTEXT_PROFILE="host")
+               NEARIC_CA_FILE=str(service.cert), NEARIC_CONTEXT_PROFILE="host")
     other = root / "another workspace"
     other.mkdir()
 
