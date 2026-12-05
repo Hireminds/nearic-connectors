@@ -37,7 +37,8 @@ def exercise(root, service):
     for invalid in ({"senderIsOwner": False}, {"memoryAudience": {"kind": "conversation"}},
                     {"sessionKey": ""}, {"sessionId": None}, {"assertInvocationCurrent": None},
                     {"assertMemoryAudienceCurrent": None},
-                    {"config": {"commands": {"ownerAllowFrom": ["alice", "bob"]}}}):
+                    {"config": {"commands": {"ownerAllowFrom": ["alice", "bob"]}}},
+                    {"config": {"commands": {"ownerAllowFrom": ["*"]}}}):
         call("nearic_use", "context_unverified", context=invalid)
     call("nearic_use", "invalid_request", sessionKey="other")
     assert service.starts == 0
@@ -47,6 +48,10 @@ def exercise(root, service):
     time.sleep(1.1)
     first = call("nearic_continue", "connected")
     assert first["device"]["name"] == "Fixture BOX"
+    # Even possession of the exact request ID and route cannot authorize a
+    # foreign Gateway caller. Host processes with the same UID are trusted.
+    call("nearic_continue", "context_unverified", context={"senderIsOwner": False},
+         requestId=first["requestId"])
     for other in ({"sessionKey": "agent:main:b"}, {"sessionId": "generation-two"}, {"agentId": "other"}):
         call("nearic_continue", "request_not_found", context=other, requestId=first["requestId"])
         assert call("nearic_use", "connected", context=other)["channelId"] != first["channelId"]
