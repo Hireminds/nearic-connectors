@@ -153,6 +153,12 @@ def exercise(codex, root, catalog, model, service, use_git):
         call(server, second, "nearic_continue", "request_not_found", requestId=ping["requestId"])
         assert call(server, first, "nearic_continue", "ok") == ping
         assert service.pings == 1
+        service.device_name = "Renamed BOX"
+        assert call(server, second, "nearic_continue", "connected")["device"]["name"] == "Renamed BOX"
+        service.channels.clear()
+        call(server, first, "nearic_continue", "access_denied")
+        call(server, second, "nearic_continue", "access_denied")
+        assert not service.channels, "reading saved results recreated a channel after reset"
         service.revoked = True
         call(server, first, "nearic_status", "access_revoked")
         assert service.pings == 1
