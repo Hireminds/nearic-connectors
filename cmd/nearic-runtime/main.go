@@ -109,6 +109,8 @@ func login(ctx context.Context, r *core.Runtime) error {
 				return ctx.Err()
 			case <-time.After(time.Duration(result["retryAfterMs"].(int64)) * time.Millisecond):
 			}
+		case "check_owner_access":
+			return fmt.Errorf("%s", result["message"])
 		default:
 			return fmt.Errorf("Nearic login: %s", result["outcome"])
 		}

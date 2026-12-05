@@ -13,14 +13,14 @@ import (
 
 type runtimeFixture struct {
 	sync.Mutex
-	reset, offline, dropBefore, missing, expireCancel, loseCancel bool
-	firstID                                                       string
-	origin                                                        string
-	starts, exchanges, cancels, pings, reads, uses                int
-	denied, revoked, losePing, loseRefresh                        bool
-	grant, rotation, device                                       string
-	devices                                                       int
-	channels                                                      map[string]string
+	reset, offline, dropBefore, missing, expireCancel, loseCancel, loseExchange bool
+	firstID                                                                     string
+	origin                                                                      string
+	starts, exchanges, cancels, pings, reads, uses                              int
+	denied, revoked, losePing, loseRefresh                                      bool
+	grant, rotation, device                                                     string
+	devices                                                                     int
+	channels                                                                    map[string]string
 }
 
 func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +75,10 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			f.exchanges++
+			if f.loseExchange {
+				http.Error(w, "lost exchange", 503)
+				return
+			}
 		}
 		write(200, map[string]any{"grantId": f.grant, "token_type": "Bearer", "scope": runtimeScope, "access_token": "private-access", "refresh_token": refresh, "expires_in": 3600})
 	case channelCheckPath:
@@ -86,7 +90,7 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&q)
 		device := ChannelDevice{ID: f.device, Name: "Kitchen"}
 		if q.ChannelID != "" {
-			if f.reset || q.ChannelID != f.channels[q.ChannelKey] || q.DeviceID != device.ID {
+			if f.reset || q.ChannelID != f.channels[q.ChannelKey+q.DeviceID] || q.DeviceID != device.ID {
 				write(403, outcome("access_denied"))
 				return
 			}
@@ -118,10 +122,10 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(200, ChannelResult{Outcome: "selection_required", Devices: []ChannelDevice{device, {ID: NewOperationID(), Name: "Office"}}})
 			return
 		}
-		if f.channels[q.ChannelKey] == "" {
-			f.channels[q.ChannelKey] = NewOperationID()
+		if f.channels[q.ChannelKey+q.DeviceID] == "" {
+			f.channels[q.ChannelKey+q.DeviceID] = NewOperationID()
 		}
-		write(200, ChannelResult{Outcome: "connected", Device: &device, ChannelID: f.channels[q.ChannelKey]})
+		write(200, ChannelResult{Outcome: "connected", Device: &device, ChannelID: f.channels[q.ChannelKey+q.DeviceID]})
 	case "/connector/v1/operation":
 		if f.revoked {
 			write(403, outcome("access_revoked"))
@@ -468,5 +472,46 @@ func TestRuntimeExpiredWaitersAndLostCancellation(t *testing.T) {
 	expectRuntime(t, f.invoke(ctx, r, b), "cancelled")
 	if f.starts != 2 || f.cancels != 2 || f.exchanges != 0 || f.pings != 0 {
 		t.Fatal("expired waiter retained or late grant consumed")
+	}
+}
+
+func TestRuntimeNewConnectionAfterOwnershipChange(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	ctx := context.Background()
+	q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+	expectRuntime(t, f.invoke(ctx, r, q), "authorization_pending")
+	allowPoll(t, r)
+	old := expectRuntime(t, f.invoke(ctx, r, q), "connected")
+	f.device = NewOperationID()
+	next := expectRuntime(t, f.invoke(ctx, r, q), "connected")
+	if old["channelId"] == next["channelId"] {
+		t.Fatal("old channel moved to new BOX")
+	}
+	q.Action = "continue"
+	q.RequestID = old["requestId"].(string)
+	expectRuntime(t, f.invoke(ctx, r, q), "access_denied")
+	if f.uses != 2 {
+		t.Fatal("reopened operation created a channel")
+	}
+}
+
+func TestRuntimeLostExchangeAtExpiry(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	ctx := context.Background()
+	q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "ping"}
+	prompt := expectRuntime(t, f.invoke(ctx, r, q), "authorization_pending")
+	allowPoll(t, r)
+	f.loseExchange = true
+	q.Action = "continue"
+	expectRuntime(t, f.invoke(ctx, r, q), "temporarily_unavailable")
+	editProfile(t, r, func(p *runtimeProfile) { p.Pending.Prompt.ExpiresAt = time.Now().Add(-time.Second) })
+	for range 2 {
+		notice := expectRuntime(t, f.invoke(ctx, r, q), "check_owner_access")
+		if notice["fingerprint"] != prompt["fingerprint"] || !strings.Contains(notice["message"].(string), f.origin+"/oauth/device") {
+			t.Fatal("missing grant recovery instructions")
+		}
+	}
+	if f.exchanges != 1 || f.uses != 0 || f.pings != 0 {
+		t.Fatal("expired operation escaped")
 	}
 }

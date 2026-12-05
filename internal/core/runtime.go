@@ -98,8 +98,24 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	if err = s.load(ctx); err != nil {
 		return outcome("installation_unavailable")
 	}
-	if err = s.expireAndRecover(ctx); err != nil {
+	if pending := s.p.Pending; pending != nil && !time.Now().Before(pending.Prompt.ExpiresAt) {
+		reason := "authorization_expired"
+		if pending.ExchangeUncertain {
+			reason = "check_owner_access"
+		}
+		if _, err = s.clearAccess(reason); err != nil {
+			return outcome("installation_unavailable")
+		}
+		if pending.ExchangeUncertain {
+			return s.ownerNotice()
+		}
+	}
+	recovered, err := s.expireAndRecover(ctx)
+	if err != nil {
 		return outcome("temporarily_unavailable")
+	}
+	if recovered["outcome"] == "check_owner_access" {
+		return s.ownerNotice()
 	}
 	var result RuntimeResult
 	if login {
@@ -111,6 +127,9 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	}
 	if err != nil {
 		return outcome("temporarily_unavailable")
+	}
+	if result["outcome"] == "check_owner_access" {
+		return s.ownerNotice()
 	}
 	return result
 }

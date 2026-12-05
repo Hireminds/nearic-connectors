@@ -74,10 +74,23 @@ func (s *runtimeSession) choose(ctx context.Context, a *runtimeAction, devices [
 		if err != nil {
 			return nil, err
 		}
-		if len(channels) == 1 {
-			a.Device = channels[0].Device.ID
+		owned := make(map[string]bool, len(devices))
+		for _, device := range devices {
+			owned[device.ID] = true
 		}
-		if len(channels) == 0 && len(devices) == 1 {
+		var available []string
+		for _, channel := range channels {
+			if owned[channel.Device.ID] {
+				available = append(available, channel.Device.ID)
+			}
+		}
+		if len(available) == 1 {
+			a.Device = available[0]
+		}
+		if len(available) == 0 && len(channels) > 0 && a.Action != "connect" {
+			return s.finish(a, outcome("access_denied"))
+		}
+		if len(available) == 0 && len(devices) == 1 {
 			a.Device = devices[0].ID
 		}
 	}

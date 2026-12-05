@@ -259,18 +259,14 @@ func (s *runtimeSession) statusReply(a *runtimeAction, result StatusResult) (Run
 
 // Resolve abandoned actions before matching a new request or counting the
 // remaining login waiters. An attempted diagnostic can still be read.
-func (s *runtimeSession) expireAndRecover(ctx context.Context) error {
-	if s.p.Pending != nil && !time.Now().Before(s.p.Pending.Prompt.ExpiresAt) {
-		_, err := s.clearAccess("authorization_expired")
-		return err
-	}
+func (s *runtimeSession) expireAndRecover(ctx context.Context) (RuntimeResult, error) {
 	_, err := s.db.Exec(`UPDATE runtime_actions
  SET finished=1,data=json_set(data,'$.Result',json_object('outcome','expired'))
  WHERE finished=0 AND json_extract(data,'$.Sent')=0 AND json_extract(data,'$.Cancelling')=0
  AND julianday(json_extract(data,'$.Deadline'))<=julianday('now')
  AND route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, s.origin, s.p.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// A lost cancellation reply must be resolved before any exchange can
 	// consume that code or attach a later request to it.
@@ -279,17 +275,16 @@ func (s *runtimeSession) expireAndRecover(ctx context.Context) error {
  AND json_extract(data,'$.Cancelling')=1
  AND route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, s.origin, s.p.ID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var a runtimeAction
 	if err = json.Unmarshal([]byte(data), &a); err != nil {
-		return err
+		return nil, err
 	}
-	_, err = s.cancel(ctx, &a)
-	return err
+	return s.cancel(ctx, &a)
 }
 
 func (s *runtimeSession) cancel(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {

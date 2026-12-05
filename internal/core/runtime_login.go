@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,10 +15,11 @@ const runtimeScope = "nearic:channel:ping"
 const runtimeClient = "nearic-pilot"
 
 type runtimeLogin struct {
-	ID, Code string
-	Prompt   DevicePrompt
-	Next     time.Time
-	Interval time.Duration
+	ID, Code          string
+	ExchangeUncertain bool
+	Prompt            DevicePrompt
+	Next              time.Time
+	Interval          time.Duration
 }
 
 func (s *runtimeSession) form(ctx context.Context, endpoint string, params url.Values, secret string) (*http.Request, error) {
@@ -69,7 +71,7 @@ func (s *runtimeSession) startLogin(ctx context.Context) error {
 	if p.VerificationURIComplete != "" && p.VerificationURIComplete != p.VerificationURI+"?user_code="+url.QueryEscape(p.UserCode) {
 		return ErrInvalidDeviceAuthorizationResponse
 	}
-	s.p.Pending = &runtimeLogin{id, a.deviceCode, p, time.Now().Add(a.interval), a.interval}
+	s.p.Pending = &runtimeLogin{ID: id, Code: a.deviceCode, Prompt: p, Next: time.Now().Add(a.interval), Interval: a.interval}
 	return s.save()
 }
 
@@ -158,6 +160,9 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 	}
 	a := s.p.Pending
 	if !time.Now().Before(a.Prompt.ExpiresAt) {
+		if a.ExchangeUncertain {
+			return s.clearAccess("check_owner_access")
+		}
 		return s.clearAccess("authorization_expired")
 	}
 	if time.Now().Before(a.Next) {
@@ -167,6 +172,10 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	// If the process exits after the server issues a grant, the owner
+	// must still be able to locate it after the device code expires.
+	uncertain := a.ExchangeUncertain
+	a.ExchangeUncertain = true
 	a.Next = time.Now().Add(a.Interval)
 	if err = s.save(); err != nil {
 		return nil, err
@@ -191,12 +200,24 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 		a.Interval = delayedPoll(a.Interval, slowDownIncrement)
 	case "authorization_pending":
 	case "expired_token":
+		if uncertain {
+			return s.clearAccess("check_owner_access")
+		}
 		return s.clearAccess("authorization_expired")
 	case "access_denied", "invalid_grant":
+		if uncertain && response.Error == "invalid_grant" {
+			return s.clearAccess("check_owner_access")
+		}
 		return s.clearAccess("access_denied")
 	default:
 		return nil, ErrInvalidDeviceAuthorizationResponse
 	}
+	a.ExchangeUncertain = false
 	a.Next = time.Now().Add(a.Interval)
 	return s.invitation(), s.save()
+}
+
+func (s *runtimeSession) ownerNotice() RuntimeResult {
+	return RuntimeResult{"outcome": "check_owner_access", "installationId": s.p.ID, "fingerprint": s.fingerprint,
+		"message": fmt.Sprintf("Откройте %s/oauth/device и раздел «Доступ Nearic CLI». Сверьте установку %s и отпечаток %s. Если разрешение выдано, откройте «Управлять доступом» и отзовите ненужный доступ.", s.origin, s.p.ID, s.fingerprint)}
 }

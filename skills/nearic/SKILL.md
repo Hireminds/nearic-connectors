@@ -17,6 +17,7 @@ Use the CLI only when this host supplies the conversation to shell commands. In 
 Start without arguments. On `connected`, tell the user the selected BOX name and finish the connection request. Leave voice settings alone.
 
 - On `authorization_pending`, immediately show the returned browser link, user code and any installation comparison fields. Explain what to approve. While the conversation stays active, wait the indicated interval and continue the saved request here until resolved or the client deadline. Keep secrets, callback URLs, tokens and conversation IDs out of chat.
+- On `check_owner_access`, show the returned cabinet instructions and installation details. Stop the expired or cancelled action.
 - On `selection_required`, show the available names, ask which BOX to use, then continue with its returned `deviceId` (CLI `--device`). For older integrations with only connect and status, repeat the requested action with that selection. On `no_devices`, explain that this account has no available BOX.
 - On `pending`, respect `retryAfterMs` and continue with the returned `requestId` (CLI `--request-id`). For older MCP integrations read a pending diagnostic with `nearic_status` and that same request ID. A fresh diagnostic that returns `channel_required` needs one connection followed by the requested diagnostic.
 - After a timeout or interruption, offer **Continue** in this conversation. Resume by conversation alone when the ID is unavailable. Never start another diagnostic to recover an earlier answer.
