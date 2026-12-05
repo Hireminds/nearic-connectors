@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "nearic_runtime": {
+      "type": "stdio",
+      "command": "sh",
+      "args": ["bin/nearic", "mcp"],
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME"],
+      "startup_timeout_sec": 90
+    }
+  }
+}
