@@ -109,6 +109,10 @@ func (client *DeviceAuthorizationClient) Start(ctx context.Context) (*DeviceAuth
 	if client.config.InstallationKeyFingerprint != "" {
 		params.Set("installation_key_fingerprint", client.config.InstallationKeyFingerprint)
 	}
+	return client.start(ctx, params, nil)
+}
+
+func (client *DeviceAuthorizationClient) start(ctx context.Context, params url.Values, signed *http.Request) (*DeviceAuthorization, error) {
 	var response struct {
 		DeviceCode              string `json:"device_code"`
 		UserCode                string `json:"user_code"`
@@ -118,7 +122,13 @@ func (client *DeviceAuthorizationClient) Start(ctx context.Context) (*DeviceAuth
 		Interval                *int64 `json:"interval"`
 		Error                   string `json:"error"`
 	}
-	status, err := client.postForm(ctx, client.config.AuthorizationEndpoint, params, &response)
+	var status int
+	var err error
+	if signed != nil {
+		status, err = client.doForm(signed, &response, false)
+	} else {
+		status, err = client.postForm(ctx, client.config.AuthorizationEndpoint, params, &response)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("start OAuth device authorization: %w", err)
 	}
@@ -279,7 +289,7 @@ func (client *DeviceAuthorizationClient) parseToken(response deviceTokenResponse
 	return response.token(client.config.Scope)
 }
 
-func (client *DeviceAuthorizationClient) postToken(ctx context.Context, values url.Values, response *deviceTokenResponse) (int, error) {
+func (client *DeviceAuthorizationClient) postToken(ctx context.Context, values url.Values, response any) (int, error) {
 	if client.config.PrepareTokenRequest == nil {
 		return client.postForm(ctx, client.config.TokenEndpoint, values, response)
 	}

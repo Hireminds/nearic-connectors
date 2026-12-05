@@ -1,0 +1,12 @@
+{
+  "name": "@nearic/openclaw",
+  "version": "0.1.0",
+  "description": "Connect an owner conversation in OpenClaw Gateway to a Nearic BOX.",
+  "license": "MIT",
+  "type": "module",
+  "files": ["index.mjs", "openclaw.plugin.json", "bin", "skills"],
+  "openclaw": {
+    "extensions": ["./index.mjs"],
+    "compat": { "pluginApi": ">=2026.12.3" }
+  }
+}

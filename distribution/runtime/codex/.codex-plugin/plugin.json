@@ -1,0 +1,9 @@
+{
+  "name": "nearic",
+  "version": "0.1.0",
+  "description": "Connect this conversation to your Nearic BOX and check its live status on request.",
+  "author": { "name": "Nearic" },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

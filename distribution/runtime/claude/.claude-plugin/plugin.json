@@ -1,0 +1,7 @@
+{
+  "name": "nearic",
+  "version": "0.1.0",
+  "description": "Connect this Claude Code conversation to your Nearic BOX and request diagnostics.",
+  "author": { "name": "Nearic" },
+  "license": "MIT"
+}

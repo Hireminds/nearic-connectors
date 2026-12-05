@@ -24,39 +24,44 @@ TOOLS = {
 }
 
 
+def configure_tls(server, directory):
+    ca = directory / "fixture-ca.pem"
+    ca_key = directory / "fixture-ca-key.pem"
+    cert = directory / "loopback.pem"
+    key = directory / "loopback-key.pem"
+    req = directory / "loopback.req"
+    ca_config = directory / "fixture-ca.cnf"
+    extensions = directory / "loopback.cnf"
+    ca_config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
+    )
+    extensions.write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
+    )
+    for command in (
+        ["req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "2", "-subj", "/CN=Nearic fixture CA",
+         "-config", ca_config, "-keyout", ca_key, "-out", ca],
+        ["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", req],
+        ["x509", "-req", "-in", req, "-CA", ca, "-CAkey", ca_key, "-set_serial", "1",
+         "-days", "2", "-extfile", extensions, "-out", cert],
+    ):
+        subprocess.run(["openssl", *command], check=True, capture_output=True, timeout=15)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    return ca
+
+
 class DesktopMCP(ThreadingHTTPServer):
     def __init__(self, directory):
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"https://127.0.0.1:{self.server_port}"
         self.url = self.origin + PATH
-        self.cert = directory / "fixture-ca.pem"
-        ca_key = directory / "fixture-ca-key.pem"
-        cert = directory / "loopback.pem"
-        key = directory / "loopback-key.pem"
-        req = directory / "loopback.req"
-        ca_config = directory / "fixture-ca.cnf"
-        extensions = directory / "loopback.cnf"
-        ca_config.write_text(
-            "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n"
-            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
-            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
-        )
-        extensions.write_text(
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
-            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n", encoding="utf-8",
-        )
-        for command in (
-            ["req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "2", "-subj", "/CN=Nearic fixture CA",
-             "-config", ca_config, "-keyout", ca_key, "-out", self.cert],
-            ["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", req],
-            ["x509", "-req", "-in", req, "-CA", self.cert, "-CAkey", ca_key, "-set_serial", "1",
-             "-days", "2", "-extfile", extensions, "-out", cert],
-        ):
-            subprocess.run(["openssl", *command], check=True, capture_output=True, timeout=15)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        self.socket = context.wrap_socket(self.socket, server_side=True)
+        self.cert = configure_tls(self, directory)
         self.codes = {}
         self.consents = 0
         self.exchanges = 0

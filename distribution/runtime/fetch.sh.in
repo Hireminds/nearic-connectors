@@ -1,0 +1,54 @@
+# Both the plugin launcher and standalone installer pin the release bytes.
+nearic_binary() (
+    set -eu
+    umask 077
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) echo 'Nearic requires Linux or macOS.' >&2; exit 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) echo 'Nearic requires x86-64 or ARM64.' >&2; exit 1 ;;
+    esac
+    target="$os-$arch"
+    case "$target" in
+@CHECKSUMS@
+    esac
+    verified() {
+        [ -f "$1" ] && [ -x "$1" ] || return 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            result=$(sha256sum < "$1") || return 1
+        else
+            result=$(shasum -a 256 < "$1") || return 1
+        fi
+        [ "${result%% *}" = "$expected" ]
+    }
+
+    if [ "$1" = plugin ]; then
+        for name in nearic nearic-runtime; do
+            installed=$(command -v "$name" || true)
+            case "$installed" in
+                /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
+            esac
+        done
+    fi
+    directory="$HOME/.local/share/nearic/runtime/$expected"
+    binary="$directory/nearic"
+    if ! verified "$binary"; then
+        mkdir -p "$directory"
+        temporary=$(mktemp "$directory/.download.XXXXXXXX")
+        trap 'rm -f "$temporary"' EXIT
+        trap 'exit 1' HUP INT TERM
+        curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v@VERSION@/nearic-'"$target"
+        chmod 700 "$temporary"
+        if ! verified "$temporary"; then
+            echo 'Nearic download failed SHA-256 verification.' >&2
+            exit 1
+        fi
+        mv -f "$temporary" "$binary"
+    fi
+    printf '%s\n' "$binary"
+)

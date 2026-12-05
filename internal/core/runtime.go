@@ -1,0 +1,196 @@
+package core
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type RuntimeRequest struct {
+	Platform     string `json:"platform"`
+	Profile      string `json:"profile"`
+	Conversation string `json:"conversation"`
+	Action       string `json:"action"`
+	DeviceID     string `json:"deviceId,omitempty"`
+	RequestID    string `json:"requestId,omitempty"`
+}
+
+type RuntimeResult map[string]any
+
+func outcome(name string) RuntimeResult { return RuntimeResult{"outcome": name} }
+
+type Runtime struct {
+	origin string
+	client *http.Client
+}
+
+func NewRuntime(origin string, client *http.Client) (*Runtime, error) {
+	u, err := url.Parse(origin)
+	if err != nil || !validHTTPSURL(u) || origin != "https://"+u.Host {
+		return nil, errors.New("invalid Nearic origin")
+	}
+	return &Runtime{origin, newConnectorHTTPClient(client)}, nil
+}
+
+type runtimeProfile struct {
+	ID, KeyID string
+	Key       ed25519.PrivateKey
+	Pending   *runtimeLogin
+	Token     DeviceAccessToken
+	Expires   time.Time
+	Rotation  string
+}
+
+type runtimeSession struct {
+	*Runtime
+	db                  *sql.DB
+	p                   runtimeProfile
+	public, fingerprint string
+}
+
+const runtimeSchema = `
+CREATE TABLE IF NOT EXISTS runtime_profile(origin TEXT PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS runtime_actions(
+ id TEXT PRIMARY KEY, route TEXT NOT NULL, data BLOB NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS runtime_route ON runtime_actions(route);
+`
+
+// Only a single bounded step holds this lock. Browser waits and polling delays
+// happen in callers, so a closed client never owns a pending authorization.
+func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) RuntimeResult {
+	db, err := OpenRoutes(ctx)
+	if err != nil {
+		return outcome("installation_unavailable")
+	}
+	defer db.Close()
+	dir, err := routeDirectory()
+	if err != nil {
+		return outcome("installation_unavailable")
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return outcome("installation_unavailable")
+	}
+	defer lock.Close()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || waitForPoll(ctx, 25*time.Millisecond) != nil {
+			return outcome("temporarily_unavailable")
+		}
+	}
+	s := runtimeSession{Runtime: r, db: db}
+	if err = s.load(ctx); err != nil {
+		return outcome("installation_unavailable")
+	}
+	if pending := s.p.Pending; pending != nil && !time.Now().Before(pending.Prompt.ExpiresAt) {
+		reason := "authorization_expired"
+		if pending.ExchangeUncertain {
+			reason = "check_owner_access"
+		}
+		if _, err = s.clearAccess(reason); err != nil {
+			return outcome("installation_unavailable")
+		}
+		if pending.ExchangeUncertain {
+			return s.ownerNotice()
+		}
+	}
+	recovered, err := s.expireAndRecover(ctx)
+	if err != nil {
+		return outcome("temporarily_unavailable")
+	}
+	if recovered["outcome"] == "check_owner_access" {
+		return s.ownerNotice()
+	}
+	var result RuntimeResult
+	if login {
+		// Explicit login must discover revocation even while the cached token is young.
+		s.p.Expires = time.Time{}
+		result, err = s.authorize(ctx)
+	} else {
+		result, err = s.action(ctx, req)
+	}
+	if err != nil {
+		return outcome("temporarily_unavailable")
+	}
+	if result["outcome"] == "check_owner_access" {
+		return s.ownerNotice()
+	}
+	return result
+}
+
+func (r *Runtime) Login(ctx context.Context) RuntimeResult { return r.run(ctx, RuntimeRequest{}, true) }
+
+func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
+	for _, v := range []string{q.Platform, q.Profile, q.Conversation} {
+		if strings.TrimSpace(v) == "" || strings.ContainsRune(v, 0) {
+			return outcome("context_unverified")
+		}
+	}
+	if (q.Platform == "codex" || q.Platform == "claude") && !channelUUID.MatchString(q.Conversation) {
+		return outcome("context_unverified")
+	}
+	switch q.Action {
+	case "connect", "ping", "continue", "cancel":
+	default:
+		return outcome("invalid_request")
+	}
+	if q.DeviceID != "" && !channelUUID.MatchString(q.DeviceID) || q.RequestID != "" && !channelUUID.MatchString(q.RequestID) {
+		return outcome("invalid_request")
+	}
+	return r.run(ctx, q, false)
+}
+
+func (s *runtimeSession) save() error {
+	data, err := json.Marshal(s.p)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec("INSERT OR REPLACE INTO runtime_profile VALUES (?,?)", s.origin, data)
+	return err
+}
+
+func (s *runtimeSession) load(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, runtimeSchema); err != nil {
+		return err
+	}
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM runtime_profile WHERE origin=?", s.origin).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		s.p = runtimeProfile{ID: NewOperationID(), KeyID: NewOperationID(), Key: key}
+		if err = s.save(); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if json.Unmarshal(data, &s.p) != nil || len(s.p.Key) != ed25519.PrivateKeySize {
+		return errUnsafeRoutes
+	}
+	der, err := x509.MarshalPKIXPublicKey(s.p.Key.Public())
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(der)
+	s.public = base64.RawURLEncoding.EncodeToString(der)
+	s.fingerprint = base64.RawURLEncoding.EncodeToString(digest[:])
+	return nil
+}

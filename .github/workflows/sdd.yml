@@ -126,7 +126,7 @@ jobs:
 
   desktop:
     name: macOS Marketplace OAuth
-    needs: connectors
+    needs: [connectors, runtime]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -155,7 +155,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
+
       - name: Install the wheel and its marketplace through native Codex
+        env:
+          NEARIC_RUNTIME_ASSETS: ${{ runner.temp }}/runtime
         shell: bash
         run: |
           set -euo pipefail
@@ -171,7 +178,7 @@ jobs:
 
   desktop-app:
     name: Downloaded Desktop bundle OAuth
-    needs: connectors
+    needs: [connectors, runtime]
     runs-on: macos-15
     timeout-minutes: 12
     steps:
@@ -183,6 +190,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: nearic-connector-packages
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
 
       - name: Prepare and verify the signed Desktop app
         id: bundle
@@ -218,6 +230,7 @@ jobs:
           version=$("$native" --version)
           printf 'Bundled runtime: %s\n' "$version"
           python3 -B tests/fixtures/desktop-app-server.py . --codex "$native" --version "${version#codex-cli }"
+          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native"
 
       - name: Launch the signed Desktop app on the clean runner
         if: always() && steps.bundle.outcome == 'success'
@@ -240,3 +253,102 @@ jobs:
             sleep 1
           done
           test -n "$pid"
+
+  runtime:
+    name: Build shared runtime release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Compare two builds of the release
+        run: |
+          python3 scripts/package-runtime.py --out "$RUNNER_TEMP/runtime"
+          python3 scripts/package-runtime.py --out "$RUNNER_TEMP/rebuild"
+          diff -r "$RUNNER_TEMP/runtime" "$RUNNER_TEMP/rebuild"
+          cd "$RUNNER_TEMP/runtime"
+          sha256sum --check SHA256SUMS
+          test "$(jq -r .revision release.json)" = "${{ github.event.pull_request.head.sha }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime/
+          if-no-files-found: error
+
+  runtime-install:
+    name: Install shared runtime
+    needs: runtime
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
+
+      - name: Exercise the release outside the checkout
+        run: python3 tests/fixtures/runtime-package.py "$RUNNER_TEMP/runtime"
+
+      - name: Exercise Codex CLI from the runtime catalog
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          client="$RUNNER_TEMP/nearic-codex"
+          npm install --prefix "$client" --no-audit --no-fund --ignore-scripts @openai/codex@0.174.0
+          native=$(find "$client/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
+          test -x "$native"
+          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native" --git
+
+      - name: Exercise Claude Code and Gateway adapters from the runtime catalog
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          client="$RUNNER_TEMP/nearic-claude"
+          npm install --prefix "$client" --no-audit --no-fund @anthropic-ai/claude-code@2.1.337
+          python3 -B tests/fixtures/claude-runtime.py "$RUNNER_TEMP/runtime" --claude "$client/node_modules/.bin/claude"
+          python3 -B tests/fixtures/openclaw-runtime.py "$RUNNER_TEMP/runtime"
+
+  gateway:
+    name: Install and run OpenClaw Gateway
+    needs: runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nearic-runtime-release
+          path: ${{ runner.temp }}/runtime
+
+      - name: Verify the GitHub installer and exercise the installed Gateway
+        run: |
+          client="$RUNNER_TEMP/nearic-gateway"
+          npm install --prefix "$client" --no-audit --no-fund node@24.23.0
+          export PATH="$client/node_modules/.bin:$PATH"
+          npm install --prefix "$client" --no-audit --no-fund openclaw@2026.12.3
+          openclaw --version
+          python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/runtime"
+          python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/runtime"
