@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 
 from runtime_service import fixture
 
@@ -186,6 +187,13 @@ def main():
         with tarfile.open(args.assets / "nearic-catalog.tar.gz") as archive:
             archive.extractall(root, filter="data")
         catalog = root / "nearic-catalog"
+        if not args.git:
+            # Exercise the ZIP contents via the local marketplace. Desktop's
+            # upload dialog and its permissions require a separate GUI check.
+            plugin = catalog / "plugins/codex"
+            plugin.rename(root / "catalog-original")
+            with zipfile.ZipFile(args.assets / "nearic-codex.zip") as archive:
+                archive.extractall(plugin)
         metadata = json.loads((catalog / "VERSION.json").read_text())
         binary = args.assets / ("nearic-" + target)
         with binary.open("rb") as stream:
@@ -210,7 +218,7 @@ cp "$HOME/fixture-binary" "$2"
             finally:
                 model.shutdown()
                 worker.join(timeout=3)
-        source = "Git" if args.git else "local"
+        source = "Git" if args.git else "unpacked ZIP via local"
         print(f'{version} {target} {metadata["revision"]} {source} marketplace, login, resume, A/B, ping and revoke passed')
 
 
