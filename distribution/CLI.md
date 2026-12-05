@@ -1,6 +1,6 @@
 # Nearic CLI
 
-Установите CLI, если хотите войти в Nearic из терминала или добавить скилл в свой проект. [Плагины Codex, Claude Code и OpenClaw](../README.md#владельцу-box) загружают CLI сами.
+Установите CLI, если хотите войти в Nearic из терминала или добавить скилл в свой проект. [Плагины Codex, Claude Code и OpenClaw](../README.md#quick-start) загружают CLI сами.
 
 ## Quick Start
 
@@ -24,20 +24,7 @@ nearic login
 
 Откройте ссылку из терминала на любом устройстве. Войдите в аккаунт владельца BOX, сверьте код и нажмите **Разрешить**.
 
-Когда в терминале появится `Nearic connected.`, вход завершён. Теперь можно подключить нужный чат.
-
-## Как подключить чат без плагина
-
-Скачайте [SKILL.md](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.2.0-preview.gf9acab8533c2/SKILL.md) и сохраните файл относительно корня проекта.
-
-| Агент | Путь |
-| --- | --- |
-| Codex | `.agents/skills/nearic/SKILL.md` |
-| Claude Code | `.claude/skills/nearic/SKILL.md` |
-
-Файл можно добавить в Git. Каждый участник устанавливает CLI и входит со своим аккаунтом. Для OpenClaw нужен [плагин Gateway](AGENT-ADAPTERS.md#openclaw-gateway).
-
-Откройте проект в агенте и напишите **«Подключи мою Nearic BOX»**. Если колонок несколько, выберите нужную. Агент назовёт подключённую BOX. Для другого чата повторите эту фразу.
+Когда в терминале появится `Nearic connected.`, вход завершён. Чтобы подключить чат без плагина, [добавьте скилл в проект](SKILLS.md).
 
 ## Команды
 
@@ -66,4 +53,4 @@ source <(curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connector
 
 Профиль, разрешение на доступ и файлы для плагинов сохранятся.
 
-Для прошивки по USB есть отдельная [инструкция оператора](../README.md#оператору).
+Для прошивки по USB есть отдельная [инструкция оператора](OPERATOR.md).
