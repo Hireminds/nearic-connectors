@@ -1,7 +1,7 @@
 {
   "id": "nearic",
   "name": "Nearic",
-  "description": "Connect this owner conversation to a Nearic BOX and request diagnostics.",
+  "description": "Connect this private owner conversation to a Nearic BOX, manage sessions and request live diagnostics.",
   "skills": ["./skills"],
   "configSchema": {
     "type": "object",
@@ -9,6 +9,7 @@
     "additionalProperties": false
   },
   "contracts": {
-    "tools": ["nearic_use", "nearic_status", "nearic_continue", "nearic_cancel"]
+    "tools": ["nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
+              "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"]
   }
 }

@@ -11,7 +11,7 @@ const channelCheckPath = "/connector/v1/channels/check"
 // Check is read-only even after a BOX reset. Only an explicit new operation
 // can call UseChannel and establish a route.
 func (s *runtimeSession) check(ctx context.Context, a *runtimeAction) (ChannelResult, error) {
-	fields := map[string]string{"channelKey": a.Route}
+	fields := map[string]string{"channelKey": a.Key}
 	if a.Channel != "" {
 		fields["deviceId"] = a.Device
 		fields["channelId"] = a.Channel
@@ -36,6 +36,9 @@ func (s *runtimeSession) check(ctx context.Context, a *runtimeAction) (ChannelRe
 	var result ChannelResult
 	if json.Unmarshal(data, &result) != nil {
 		return ChannelResult{}, ErrInvalidChannelResponse
+	}
+	if resp.StatusCode == http.StatusUnauthorized && result.Outcome == "authorization_required" {
+		return ChannelResult{Outcome: "access_revoked"}, nil
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		switch result.Outcome {
@@ -67,10 +70,10 @@ func (s *runtimeSession) check(ctx context.Context, a *runtimeAction) (ChannelRe
 
 func (s *runtimeSession) choose(ctx context.Context, a *runtimeAction, devices []ChannelDevice) (RuntimeResult, error) {
 	if len(devices) == 0 {
-		return s.finish(a, outcome("no_devices"))
+		return s.finish(a, RuntimeResult{"outcome": "no_devices", "bindingUrl": s.origin + "/box"})
 	}
 	if a.Device == "" {
-		channels, err := ChannelsFor(ctx, s.db, a.Route, a.Grant, "")
+		channels, err := ChannelsFor(ctx, s.db, a.Key, a.Grant, "")
 		if err != nil {
 			return nil, err
 		}
@@ -87,7 +90,7 @@ func (s *runtimeSession) choose(ctx context.Context, a *runtimeAction, devices [
 		if len(available) == 1 {
 			a.Device = available[0]
 		}
-		if len(available) == 0 && len(channels) > 0 && a.Action != "connect" {
+		if len(available) == 0 && len(channels) > 0 {
 			return s.finish(a, outcome("access_denied"))
 		}
 		if len(available) == 0 && len(devices) == 1 {

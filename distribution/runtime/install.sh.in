@@ -1,10 +1,28 @@
 # Source this release asset in Bash or Zsh to update the current PATH.
-if sh -s -- "${1:-install}" <<'NEARIC_INSTALL'
+if ZDOTDIR="${ZDOTDIR:-$HOME}" sh -s -- "${1:-install}" <<'NEARIC_INSTALL'
 @FETCH@
 nearic_install() (
     set -eu
     umask 077
     bin="$HOME/.local/bin"
+    integration="$HOME/.local/share/nearic/shell.sh"
+    line='[ ! -r "$HOME/.local/share/nearic/shell.sh" ] || . "$HOME/.local/share/nearic/shell.sh" # Nearic CLI'
+    legacy='if [ -x "$HOME/.local/bin/nearic" ] || [ -x "$HOME/.local/bin/nearic-runtime" ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac; fi # Nearic CLI'
+    profile="$HOME/.profile"
+    for candidate in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+        if [ -f "$candidate" ]; then profile=$candidate; break; fi
+    done
+    # Match only the two exact lines we own. Preserve symlinks and permissions.
+    clean_profile() (
+        file=$1
+        [ -f "$file" ] || exit 0
+        if grep -Fqx -e "$line" -e "$legacy" "$file"; then
+            tmp=$(mktemp "$HOME/.nearic-profile.XXXXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            awk -v current="$line" -v old="$legacy" '$0 != current && $0 != old' "$file" > "$tmp"
+            cat "$tmp" > "$file"
+        fi
+    )
     owned() {
         case "$(readlink "$1" || true)" in
             "$HOME"/.local/share/nearic/runtime/*/nearic) return 0 ;;
@@ -23,6 +41,10 @@ nearic_install() (
     case "$1" in
         install) ;;
         --uninstall)
+            for file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" "$HOME/.bashrc" "$ZDOTDIR/.zshrc"; do
+                clean_profile "$file"
+            done
+            rm -f "$integration"
             for link in "$bin/nearic" "$bin/nearic-runtime"; do
                 if owned "$link"; then rm -f "$link"; fi
             done
@@ -47,21 +69,37 @@ nearic_install() (
     ln -s "$binary" "$stage/nearic"
     mv -f "$stage/nearic" "$link"
 
-    # Keep startup changes idempotent, including when Ubuntu already sets PATH.
-    line='if [ -x "$HOME/.local/bin/nearic" ] || [ -x "$HOME/.local/bin/nearic-runtime" ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac; fi # Nearic CLI'
-    case "${SHELL:-}" in
-        */zsh) set -- "${ZDOTDIR:-$HOME}/.zshrc" ;;
-        *)
-            profile="$HOME/.profile"
-            for candidate in "$HOME/.bash_profile" "$HOME/.bash_login"; do
-                if [ -f "$candidate" ]; then profile=$candidate; break; fi
-            done
-            set -- "$profile" "$HOME/.bashrc"
-            ;;
-    esac
-    for profile in "$@"; do
-        if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
-            printf '\n%s\n' "$line" >> "$profile"
+    # The PID tracks liveness only. A fresh interactive shell replaces any
+    # inherited UUID, while re-sourcing a profile or updating keeps its own.
+    {
+        printf '_nearic_binary=%s\n' "${binary#"$HOME/.local/share/nearic/runtime/"}"
+        cat <<'NEARIC_SHELL'
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+case "$-${_nearic_install_now:-}" in
+    *i*)
+        if [ -n "${BASH_VERSION:-}${ZSH_VERSION:-}" ] &&
+           { [ "${_nearic_initialized:-}" != yes ] || [ "${NEARIC_SHELL_PID:-}" != "$$" ] || [ -z "${NEARIC_SHELL_ID:-}" ]; }; then
+            unset NEARIC_SHELL_ID NEARIC_SHELL_PID _nearic_initialized
+            if NEARIC_SHELL_ID=$("$HOME/.local/share/nearic/runtime/$_nearic_binary" shell-init); then
+                _nearic_initialized=yes
+                export NEARIC_SHELL_PID=$$
+                export NEARIC_SHELL_ID
+            fi
+        fi
+        ;;
+esac
+unset _nearic_binary
+NEARIC_SHELL
+    } > "$stage/shell.sh"
+    mv -f "$stage/shell.sh" "$integration"
+    for file in "$profile" "$HOME/.bashrc" "$ZDOTDIR/.zshrc"; do
+        if grep -Fqx "$legacy" "$file" 2>/dev/null; then clean_profile "$file"; fi
+        if ! grep -Fqx "$line" "$file" 2>/dev/null; then
+            if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >> "$file"; fi
+            printf '%s\n' "$line" >> "$file"
         fi
     done
     "$link" --version
@@ -72,10 +110,11 @@ nearic_install "$1"
 NEARIC_INSTALL
 then
     if [ "${1:-install}" = install ]; then
-        case ":$PATH:" in
-            *":$HOME/.local/bin:"*) ;;
-            *) export PATH="$HOME/.local/bin:$PATH" ;;
-        esac
+        _nearic_install_now=i
+        . "$HOME/.local/share/nearic/shell.sh"
+        unset _nearic_install_now
+    else
+        unset NEARIC_SHELL_ID NEARIC_SHELL_PID _nearic_initialized
     fi
 else
     false

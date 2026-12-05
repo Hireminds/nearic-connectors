@@ -11,6 +11,8 @@ import (
 )
 
 type runtimeAction struct {
+	// Route is always the original caller. Key identifies the selected BOX channel.
+	Key, Name, Transfer, Generation           string
 	ID, Route, Action, Device, Channel, Grant string
 	Deadline                                  time.Time
 	Sent, Accepted, Cancelling                bool
@@ -28,25 +30,56 @@ func (s *runtimeSession) store(a *runtimeAction, finished bool) error {
 }
 
 func (s *runtimeSession) finish(a *runtimeAction, result RuntimeResult) (RuntimeResult, error) {
-	result["requestId"] = a.ID
+	if result["outcome"] != "transfer_required" {
+		result["requestId"] = a.ID
+	}
 	a.Result = result
 	return result, s.store(a, true)
 }
 
 func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeResult, error) {
+	if q.Action == "sessions" && q.Platform == "" {
+		q.Platform, q.Profile = "terminal", "shell"
+	}
 	namespace, _ := json.Marshal([]string{q.Platform, q.Profile})
+	if q.Action == "sessions" && q.Conversation == "" {
+		return s.manage(ctx, q, "")
+	}
 	address := RouteAddress{s.origin, s.p.ID, s.fingerprint, string(namespace), q.Conversation}
 	fresh := q.RequestID == "" && (q.Action == "connect" || q.Action == "ping")
-	route, err := address.Key(ctx, s.db, fresh)
+	route, err := address.Key(ctx, s.db, fresh || q.Action == "status" || q.Action == "sessions" || q.Action == "disconnect")
 	if errors.Is(err, sql.ErrNoRows) {
 		return outcome("request_not_found"), nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	switch q.Action {
+	case "status", "sessions", "disconnect":
+		return s.manage(ctx, q, route)
+	}
+	// A switch can overlap an already dispatched ping. A fresh invocation may
+	// resume only its own kind of work on the currently selected channel.
+	var active localSession
+	if fresh && q.Action == "ping" {
+		active, err = s.active(route)
+		if err != nil {
+			return nil, err
+		}
+		if active.Channel == "" {
+			return outcome("connect_required"), nil
+		}
+		if q.DeviceID != "" && q.DeviceID != active.Device {
+			return outcome("request_conflict"), nil
+		}
+		q.DeviceID = active.Device
+	}
 	var data string
 	var done bool
-	err = s.db.QueryRowContext(ctx, `SELECT data,finished FROM runtime_actions WHERE route=? AND (?='' OR id=?) ORDER BY rowid DESC LIMIT 1`, route, q.RequestID, q.RequestID).Scan(&data, &done)
+	err = s.db.QueryRowContext(ctx, `SELECT data,finished FROM runtime_actions WHERE route=? AND (?='' OR id=?)
+ AND (?=0 OR (finished=0 AND json_extract(data,'$.Action')=?
+ AND (?<>'ping' OR json_extract(data,'$.Channel')=?)))
+ ORDER BY finished,rowid DESC LIMIT 1`, route, q.RequestID, q.RequestID, fresh, q.Action, q.Action, active.Channel).Scan(&data, &done)
 	var a runtimeAction
 	if err == nil {
 		if err = json.Unmarshal([]byte(data), &a); err != nil {
@@ -55,14 +88,21 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if fresh && (a.ID == "" || done) {
+	if fresh && a.ID == "" {
 		done = false
-		a = runtimeAction{ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID, Deadline: time.Now().Add(10 * time.Minute)}
+		a = runtimeAction{
+			ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID,
+			Key: active.Key, Channel: active.Channel, Generation: active.Generation,
+			Name: q.Session, Transfer: q.Transfer, Deadline: time.Now().Add(10 * time.Minute),
+		}
 		if err = s.store(&a, false); err != nil {
 			return nil, err
 		}
 	} else if a.ID == "" {
 		return outcome("request_not_found"), nil
+	}
+	if q.Action == "connect" && (q.Session != a.Name || q.Transfer != a.Transfer) {
+		return outcome("request_conflict"), nil
 	}
 	if q.Action != "continue" && q.Action != "cancel" && q.Action != a.Action || q.DeviceID != "" && a.Device != "" && q.DeviceID != a.Device {
 		return outcome("request_conflict"), nil
@@ -94,6 +134,9 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 		return s.finish(&a, outcome("access_revoked"))
 	}
 	a.Grant = s.p.Token.GrantID
+	if reply, err := s.resolve(ctx, &a); err != nil || reply != nil {
+		return reply, err
+	}
 	if err = s.store(&a, false); err != nil {
 		return nil, err
 	}
@@ -120,20 +163,22 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 		}
 		dispatch, cancel := context.WithDeadline(ctx, a.Deadline)
 		defer cancel()
-		result, err := UseChannel(dispatch, s.client, route, a.Device, s.signed)
+		result, err := UseChannel(dispatch, s.client, a.Key, a.Device, s.signed)
 		if err != nil {
 			return nil, err
 		}
 		switch result.Outcome {
 		case "connected":
-			if err = RememberChannel(ctx, s.db, route, a.Grant, result); err != nil {
+			if err = RememberChannel(ctx, s.db, a.Key, a.Grant, result); err != nil {
 				return nil, err
 			}
 			a.Channel = result.ChannelID
 			a.Device = result.Device.ID
 			if a.Action == "connect" {
-				return s.finish(&a, RuntimeResult{"outcome": "connected", "channelId": a.Channel, "device": result.Device})
+				return s.activate(ctx, &a, result.Device)
 			}
+		case "no_devices":
+			return s.finish(&a, RuntimeResult{"outcome": "no_devices", "bindingUrl": s.origin + "/box"})
 		case "selection_required":
 			return RuntimeResult{"outcome": result.Outcome, "devices": result.Devices, "requestId": a.ID}, nil
 		case "access_revoked", "authorization_required":
@@ -151,8 +196,13 @@ func (s *runtimeSession) reopen(ctx context.Context, a *runtimeAction) (RuntimeR
 	if a.Result == nil {
 		return nil, errUnsafeRoutes
 	}
-	a.Result["requestId"] = a.ID
-	if a.Grant == "" || a.Result["outcome"] == "cancelled" {
+	if a.Key == "" {
+		a.Key = a.Route
+	}
+	if a.Result["outcome"] != "transfer_required" {
+		a.Result["requestId"] = a.ID
+	}
+	if a.Grant == "" {
 		return a.Result, nil
 	}
 	if a.Grant != s.p.Token.GrantID {
@@ -172,6 +222,10 @@ func (s *runtimeSession) reopen(ctx context.Context, a *runtimeAction) (RuntimeR
 	case "ok", "connected":
 	default:
 		return outcome(checked.Outcome), nil
+	}
+	if a.Result["outcome"] == "cancelled" {
+		// A cancellation is historical. Report only the currently permitted selection.
+		return s.cancelled(ctx, a)
 	}
 	if a.Result["outcome"] == "connected" {
 		a.Result["device"] = checked.Device
@@ -194,7 +248,11 @@ func (s *runtimeSession) diagnose(ctx context.Context, a *runtimeAction) (Runtim
 		if err != nil {
 			return nil, err
 		}
-		if result.Outcome != StatusRequestNotFound || a.Accepted || !time.Now().Before(a.RetryUntil) {
+		active, err := s.active(a.Route)
+		if err != nil {
+			return nil, err
+		}
+		if active.Channel != a.Channel || a.Generation != "" && active.Generation != a.Generation || result.Outcome != StatusRequestNotFound || a.Accepted || !time.Now().Before(a.RetryUntil) {
 			return s.statusReply(a, result)
 		}
 	} else {
@@ -289,7 +347,10 @@ func (s *runtimeSession) expireAndRecover(ctx context.Context) (RuntimeResult, e
 
 func (s *runtimeSession) cancel(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
 	if s.p.Pending == nil {
-		return s.finish(a, outcome("cancelled"))
+		if _, err := s.finish(a, outcome("cancelled")); err != nil {
+			return nil, err
+		}
+		return s.cancelled(ctx, a)
 	}
 	a.Cancelling = true
 	if err := s.store(a, false); err != nil {
@@ -327,4 +388,20 @@ func (s *runtimeSession) cancel(ctx context.Context, a *runtimeAction) (RuntimeR
 		return nil, err
 	}
 	return s.finish(a, outcome(reason))
+}
+
+func (s *runtimeSession) cancelled(ctx context.Context, a *runtimeAction) (RuntimeResult, error) {
+	result := RuntimeResult{"outcome": "cancelled", "requestId": a.ID}
+	active, err := s.active(a.Route)
+	if err != nil {
+		return nil, err
+	}
+	if active.Key != "" {
+		verified, err := s.verify(ctx, active)
+		if err != nil || verified["outcome"] != "connected" {
+			return verified, err
+		}
+		result["session"] = active.Name
+	}
+	return result, nil
 }

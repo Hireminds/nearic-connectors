@@ -71,24 +71,32 @@ func routeDirectory() (string, error) {
 	return filepath.Join(base, "nearic"), nil
 }
 
-func OpenRoutes(ctx context.Context) (*sql.DB, error) {
+func privateRouteDirectory() (string, error) {
 	dir, err := routeDirectory()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
+		return "", err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || !privateRoutePath(info, 0700) {
-		return nil, errUnsafeRoutes
+		return "", errUnsafeRoutes
+	}
+	return dir, nil
+}
+
+func OpenRoutes(ctx context.Context) (*sql.DB, error) {
+	dir, err := privateRouteDirectory()
+	if err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, "routes.sqlite3")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
 	}
-	info, err = file.Stat()
+	info, err := file.Stat()
 	file.Close()
 	if err != nil || !info.Mode().IsRegular() || !privateRoutePath(info, 0600) || info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return nil, errUnsafeRoutes

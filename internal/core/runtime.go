@@ -20,6 +20,9 @@ import (
 )
 
 type RuntimeRequest struct {
+	ShellPID     int    `json:"-"`
+	Session      string `json:"session,omitempty"`
+	Transfer     string `json:"transfer,omitempty"`
 	Platform     string `json:"platform"`
 	Profile      string `json:"profile"`
 	Conversation string `json:"conversation"`
@@ -71,12 +74,7 @@ CREATE INDEX IF NOT EXISTS runtime_route ON runtime_actions(route);
 // Only a single bounded step holds this lock. Browser waits and polling delays
 // happen in callers, so a closed client never owns a pending authorization.
 func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) RuntimeResult {
-	db, err := OpenRoutes(ctx)
-	if err != nil {
-		return outcome("installation_unavailable")
-	}
-	defer db.Close()
-	dir, err := routeDirectory()
+	dir, err := privateRouteDirectory()
 	if err != nil {
 		return outcome("installation_unavailable")
 	}
@@ -94,9 +92,24 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 			return outcome("temporarily_unavailable")
 		}
 	}
+	db, err := OpenRoutes(ctx)
+	if err != nil {
+		return outcome("installation_unavailable")
+	}
+	defer db.Close()
 	s := runtimeSession{Runtime: r, db: db}
 	if err = s.load(ctx); err != nil {
 		return outcome("installation_unavailable")
+	}
+	if req.Platform == "terminal" && !s.registerShell(req.Conversation, req.ShellPID) {
+		return outcome("context_unverified")
+	}
+	if req.Action == "logout" {
+		result, err := s.clearAccess("logged_out")
+		if err != nil {
+			return outcome("installation_unavailable")
+		}
+		return result
 	}
 	if pending := s.p.Pending; pending != nil && !time.Now().Before(pending.Prompt.ExpiresAt) {
 		reason := "authorization_expired"
@@ -137,6 +150,12 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 func (r *Runtime) Login(ctx context.Context) RuntimeResult { return r.run(ctx, RuntimeRequest{}, true) }
 
 func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
+	if (q.Action == "sessions" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
+		if q.Session != "" || q.Transfer != "" || q.RequestID != "" || q.DeviceID != "" {
+			return outcome("invalid_request")
+		}
+		return r.run(ctx, q, false)
+	}
 	for _, v := range []string{q.Platform, q.Profile, q.Conversation} {
 		if strings.TrimSpace(v) == "" || strings.ContainsRune(v, 0) {
 			return outcome("context_unverified")
@@ -145,7 +164,17 @@ func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 	if (q.Platform == "codex" || q.Platform == "claude") && !channelUUID.MatchString(q.Conversation) {
 		return outcome("context_unverified")
 	}
+	if q.Platform == "terminal" && (q.Profile != "shell" || !channelUUID.MatchString(q.Conversation)) {
+		return outcome("context_unverified")
+	}
+	if !validName(q.Session) || q.Session != "" && q.Action != "connect" || q.Transfer != "" && (q.Session == "" || len(q.Transfer) > 128) {
+		return outcome("invalid_request")
+	}
 	switch q.Action {
+	case "status", "sessions", "disconnect", "logout":
+		if q.RequestID != "" || q.DeviceID != "" {
+			return outcome("invalid_request")
+		}
 	case "connect", "ping", "continue", "cancel":
 	default:
 		return outcome("invalid_request")
@@ -166,7 +195,7 @@ func (s *runtimeSession) save() error {
 }
 
 func (s *runtimeSession) load(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, runtimeSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, runtimeSchema+sessionSchema); err != nil {
 		return err
 	}
 	var data []byte
@@ -192,5 +221,5 @@ func (s *runtimeSession) load(ctx context.Context) error {
 	digest := sha256.Sum256(der)
 	s.public = base64.RawURLEncoding.EncodeToString(der)
 	s.fingerprint = base64.RawURLEncoding.EncodeToString(digest[:])
-	return nil
+	return s.migrate(ctx)
 }

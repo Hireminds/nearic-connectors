@@ -466,7 +466,7 @@ func TestRuntimeExpiredWaitersAndLostCancellation(t *testing.T) {
 	b.Action = "cancel"
 	expectRuntime(t, f.invoke(ctx, r, b), "temporarily_unavailable")
 	f.expireCancel = true
-	a.Action = "ping"
+	a.Action = "connect"
 	expectRuntime(t, f.invoke(ctx, r, a), "authorization_pending")
 	b.Action = "continue"
 	expectRuntime(t, f.invoke(ctx, r, b), "cancelled")
@@ -483,11 +483,14 @@ func TestRuntimeNewConnectionAfterOwnershipChange(t *testing.T) {
 	allowPoll(t, r)
 	old := expectRuntime(t, f.invoke(ctx, r, q), "connected")
 	f.device = NewOperationID()
+	expectRuntime(t, f.invoke(ctx, r, q), "access_denied")
+	q.DeviceID = f.device
 	next := expectRuntime(t, f.invoke(ctx, r, q), "connected")
 	if old["channelId"] == next["channelId"] {
 		t.Fatal("old channel moved to new BOX")
 	}
 	q.Action = "continue"
+	q.DeviceID = ""
 	q.RequestID = old["requestId"].(string)
 	expectRuntime(t, f.invoke(ctx, r, q), "access_denied")
 	if f.uses != 2 {
@@ -498,7 +501,7 @@ func TestRuntimeNewConnectionAfterOwnershipChange(t *testing.T) {
 func TestRuntimeLostExchangeAtExpiry(t *testing.T) {
 	r, f := newRuntimeFixture(t)
 	ctx := context.Background()
-	q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "ping"}
+	q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
 	prompt := expectRuntime(t, f.invoke(ctx, r, q), "authorization_pending")
 	allowPoll(t, r)
 	f.loseExchange = true

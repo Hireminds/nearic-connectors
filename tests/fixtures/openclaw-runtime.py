@@ -17,6 +17,10 @@ def exercise(root, service):
     entry = root / "package/index.mjs"
     manifest = json.loads((root / "package/openclaw.plugin.json").read_text())
     assert manifest["id"] == "nearic"
+    assert set(manifest["contracts"]["tools"]) == {
+        "nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
+        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout",
+    }
     assert (root / "package/skills/nearic/SKILL.md").is_file()
     # Supply just the public session reader normally resolved by the Gateway
     # loader. The adapter and pinned CLI run unmodified from the archive.
@@ -52,10 +56,14 @@ def exercise(root, service):
                     {"entry": {"lifecycleRevision": ""}}, {"entry": {"owner": {"actor": "other"}}},
                     {"config": {"commands": {"ownerAllowFrom": ["alice", "bob"]}}},
                     {"config": {"commands": {"ownerAllowFrom": ["*"]}}}):
-        call("nearic_use", "context_unverified", context=invalid)
+        call("nearic_use", "context_unverified", context=invalid, session="design")
     call("nearic_use", "invalid_request", sessionKey="other")
+    call("nearic_use", "invalid_request", transfer="alone")
+    call("nearic_status", "invalid_request", session="design")
+    call("nearic_logout", "context_unverified", context={"senderIsOwner": False})
+    call("nearic_sessions", "context_unverified", context={"entry": {"chatType": "group"}})
     assert service.starts == 0
-    pending = call("nearic_use", "authorization_pending")
+    pending = call("nearic_use", "authorization_pending", session="design")
     assert pending["verificationUri"].startswith(service.origin)
     service.approved = True
     time.sleep(1.1)
@@ -72,9 +80,22 @@ def exercise(root, service):
         call("nearic_continue", "request_not_found", context=other, requestId=first["requestId"])
         assert call("nearic_use", "connected", context=other)["channelId"] != first["channelId"]
     assert len(service.channels) == 4 and service.starts == service.exchanges == 1 and service.pings == 0
+    assert call("nearic_session_status", "status")["session"] == "design"
+    sessions = call("nearic_sessions", "sessions")["sessions"]
+    assert [s["session"] for s in sessions if s["active"]] == ["design"]
+    assert service.pings == 0
     assert call("nearic_status", "ok")["channelId"] == first["channelId"]
     assert call("nearic_status", "context_unverified", reset=True) == {"outcome": "context_unverified"}
     assert service.pings == 2
+    target = {"sessionKey": "agent:main:b"}
+    challenge = call("nearic_use", "transfer_required", context=target, session="design")
+    assert call("nearic_session_status", "status")["session"] == "design"
+    moved = call("nearic_use", "connected", context=target, session="design", transfer=challenge["transfer"])
+    assert moved["channelId"] == first["channelId"]
+    call("nearic_status", "connect_required")
+    call("nearic_disconnect", "disconnected", context=target)
+    call("nearic_status", "connect_required", context=target)
+    assert call("nearic_use", "connected", session="design")["channelId"] == first["channelId"]
     service.revoked = True
     call("nearic_status", "access_revoked")
     assert service.pings == 2

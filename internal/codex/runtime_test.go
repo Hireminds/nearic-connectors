@@ -28,6 +28,17 @@ func TestRuntimeUsesOnlyHostConversationAndChannelOperations(t *testing.T) {
 		{continueOperation, meta, `{"deviceId":"` + device + `","requestId":"` + request + `"}`, "continue", device, request, "connected"},
 		{continueOperation, meta, "{}", "continue", "", "", "connected"},
 		{cancelOperation, meta, "{}", "cancel", "", "", "cancelled"},
+		{sessionStatus, meta, "{}", "status", "", "", "status"},
+		{listSessions, meta, "{}", "sessions", "", "", "sessions"},
+		{disconnect, meta, "{}", "disconnect", "", "", "disconnected"},
+		{logout, meta, "{}", "logout", "", "", "logged_out"},
+		{logout, "{}", "{}", "", "", "", "context_unverified"},
+		{use, "{}", `{"session":"design"}`, "", "", "", "context_unverified"},
+		{use, meta, `{"transfer":"challenge"}`, "", "", "", "invalid_arguments"},
+		{use, meta, `{"session":null}`, "", "", "", "invalid_arguments"},
+		{use, meta, `{"session":"design","profile":"other"}`, "", "", "", "invalid_arguments"},
+		{status, meta, `{"session":"design"}`, "", "", "", "invalid_arguments"},
+		{disconnect, meta, `{"requestId":"` + request + `"}`, "", "", "", "invalid_arguments"},
 		{prepare, meta, "{}", "", "", "", "invalid_arguments"},
 		{use, meta, `{"threadId":"` + thread + `"}`, "", "", "", "invalid_arguments"},
 		{status, meta, `{"requestId":null}`, "", "", "", "invalid_arguments"},
@@ -68,5 +79,24 @@ func TestRuntimeUsesOnlyHostConversationAndChannelOperations(t *testing.T) {
 				t.Fatalf("got %+v, want %+v", received, want)
 			}
 		})
+	}
+}
+
+func TestRuntimeSelectionKeepsActualCaller(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	const thread = "00000000-0000-4000-8000-000000000001"
+	const input = `{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"session":"Дизайн","transfer":"opaque-challenge"},"_meta":{"threadId":"` + thread + `"}}}`
+	var output bytes.Buffer
+	err := ServeRuntime(context.Background(), strings.NewReader(input), &output, "fixture", func(_ context.Context, q core.RuntimeRequest) core.RuntimeResult {
+		if q.Action != "connect" || q.Session != "Дизайн" || q.Transfer != "opaque-challenge" || q.Conversation != thread {
+			t.Fatalf("unexpected selection %+v", q)
+		}
+		return core.RuntimeResult{"outcome": "transfer_required", "transfer": "new-challenge"}
+	})
+	if err != nil || !strings.Contains(output.String(), "new-challenge") {
+		t.Fatalf("challenge lost: %v %s", err, output.String())
+	}
+	if result, failed := decodeToolResult(t, json.NewDecoder(&output)); failed || result.Outcome != "transfer_required" {
+		t.Fatalf("unexpected challenge result %+v, failed=%v", result, failed)
 	}
 }

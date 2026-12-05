@@ -102,6 +102,9 @@ func (s *runtimeSession) clearAccess(reason string) (RuntimeResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err = tx.Exec(`UPDATE local_sessions SET owner=NULL,generation=? WHERE owner IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, NewOperationID(), s.origin, s.p.ID); err != nil {
+		return nil, err
+	}
 	s.p.Pending = nil
 	s.p.Token = DeviceAccessToken{}
 	s.p.Rotation = ""
