@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
 
 const launcher = fileURLToPath(new URL("./bin/nearic", import.meta.url));
 const actions = {
@@ -18,27 +19,47 @@ function digest(parts) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function address(ctx) {
-  const { agentId, sessionKey, sessionId, memoryAudience } = ctx;
-  const config = ctx.getRuntimeConfig?.() ?? ctx.runtimeConfig ?? ctx.config;
-  const owners = config?.commands?.ownerAllowFrom;
-  if (ctx.senderIsOwner !== true || memoryAudience?.kind !== "owner-private" ||
-      memoryAudience.agentId !== agentId || ![agentId, sessionKey, sessionId, ctx.agentDir].every(identifier) ||
-      (owners && (owners.length !== 1 || owners[0].includes("*")))) {
+function currentOwner(ctx) {
+  try {
+    ctx.assertInvocationCurrent();
+    if (ctx.memoryAudience) {
+      if (ctx.memoryAudience.kind !== "owner-private" || ctx.memoryAudience.agentId !== ctx.agentId) {
+        return false;
+      }
+      ctx.assertMemoryAudienceCurrent();
+    }
+    const config = ctx.getRuntimeConfig?.() ?? ctx.runtimeConfig ?? ctx.config;
+    const owners = config?.commands?.ownerAllowFrom;
+    return ctx.senderIsOwner === true && (!owners || (owners.length === 1 &&
+      identifier(owners[0]) && !owners[0].includes("*")));
+  } catch {
+    return false;
+  }
+}
+
+async function address(ctx) {
+  const { agentId, agentDir, sessionKey, sessionId, requesterSenderId } = ctx;
+  if (![agentId, agentDir, sessionKey, sessionId, requesterSenderId].every(identifier) || !currentOwner(ctx)) {
     return null;
   }
+  // The default memory provider omits memoryAudience. Read the exact host
+  // session on both sides of the call, including when that extra guard exists.
+  let entry;
   try {
-    // Both guards belong to the invocation. A session reset invalidates the
-    // captured audience even when its routing key still has the same spelling.
-    ctx.assertInvocationCurrent();
-    ctx.assertMemoryAudienceCurrent();
+    entry = await getSessionEntryAsync({
+      agentId, sessionKey, readConsistency: "latest", hydrateSkillPromptRefs: false,
+    });
   } catch {
+    return null;
+  }
+  if (entry?.chatType !== "direct" || entry.sessionId !== sessionId || !identifier(entry.lifecycleRevision) ||
+      entry.participantCount !== 1 || entry.createdActor?.type !== "human" || entry.owner || entry.spawnedBy) {
     return null;
   }
   return {
     platform: "openclaw",
-    profile: digest([ctx.agentDir, agentId]),
-    conversation: digest([sessionKey, sessionId]),
+    profile: digest([agentDir, agentId, requesterSenderId]),
+    conversation: digest([sessionKey, sessionId, entry.lifecycleRevision]),
   };
 }
 
@@ -77,16 +98,16 @@ function tool(ctx, name, action, description) {
           Object.entries(args).some(([key, value]) => !Object.hasOwn(properties, key) || !identifier(value))) {
         return result({ outcome: "invalid_request" });
       }
-      const origin = address(ctx);
-      if (!origin) return result({ outcome: "context_unverified" });
+      const origin = await address(ctx);
+      if (!origin || !currentOwner(ctx) || signal?.aborted) return result({ outcome: "context_unverified" });
       let reply;
       try {
         reply = await bridge({ ...origin, action, ...args }, signal);
       } catch {
         return result({ outcome: "runtime_unavailable" });
       }
-      const current = address(ctx);
-      if (signal?.aborted || current?.profile !== origin.profile || current?.conversation !== origin.conversation) {
+      const current = await address(ctx);
+      if (signal?.aborted || !currentOwner(ctx) || current?.profile !== origin.profile || current?.conversation !== origin.conversation) {
         return result({ outcome: "context_unverified" });
       }
       return result(reply);

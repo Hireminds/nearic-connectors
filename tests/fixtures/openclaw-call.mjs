@@ -17,19 +17,28 @@ assert.deepEqual([...factories.keys()].sort(), [
 ]);
 
 const { tool, args, context, resetDuringCall } = JSON.parse(readFileSync(0, "utf8"));
-let checks = 0;
+let reads = 0;
 const ctx = {
   agentId: "main",
   agentDir: "/fixture/agent",
   sessionKey: "agent:main:a",
   sessionId: "generation-one",
   senderIsOwner: true,
+  requesterSenderId: "owner",
   memoryAudience: { kind: "owner-private", agentId: context.agentId ?? "main" },
   assertInvocationCurrent() {},
-  assertMemoryAudienceCurrent() {
-    if (++checks > 1 && resetDuringCall) throw new Error("Session reset");
-  },
+  assertMemoryAudienceCurrent() {},
   ...context,
+};
+globalThis.readFixtureSession = ({ agentId, sessionKey, readConsistency }) => {
+  assert.equal(agentId, ctx.agentId);
+  assert.equal(sessionKey, ctx.sessionKey);
+  assert.equal(readConsistency, "latest");
+  return {
+    chatType: "direct", sessionId: ctx.sessionId, participantCount: 1, createdActor: { type: "human" },
+    lifecycleRevision: ++reads > 1 && resetDuringCall ? "reset" : "original",
+    ...context.entry,
+  };
 };
 const instance = factories.get(tool).create(ctx);
 const result = await instance.execute("fixture-call", args);

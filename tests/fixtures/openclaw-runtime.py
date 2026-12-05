@@ -18,6 +18,16 @@ def exercise(root, service):
     manifest = json.loads((root / "package/openclaw.plugin.json").read_text())
     assert manifest["id"] == "nearic"
     assert (root / "package/skills/nearic/SKILL.md").is_file()
+    # Supply just the public session reader normally resolved by the Gateway
+    # loader. The adapter and pinned CLI run unmodified from the archive.
+    sdk = root / "node_modules/openclaw"
+    sdk.mkdir(parents=True)
+    (sdk / "package.json").write_text(json.dumps({
+        "type": "module", "exports": {"./plugin-sdk/session-store-runtime": "./session.mjs"},
+    }))
+    (sdk / "session.mjs").write_text(
+        "export const getSessionEntryAsync = query => globalThis.readFixtureSession(query);"
+    )
     env = {
         "HOME": str(root), "PATH": str(root) + os.pathsep + os.environ["PATH"],
         "NEARIC_ORIGIN": service.origin, "SSL_CERT_FILE": str(service.cert),
@@ -36,7 +46,10 @@ def exercise(root, service):
 
     for invalid in ({"senderIsOwner": False}, {"memoryAudience": {"kind": "conversation"}},
                     {"sessionKey": ""}, {"sessionId": None}, {"assertInvocationCurrent": None},
-                    {"assertMemoryAudienceCurrent": None},
+                    {"assertMemoryAudienceCurrent": None}, {"requesterSenderId": ""},
+                    {"entry": {"chatType": "group"}}, {"entry": {"participantCount": 2}},
+                    {"entry": {"participantCount": None}}, {"entry": {"sessionId": "different"}},
+                    {"entry": {"lifecycleRevision": ""}}, {"entry": {"owner": {"actor": "other"}}},
                     {"config": {"commands": {"ownerAllowFrom": ["alice", "bob"]}}},
                     {"config": {"commands": {"ownerAllowFrom": ["*"]}}}):
         call("nearic_use", "context_unverified", context=invalid)
@@ -52,6 +65,9 @@ def exercise(root, service):
     # foreign Gateway caller. Host processes with the same UID are trusted.
     call("nearic_continue", "context_unverified", context={"senderIsOwner": False},
          requestId=first["requestId"])
+    call("nearic_continue", "request_not_found", context={"requesterSenderId": "different"},
+         requestId=first["requestId"])
+    assert call("nearic_continue", "connected", context={"memoryAudience": None})["channelId"] == first["channelId"]
     for other in ({"sessionKey": "agent:main:b"}, {"sessionId": "generation-two"}, {"agentId": "other"}):
         call("nearic_continue", "request_not_found", context=other, requestId=first["requestId"])
         assert call("nearic_use", "connected", context=other)["channelId"] != first["channelId"]
