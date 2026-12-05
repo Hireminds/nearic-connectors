@@ -1,0 +1,14 @@
+{
+  "id": "nearic",
+  "name": "Nearic",
+  "description": "Connect this owner conversation to a Nearic BOX and request diagnostics.",
+  "skills": ["./skills"],
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "contracts": {
+    "tools": ["nearic_use", "nearic_status", "nearic_continue", "nearic_cancel"]
+  }
+}
