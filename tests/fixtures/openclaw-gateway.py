@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.request import ProxyHandler, build_opener
 
 from runtime_service import fixture
 
@@ -103,11 +104,16 @@ def exercise(root, assets, client, service, model):
         process = subprocess.Popen([client, "gateway", "run", "--bind", "loopback"], cwd=root, env=env,
                                    stdout=output, stderr=output)
         try:
+            local = build_opener(ProxyHandler({}))
             for _ in range(180):
                 if process.poll() is not None:
                     raise AssertionError("Gateway exited during startup")
-                if "startup outcomes:" in log.read_text():
-                    break
+                try:
+                    with local.open(f"http://127.0.0.1:{port}/readyz", timeout=2) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    pass
                 time.sleep(1)
             else:
                 raise AssertionError("Gateway startup timeout")
