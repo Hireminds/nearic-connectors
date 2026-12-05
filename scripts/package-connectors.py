@@ -2,7 +2,6 @@
 """Build the installable CLI and pilot connector archives from a Git revision."""
 
 import argparse
-import gzip
 import hashlib
 import io
 import json
@@ -13,30 +12,12 @@ import subprocess
 import tarfile
 import tempfile
 
+from package_common import GO_VERSION, output, write_archive
 from package_cli_wheel import PLATFORMS, build_wheel, fetch_station
 
 
-GO_VERSION = "go1.27.4"
 CODEX_SSH_VERSION = "0.162.0"
 PLUGIN_VERSION = "0.1.0"
-
-
-def output(*command, **options):
-    return subprocess.check_output(command, text=True, **options).strip()
-
-
-def write_archive(path, root):
-    with path.open("wb") as compressed:
-        with gzip.GzipFile(filename="", fileobj=compressed, mode="wb", mtime=0) as stream:
-            with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-                for item in sorted(root.rglob("*")):
-                    if not item.is_file():
-                        continue
-                    info = tarfile.TarInfo(str(item.relative_to(root.parent)))
-                    info.mode = 0o755 if item.stat().st_mode & 0o111 else 0o644
-                    info.size = item.stat().st_size
-                    with item.open("rb") as payload:
-                        tar.addfile(info, payload)
 
 
 def build(root, source, destination, revision, platform, architecture, env, station_revision, wheel_version):
