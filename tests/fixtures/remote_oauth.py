@@ -27,41 +27,28 @@ def finish(url, consent):
         assert response.status == 200
 
 
-def login(command, root, env, consent, *, browser=False):
-    # Keep all URLs inside the disposable profile. Never print the OAuth transcript.
-    capture = root / "login-output"
+def login(command, root, env, consent):
+    # Claude opens the system browser for an interactive login. Capture the
+    # invitation only in the temporary profile, never in the test transcript.
     address = root / "browser-url"
-    if browser:
-        handler = root / "browser"
-        handler.write_text('#!/bin/sh\nprintf "%s" "$1" > "$HOME/browser-url"\n')
-        handler.chmod(0o700)
-        env = dict(env, BROWSER=str(handler))
+    handler = root / "browser"
+    handler.write_text('#!/bin/sh\nprintf "%s" "$1" > "$HOME/browser-url"\n')
+    handler.chmod(0o700)
+    env = dict(env, BROWSER=str(handler), TERM="xterm")
     with ExitStack() as stack:
-        output = stack.enter_context(capture.open("wb"))
-        stdin = subprocess.DEVNULL
-        if browser:
-            # Claude opens the system browser for an interactive login.
-            master, slave = pty.openpty()
-            stack.callback(os.close, master)
-            stack.callback(os.close, slave)
-            stdin = output = slave
-            env["TERM"] = "xterm"
+        master, slave = pty.openpty()
+        stack.callback(os.close, master)
+        stack.callback(os.close, slave)
         proc = stack.enter_context(subprocess.Popen(
-            command, cwd=root, env=env, stdout=output, stderr=output, stdin=stdin))
+            command, cwd=root, env=env, stdout=slave, stderr=slave, stdin=slave))
         try:
             deadline = time.monotonic() + 80
             while time.monotonic() < deadline:
-                if browser and select.select([master], [], [], 0)[0]:
+                if select.select([master], [], [], 0)[0]:
                     os.read(master, 65536)
-                if browser and address.exists() and address.stat().st_size:
+                if address.exists() and address.stat().st_size:
                     url = address.read_text()
                     break
-                if not browser:
-                    match = re.search(rb"https://127[.]0[.]0[.]1:\d+/oauth/mcp/authorize[?][^\s\x1b]+\s",
-                                      capture.read_bytes())
-                    if match:
-                        url = match[0].decode().strip()
-                        break
                 if proc.poll() is not None:
                     raise AssertionError("Native client exited before sign-in")
                 time.sleep(0.1)
@@ -99,7 +86,7 @@ def claude(client, assets, url, cert, consent):
             return subprocess.run([client, *args], cwd=root, env=env, capture_output=True, check=True, timeout=90).stdout
 
         run("plugin", "install", "nearic", "--marketplace", str(catalog))
-        login([client, "mcp", "login", "plugin:nearic:nearic"], root, env, consent, browser=True)
+        login([client, "mcp", "login", "plugin:nearic:nearic"], root, env, consent)
         chats = {}
 
         def call(key, tool, *, reset=False):
@@ -120,8 +107,13 @@ def openclaw(client, assets, url, cert, consent):
     host = importlib.import_module("openclaw-gateway")
     with tempfile.TemporaryDirectory() as tmp, serve(host.Model) as model:
         root = Path(tmp).resolve()
-        with host.gateway(root, Path(assets), Path(client), url, model, cert) as (env, turn):
-            login([client, "mcp", "login", "nearic"], root, env, consent)
+        with host.gateway(root, Path(assets), Path(client), url, model, cert) as (_, turn):
+            # Exercise the same native sign-in action as the installed skill.
+            model.tool = "connect"
+            invitation = turn("owner-a")
+            match = re.search(r"https://127[.]0[.]0[.]1:\d+/oauth/mcp/authorize[?][^\s<>\"\\)]+", invitation)
+            assert match, "Gateway did not offer sign-in in the private owner chat"
+            finish(match[0], consent)
 
             def call(key, tool, *, reset=False):
                 model.tool = tool
