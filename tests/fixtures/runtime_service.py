@@ -5,9 +5,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 from urllib.parse import parse_qs
-from uuid import UUID, uuid4
+from uuid import uuid4
 
-from desktop_mcp_fixture import configure_tls, DEVICE, SCOPE
+from desktop_mcp_fixture import configure_tls, DEVICE
+
+SCOPE = "nearic:sessions"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -55,38 +57,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, outcome="access_revoked")
         params = json.loads(body)
         device = {"deviceId": DEVICE, "name": service.device_name}
-        if self.path == "/connector/v1/channels/check":
-            if not isinstance(params, dict) or set(params) not in (
-                {"channelKey"}, {"channelKey", "deviceId", "channelId"}
-            ):
-                return self.reply(400, outcome="invalid_request")
-            try:
-                for value in params.values():
-                    if not isinstance(value, str) or str(UUID(value)) != value:
-                        return self.reply(400, outcome="invalid_request")
-            except ValueError:
-                return self.reply(400, outcome="invalid_request")
-            if "deviceId" not in params:
-                return self.reply(outcome="ok", devices=[device] if service.owned else [])
-            channel = service.channels.get(params["channelKey"])
-            if not service.owned or params["deviceId"] != DEVICE or channel != params["channelId"]:
-                return self.reply(403, outcome="access_denied")
-            return self.reply(outcome="connected", channelId=channel, device=device)
-        if self.path == "/connector/v1/channels/use":
-            if not service.owned or params.get("deviceId", DEVICE) != DEVICE:
-                return self.reply(403, outcome="access_denied")
-            channel = service.channels.setdefault(params["channelKey"], str(uuid4()))
-            return self.reply(outcome="connected", channelId=channel, device=device)
-        assert self.path == "/connector/v1/operation"
-        channel = params["channelId"]
+        assert self.path == "/connector/v1/sessions"
+        address = (params.get("sourceKey"), params.get("contextKey"))
+        selected = service.active.get(address)
+        action = params["action"]
+        if action == "status":
+            return self.reply(outcome="status", signedIn=True, **service.channels.get(selected, {}))
         request = params["requestId"]
-        assert channel in service.channels.values()
-        if params["operation"] == "get_status":
-            service.pings += 1
-            service.requests[request] = channel
-        else:
-            assert params["operation"] == "read_status_result" and service.requests[request] == channel
-        return self.reply(outcome="ok", requestId=request, channelId=channel,
+        if action == "disconnect":
+            service.active.pop(address, None)
+            return self.reply(outcome="disconnected", requestId=request)
+        if action == "connect":
+            key = (address[0], params.get("selectionKey") or address[1])
+            target = service.channels.setdefault(key, dict(
+                sessionId=str(uuid4()), channelId=str(uuid4()), deviceId=DEVICE,
+                selectionKey=params.get("selectionKey", ""), deviceName=device["name"]))
+            prior = next((a for a, value in service.active.items() if value == key), None)
+            if transfer := params.get("transfer"):
+                if service.challenges.pop(transfer, None) != (key, address, prior):
+                    return self.reply(409, outcome="request_conflict")
+                del service.active[prior]
+            elif prior and prior != address:
+                transfer = str(uuid4())
+                service.challenges[transfer] = (key, address, prior)
+                return self.reply(outcome="transfer_required", requestId=request, transfer=transfer,
+                                  previousContextKey=prior[1], device=device, effect="move_session", **target)
+            service.active[address] = key
+            return self.reply(outcome="connected", requestId=request, device=device, **target)
+        assert action == "ping"
+        if selected is None:
+            return self.reply(outcome="connect_required")
+        service.pings += 1
+        return self.reply(outcome="ok", requestId=request, channelId=service.channels[selected]["channelId"],
                           firmwareVersion="fixture-firmware", uptimeMs=501)
 
 
@@ -99,10 +101,10 @@ def fixture(root):
         service.refresh_token = "fixture-refresh"
         service.starts = service.exchanges = service.refreshes = service.pings = 0
         service.approved = service.revoked = False
-        service.owned = True
         service.device_name = "Fixture BOX"
         service.channels = {}
-        service.requests = {}
+        service.active = {}
+        service.challenges = {}
         worker = threading.Thread(target=service.serve_forever, daemon=True)
         worker.start()
         try:

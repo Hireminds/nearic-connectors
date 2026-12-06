@@ -57,7 +57,13 @@ def configure_tls(server, directory):
 
 
 class DesktopMCP(ThreadingHTTPServer):
-    def __init__(self, directory):
+    def __init__(self, directory, *, scope=SCOPE, tools=TOOLS, refresh=False):
+        self.scope = scope
+        self.tools = tools
+        self.refresh = refresh
+        self.refreshes = 0
+        self.registrations = []
+        self.token = TOKEN
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"https://127.0.0.1:{self.server_port}"
         self.url = self.origin + PATH
@@ -74,7 +80,7 @@ class DesktopMCP(ThreadingHTTPServer):
 
     def tool_call(self, call):
         name, arguments = call.get("name"), call.get("arguments", {})
-        if name not in TOOLS or arguments.keys() - set(TOOLS[name]):
+        if name not in self.tools or arguments.keys() - set(self.tools[name]):
             return {"outcome": "invalid_arguments"}
         thread = call.get("_meta", {}).get("threadId")
         if not thread:
@@ -122,12 +128,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def authorize(self):
-        if self.headers.get("Authorization") == f"Bearer {TOKEN}" and self.server.exchanges and not self.server.revoked:
+        if self.headers.get("Authorization") == f"Bearer {self.server.token}" and self.server.exchanges and not self.server.revoked:
             return True
         self.server.unauthorized += 1
         meta = self.server.origin + "/.well-known/oauth-protected-resource" + PATH
         self.respond(401, {"error": "invalid_token"}, **{
-            "WWW-Authenticate": f'Bearer resource_metadata="{meta}", scope="{SCOPE}"',
+            "WWW-Authenticate": f'Bearer resource_metadata="{meta}", scope="{self.server.scope}"',
         })
         return False
 
@@ -136,16 +142,17 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         if parsed.path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource" + PATH):
             self.respond(200, {"resource": service.url, "authorization_servers": [service.origin],
-                               "scopes_supported": [SCOPE], "bearer_methods_supported": ["header"]})
+                               "scopes_supported": [service.scope], "bearer_methods_supported": ["header"]})
         elif parsed.path == "/.well-known/oauth-authorization-server":
             self.respond(200, {
                 "issuer": service.origin,
                 "authorization_endpoint": service.origin + "/authorize",
                 "token_endpoint": service.origin + "/token",
                 "registration_endpoint": service.origin + "/register",
-                "scopes_supported": [SCOPE],
+                "scopes_supported": [service.scope],
                 "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "authorization_response_iss_parameter_supported": True,
                 "token_endpoint_auth_methods_supported": ["none"],
                 "code_challenge_methods_supported": ["S256"],
             })
@@ -153,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             fields = {key: values[0] for key, values in parse_qs(parsed.query).items()}
             callback = fields.get("redirect_uri", "")
             if (fields.get("client_id") != CLIENT or fields.get("response_type") != "code"
-                    or fields.get("scope") != SCOPE or fields.get("code_challenge_method") != "S256"
+                    or fields.get("scope") != service.scope or fields.get("code_challenge_method") != "S256"
                     or len(fields.get("code_challenge", "")) != 43 or not fields.get("state")
                     or urlsplit(callback).hostname not in {"localhost", "127.0.0.1", "::1"}):
                 self.respond(400, {"error": "invalid_request"})
@@ -162,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
                 service.consents += 1
                 code = f"fixture-code-{service.consents}"
                 service.codes[code] = fields["code_challenge"], callback
-            self.respond(302, **{"Location": callback + "?" + urlencode({"code": code, "state": fields["state"]})})
+            self.respond(302, **{"Location": callback + "?" + urlencode({"code": code, "state": fields["state"], "iss": service.origin})})
         elif parsed.path == PATH:
             if self.authorize():
                 self.respond(405, **{"Allow": "POST"})
@@ -173,10 +180,21 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/register":
+            service.registrations.append(json.loads(body))
             self.respond(201, {**json.loads(body), "client_id": CLIENT, "token_endpoint_auth_method": "none"})
             return
         if self.path == "/token":
             fields = {key: values[0] for key, values in parse_qs(body.decode()).items()}
+            if fields.get("grant_type") == "refresh_token":
+                if (service.revoked or not service.refresh or fields.get("client_id") != CLIENT
+                        or fields.get("refresh_token") != f"fixture-refresh-{service.refreshes}"):
+                    self.respond(400, {"error": "invalid_grant"})
+                    return
+                service.refreshes += 1
+                service.token = f"{TOKEN}-{service.refreshes}"
+                self.respond(200, {"access_token": service.token, "token_type": "Bearer", "expires_in": 3600,
+                                   "refresh_token": f"fixture-refresh-{service.refreshes}", "scope": service.scope})
+                return
             challenge = base64.urlsafe_b64encode(hashlib.sha256(fields.get("code_verifier", "").encode()).digest())
             with service.lock:
                 expected = service.codes.pop(fields.get("code"), None)
@@ -185,7 +203,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {"error": "invalid_grant"})
                     return
                 service.exchanges += 1
-            self.respond(200, {"access_token": TOKEN, "token_type": "Bearer", "expires_in": 3600, "scope": SCOPE})
+            token = {"access_token": TOKEN, "token_type": "Bearer", "expires_in": 3600, "scope": service.scope}
+            if service.refresh:
+                token.update(expires_in=1, refresh_token="fixture-refresh-0")
+            self.respond(200, token)
             return
         if self.path != PATH:
             self.respond(404)
@@ -207,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"name": name, "description": name,
                  "inputSchema": {"type": "object", "additionalProperties": False,
                                  "properties": {field: {"type": "string"} for field in fields}}}
-                for name, fields in TOOLS.items()
+                for name, fields in service.tools.items()
             ]}
         elif method == "tools/call":
             output = service.tool_call(params)

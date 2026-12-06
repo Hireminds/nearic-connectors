@@ -233,13 +233,15 @@ class AppServer:
 
 
 @contextmanager
-def app_server(codex, profile_env, cwd, model, diagnostics, *config):
+def app_server(codex, profile_env, cwd, model, diagnostics, *config, show_log=True):
     with diagnostics.open("a+", encoding="utf-8") as log:
         server = AppServer(codex, profile_env, cwd, model, log, config)
         try:
             server.initialize()
             yield server
         except Exception:
+            if not show_log:
+                raise
             log.seek(0)
             for line in log.readlines()[-12:]:
                 print(line.rstrip())
@@ -323,9 +325,9 @@ def packaged_fixture(artifact_dir, root):
     return package, metadata["revision"]
 
 
-def install_marketplace(codex, env, workspace, model, marketplace):
+def install_marketplace(codex, env, workspace, model, marketplace, catalog_name="nearic-local"):
     chatgpt = f'chatgpt_base_url="http://127.0.0.1:{model.server_port}/backend-api/"'
-    for step in (["marketplace", "add", marketplace], ["add", "nearic@nearic-local"]):
+    for step in (["marketplace", "add", marketplace], ["add", "nearic@" + catalog_name]):
         subprocess.run([codex, "plugin", "--disable", "remote_plugin", "-c", chatgpt, *step],
                        cwd=workspace, env=env, check=True, timeout=15)
 

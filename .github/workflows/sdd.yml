@@ -178,7 +178,7 @@ jobs:
 
   desktop-app:
     name: Downloaded Desktop bundle OAuth
-    needs: [connectors, runtime]
+    needs: [connectors, runtime, plugins]
     runs-on: macos-15
     timeout-minutes: 12
     steps:
@@ -193,8 +193,16 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: nearic-plugin-candidates
+          path: ${{ runner.temp }}/plugins
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
           name: nearic-runtime-release
           path: ${{ runner.temp }}/runtime
+
+      - name: Verify the packaged Claude hook with native macOS JavaScript
+        run: python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/plugins"
 
       - name: Prepare and verify the signed Desktop app
         id: bundle
@@ -230,7 +238,7 @@ jobs:
           version=$("$native" --version)
           printf 'Bundled runtime: %s\n' "$version"
           python3 -B tests/fixtures/desktop-app-server.py . --codex "$native" --version "${version#codex-cli }"
-          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native"
+          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/plugins" --skill-assets "$RUNNER_TEMP/runtime" --codex "$native"
 
       - name: Launch the signed Desktop app on the clean runner
         if: always() && steps.bundle.outcome == 'success'
@@ -254,8 +262,45 @@ jobs:
           done
           test -n "$pid"
 
+  plugins:
+    name: Build Remote MCP plugins
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Verify the published marketplace against its pinned source
+        run: |
+          revision=$(jq -er '.revision | select(test("^[0-9a-f]{40}$"))' VERSION.json)
+          git fetch --no-tags --depth=1 origin "$revision"
+          python3 -B scripts/package-plugins.py --revision "$revision" --version "$(jq -er .version VERSION.json)" --out "$RUNNER_TEMP/pinned"
+          tar -xzf "$RUNNER_TEMP/pinned/nearic-catalog.tar.gz" -C "$RUNNER_TEMP"
+          for path in .agents/plugins/marketplace.json .claude-plugin/marketplace.json VERSION.json plugins; do
+            diff -r "$RUNNER_TEMP/nearic-catalog/$path" "$path"
+          done
+          cmp "$RUNNER_TEMP/pinned/install-openclaw.sh" install-openclaw.sh
+
+      - name: Compare independent builds and check manifests and archive contents
+        run: |
+          python3 -B scripts/package-plugins.py --out "$RUNNER_TEMP/plugins"
+          python3 -B scripts/package-plugins.py --out "$RUNNER_TEMP/rebuild"
+          diff -r "$RUNNER_TEMP/plugins" "$RUNNER_TEMP/rebuild"
+          python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/plugins"
+          test "$(jq -r .marketplace "$RUNNER_TEMP/plugins/release.json")" = nearic
+          cd "$RUNNER_TEMP/plugins"
+          sha256sum --check SHA256SUMS
+          test "$(jq -r .revision release.json)" = "${{ github.event.pull_request.head.sha }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nearic-plugin-candidates
+          path: ${{ runner.temp }}/plugins/
+          if-no-files-found: error
+
   runtime:
-    name: Build shared runtime release
+    name: Build CLI and standalone skill
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -285,8 +330,8 @@ jobs:
           if-no-files-found: error
 
   runtime-install:
-    name: Install shared runtime
-    needs: runtime
+    name: Install CLI and standalone skill
+    needs: [runtime, plugins]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -304,6 +349,11 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: nearic-plugin-candidates
+          path: ${{ runner.temp }}/plugins
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
           name: nearic-runtime-release
           path: ${{ runner.temp }}/runtime
 
@@ -315,26 +365,25 @@ jobs:
       - name: Check portable session recovery and concurrent transfers
         run: python3 -B tests/fixtures/runtime-sessions.py "$RUNNER_TEMP/runtime"
 
-      - name: Exercise Codex CLI from the runtime catalog
+      - name: Exercise native Codex OAuth, Git marketplace update and portable skill discovery
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           client="$RUNNER_TEMP/nearic-codex"
           npm install --prefix "$client" --no-audit --no-fund --ignore-scripts @openai/codex@0.174.0
           native=$(find "$client/node_modules" -type f -path '*/vendor/*/bin/codex' -print -quit)
           test -x "$native"
-          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/runtime" --codex "$native" --git
+          python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/plugins" --skill-assets "$RUNNER_TEMP/runtime" --codex "$native" --git
 
-      - name: Exercise Claude Code and Gateway adapters from the runtime catalog
-        if: matrix.runner == 'ubuntu-24.04'
+      - name: Check Claude Code hooks in installed, project and folder plugins
+        if: matrix.runner != 'ubuntu-24.04-arm'
         run: |
           client="$RUNNER_TEMP/nearic-claude"
           npm install --prefix "$client" --no-audit --no-fund @anthropic-ai/claude-code@2.1.337
-          python3 -B tests/fixtures/claude-runtime.py "$RUNNER_TEMP/runtime" --claude "$client/node_modules/.bin/claude"
-          python3 -B tests/fixtures/openclaw-runtime.py "$RUNNER_TEMP/runtime"
+          python3 -B tests/fixtures/claude-runtime.py "$RUNNER_TEMP/plugins" --claude "$client/node_modules/.bin/claude"
 
   gateway:
     name: Install and run OpenClaw Gateway
-    needs: runtime
+    needs: plugins
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -345,15 +394,16 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: nearic-runtime-release
-          path: ${{ runner.temp }}/runtime
+          name: nearic-plugin-candidates
+          path: ${{ runner.temp }}/plugins
 
-      - name: Verify the GitHub installer and exercise the installed Gateway
+      - name: Check the Gateway installer, owner isolation and conversation metadata
         run: |
           client="$RUNNER_TEMP/nearic-gateway"
           npm install --prefix "$client" --no-audit --no-fund node@24.23.0
           export PATH="$client/node_modules/.bin:$PATH"
           npm install --prefix "$client" --no-audit --no-fund openclaw@2026.12.3
           openclaw --version
-          python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/runtime"
-          python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/runtime"
+          python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/plugins"
+          node tests/fixtures/openclaw-guard.mjs "$RUNNER_TEMP/plugins"
+          python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/plugins"

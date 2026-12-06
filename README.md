@@ -21,18 +21,23 @@
 | **Плагин OpenClaw** | [Подключить личный Gateway](distribution/OPENCLAW.md) |
 | **Скилл Nearic** | [Добавить SKILL.md в свой проект](distribution/SKILLS.md) |
 
-Плагины сами загружают Nearic CLI. После установки напишите **«Подключи мою Nearic BOX»** или **«Проверь связь с BOX»**. Если нужен вход, агент пришлёт ссылку. Сверьте код и подтвердите доступ в браузере.
+Плагины подключаются к Nearic напрямую. Установите плагин для своей площадки, подтвердите доступ в браузере и напишите **«Подключи мою Nearic BOX»**. Вход сохраняется для других разговоров этого подключения. CLI нужен для работы в терминале, переносимого скилла и операций по USB.
+
+[Проверка облачных клиентов и ограничения](distribution/REMOTE.md#облачные-клиенты)
 
 ## Оператору
 
 [Подготовить BOX по USB, напечатать этикетку или сбросить устройство](distribution/OPERATOR.md)
 
-[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.4.1-preview.g526295cc6d17)
+## Загрузки
+
+[Плагины](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.5.0-preview.geba9638374e8) · [CLI и переносимый скилл](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.4.1-preview.g526295cc6d17)
 
 ## Разработка
 
 - [Спецификации](specs/README.md)
 - [Сборка CLI и плагинов](distribution/RUNTIME.md)
+- [Проверка плагинов с Remote MCP](distribution/REMOTE.md)
 - [Руководство участника](CONTRIBUTING.md)
 - [Карта процесса Spec Kit](docs/process/spec-kit.md)
 - [Решения по реализации](docs/decisions/README.md)

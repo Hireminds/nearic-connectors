@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__plugin_nearic_nearic__nearic_",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/context.sh\" || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

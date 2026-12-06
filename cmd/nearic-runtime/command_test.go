@@ -75,21 +75,21 @@ func TestInteractiveConnect(t *testing.T) {
 			if q.RequestID != "login" {
 				t.Fatal(q)
 			}
-			return core.RuntimeResult{"outcome": "transfer_required", "session": "design", "transfer": "challenge", "requestId": "login"}
+			return core.RuntimeResult{"outcome": "transfer_required", "session": "design", "transfer": "challenge", "effect": "move_session", "deviceName": "Kitchen", "deviceId": "box-id", "requestId": "login"}
 		case 3:
-			if q.Transfer != "challenge" || q.RequestID != "" || q.Session != "design" {
+			if q.Transfer != "challenge" || q.RequestID != "" || q.Session != "design" || q.DeviceID != "box-id" {
 				t.Fatal(q)
 			}
 			return core.RuntimeResult{"outcome": "selection_required", "requestId": "select", "devices": []core.ChannelDevice{{ID: "a", Name: "One"}, {ID: "b", Name: "Two"}}}
 		default:
-			if q.DeviceID != "b" || q.RequestID != "select" || q.Transfer != "challenge" {
+			if q.DeviceID != "b" || q.RequestID != "select" || q.Action != "continue" || q.Transfer != "" {
 				t.Fatal(q)
 			}
 			return core.RuntimeResult{"outcome": "connected"}
 		}
 	}
 	r, err := interact(context.Background(), core.RuntimeRequest{Action: "connect", Session: "design"}, handle, strings.NewReader("Да\n9\n2\n"), &out)
-	if err != nil || r["outcome"] != "connected" || !strings.Contains(out.String(), "Откройте https://example.org") || !strings.Contains(out.String(), "Two") {
+	if err != nil || r["outcome"] != "connected" || !strings.Contains(out.String(), "Откройте https://example.org") || !strings.Contains(out.String(), "Kitchen") || !strings.Contains(out.String(), "box-id") || !strings.Contains(out.String(), "отключится") || !strings.Contains(out.String(), "Two") {
 		t.Fatal(r, err, out.String())
 	}
 }
@@ -102,7 +102,7 @@ func TestTransferRequiresConsent(t *testing.T) {
 				return core.RuntimeResult{"outcome": "status", "session": "docs"}
 			}
 			count++
-			return core.RuntimeResult{"outcome": "transfer_required", "session": "design", "transfer": "challenge"}
+			return core.RuntimeResult{"outcome": "transfer_required", "session": "design", "transfer": "challenge", "effect": "move_session", "deviceName": "Kitchen", "deviceId": "box-id"}
 		}
 		r, err := interact(context.Background(), core.RuntimeRequest{Action: "continue"}, handle, strings.NewReader(input), io.Discard)
 		if err != nil || count != 1 || r["outcome"] != "transfer_declined" || r["session"] != "docs" {
