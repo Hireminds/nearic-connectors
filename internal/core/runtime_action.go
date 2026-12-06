@@ -67,6 +67,9 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			return nil, err
 		}
 		if active.Channel == "" {
+			if s.p.Token.GrantID == "" {
+				return outcome("authentication_required"), nil
+			}
 			return outcome("connect_required"), nil
 		}
 		if q.DeviceID != "" && q.DeviceID != active.Device {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Hireminds/nearic-connectors/internal/codex"
 	"github.com/Hireminds/nearic-connectors/internal/core"
+	"github.com/Hireminds/nearic-connectors/internal/guidance"
 )
 
 var version = "dev"
@@ -98,9 +99,9 @@ func run(ctx context.Context, args []string) error {
 		if result["outcome"] == "context_unverified" {
 			result["message"] = "Check the current client conversation. In a terminal, source the Nearic installer or open an initialized interactive Bash or Zsh. For another agent, provide stable NEARIC_CONTEXT_PROFILE and per-conversation NEARIC_CONTEXT_ID on every call."
 		}
-		return json.NewEncoder(os.Stdout).Encode(result)
+		return json.NewEncoder(os.Stdout).Encode(guidance.CLI(q, result))
 	}
-	return json.NewEncoder(os.Stdout).Encode(runtime.Handle(ctx, q))
+	return json.NewEncoder(os.Stdout).Encode(guidance.Native(q, runtime.Handle(ctx, q)))
 }
 
 func login(ctx context.Context, r *core.Runtime) error {

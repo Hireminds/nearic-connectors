@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Hireminds/nearic-connectors/internal/core"
+	"github.com/Hireminds/nearic-connectors/internal/guidance"
 )
 
 const (
@@ -50,7 +51,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 	}
 	operations := []operation{
 		{use, "connect", "Connect this chat to a BOX. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. Only after explicit consent to move it from another context, repeat with that session and its returned transfer challenge.", []string{"deviceId", "session", "transfer"}},
-		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result. If a fresh ping returns connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", []string{"deviceId", "requestId"}},
+		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result. If a fresh ping returns authentication_required or connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", []string{"deviceId", "requestId"}},
 		{continueOperation, "continue", "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", []string{"deviceId", "requestId"}},
 		{cancelOperation, "cancel", "Cancel this chat's waiting operation when the user requests cancellation.", []string{"requestId"}},
 		{sessionStatus, "status", "Show sign-in, active session, BOX and recovery for this chat without pinging. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", nil},
@@ -96,7 +97,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		if request.Transfer != "" && request.Session == "" {
 			return toolsResult{Outcome: "invalid_arguments"}, false
 		}
-		result := handle(ctx, request)
+		result := guidance.Native(request, handle(ctx, request))
 		outcome, _ := result["outcome"].(string)
 		switch outcome {
 		case "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out":

@@ -133,7 +133,8 @@ def exercise(codex, root, catalog, model, service, use_git):
         # connect here and completes the requested diagnostic after approval.
         assert call(server, first, "nearic_session_status", "status")["signedIn"] is False
         assert call(server, first, "nearic_sessions", "sessions")["signedIn"] is False
-        call(server, first, "nearic_status", "connect_required")
+        missing = call(server, first, "nearic_status", "authentication_required")
+        assert all(key in missing["message"] for key in ("nearic_use", "verificationUri", "nearic_continue"))
         assert service.starts == service.pings == 0 and not service.channels
         item, = server.turn(first, [("nearic_use", {})])
         assert item["server"] == SERVER and item["arguments"] == {}
