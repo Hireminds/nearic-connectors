@@ -2,6 +2,7 @@
 set -eu
 
 install_nearic() {
+    echo 'Nearic shares this login across the Gateway. Install only on your own private Gateway.'
     command -v openclaw >/dev/null || { echo 'Install OpenClaw first.' >&2; exit 1; }
     command -v node >/dev/null || { echo 'OpenClaw requires Node.js on PATH.' >&2; exit 1; }
     # An invalid profile falls back to the default in OpenClaw. Never
@@ -66,6 +67,7 @@ try {
 }
 NODE
     printf '%s\n' 'Start Gateway to load Nearic. For a running Gateway use openclaw gateway restart.'
+    printf '%s\n' 'Sign in with openclaw mcp login nearic and use your private Gateway control chat.'
 }
 
 install_nearic

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tarfile
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -15,15 +16,21 @@ from package_common import write_archive
 
 
 def main():
-    plugin_source = REPO / "plugins/openclaw"
-    skill = plugin_source / "skills/nearic/SKILL.md"
-    version = json.loads((plugin_source / "package.json").read_text())["version"]
-    url = f"https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v{version}/nearic-openclaw.tgz"
-    installer = (REPO / "install-openclaw.sh").read_text()
     with tempfile.TemporaryDirectory(prefix="nearic-openclaw-") as tmp:
         root = Path(tmp)
-        shutil.copytree(plugin_source, root / "package")
-        write_archive(root / "nearic-openclaw.tgz", root / "package")
+        if len(sys.argv) == 2:
+            assets = Path(sys.argv[1])
+            installer = (assets / "install-openclaw.sh").read_text()
+            archive = shutil.copy2(assets / "nearic-openclaw.tgz", root)
+            with tarfile.open(archive) as bundle:
+                bundle.extractall(root, filter="data")
+        else:
+            installer = (REPO / "install-openclaw.sh").read_text()
+            shutil.copytree(REPO / "plugins/openclaw", root / "package")
+            write_archive(root / "nearic-openclaw.tgz", root / "package")
+        skill = root / "package/skills/nearic/SKILL.md"
+        version = json.loads((root / "package/package.json").read_text())["version"]
+        url = f"https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v{version}/nearic-openclaw.tgz"
         home = root / "clean home"
         downloads = root / "downloads"
         home.mkdir()

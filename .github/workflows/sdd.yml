@@ -201,6 +201,9 @@ jobs:
           name: nearic-runtime-release
           path: ${{ runner.temp }}/runtime
 
+      - name: Verify the packaged Claude hook with native macOS JavaScript
+        run: python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/plugins"
+
       - name: Prepare and verify the signed Desktop app
         id: bundle
         shell: bash
@@ -389,6 +392,6 @@ jobs:
           export PATH="$client/node_modules/.bin:$PATH"
           npm install --prefix "$client" --no-audit --no-fund openclaw@2026.12.3
           openclaw --version
-          python3 -B tests/fixtures/openclaw-install.py
+          python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/plugins"
           python3 -B tests/fixtures/openclaw-runtime.py
           python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/plugins"

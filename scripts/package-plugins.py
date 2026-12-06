@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from package_common import prepare_release, write_archive, write_checksums, write_json, write_zip
+from package_common import digest, prepare_release, write_archive, write_checksums, write_json, write_zip
 
 
 URL = "https://nearic.ru/connector/mcp"
@@ -72,7 +72,12 @@ def build(source, root, destination, revision, version):
             "url": URL, "transport": "streamable-http", "auth": "oauth", "oauth": {"scope": SCOPE},
         }},
     })
-    write_archive(destination / "nearic-openclaw.tgz", gateway)
+    archive = destination / "nearic-openclaw.tgz"
+    write_archive(archive, gateway)
+    installer = (source / "distribution/runtime/install-openclaw.sh.in").read_text()
+    (destination / "install-openclaw.sh").write_text(
+        installer.replace("@VERSION@", version).replace("@SHA256@", digest(archive))
+    )
 
     # The Agent Plugins importer uses root manifests and OpenAI extensions.
     portable = root / "openai"
