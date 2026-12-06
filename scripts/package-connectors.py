@@ -25,7 +25,7 @@ def build(root, source, destination, revision, platform, architecture, env, stat
     name = f"nearic-{version}-{platform}-{architecture}"
     stage = root / name
     stage.mkdir()
-    shutil.copytree(source / "skills/nearic", stage / "skills/nearic")
+    shutil.copytree(source / "distribution/legacy/skills/nearic", stage / "skills/nearic")
     if platform == "darwin":
         shutil.copytree(source / "distribution/codex", stage, dirs_exist_ok=True)
         shutil.copytree(stage / "skills/nearic", stage / "plugins/nearic/skills/nearic")

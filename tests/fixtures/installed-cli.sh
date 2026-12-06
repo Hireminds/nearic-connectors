@@ -29,7 +29,7 @@ nearic codex --help
 # A profile absent on this host cannot authorize a BOX, even with a chat address.
 export NEARIC_INSTALL="$workspace/unconfigured"
 unset NEARIC_MCP_NAMESPACE NEARIC_MCP_SESSION
-"$uv_python" - "$repository/skills/nearic/SKILL.md" "$repository/distribution/station-source.json" <<'PY'
+"$uv_python" - "$repository/distribution/legacy/skills/nearic/SKILL.md" "$repository/distribution/station-source.json" <<'PY'
 from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 from io import BytesIO, StringIO
