@@ -394,4 +394,5 @@ jobs:
           openclaw --version
           python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/plugins"
           python3 -B tests/fixtures/openclaw-runtime.py
+          node tests/fixtures/openclaw-guard.mjs "$RUNNER_TEMP/plugins"
           python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/plugins"

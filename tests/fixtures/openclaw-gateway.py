@@ -57,7 +57,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def gateway(root, assets, client, url, model, cert=None):
+def gateway(root, assets, client, url, model, cert=None, *, direct=True):
     assert urlsplit(url).hostname in {"127.0.0.1", "localhost"}
     client = Path(client)
     model.actions = queue.Queue()
@@ -106,7 +106,8 @@ def gateway(root, assets, client, url, model, cert=None):
     }}}
     settings["agents"] = {"defaults": {"model": {"primary": "fixture/fixture"}}}
     settings["plugins"]["allow"] = ["nearic", "openai", "memory-core"]
-    settings["tools"] = {"toolSearch": False}
+    if direct:
+        settings["tools"] = {"toolSearch": False}
     config.write_text(json.dumps(settings))
 
     def turn(key, *, owner_call=True, reset=False):
@@ -156,7 +157,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nearic-gateway-host-") as tmp:
         root = Path(tmp)
         with serve(MCP) as service, serve(Model) as model:
-            with gateway(root, args.assets, shutil.which("openclaw"), service.url, model) as (_, turn):
+            with gateway(root, args.assets, shutil.which("openclaw"), service.url, model, direct=False) as (_, turn):
                 for key in ("owner-a", "owner-b", "owner-a"):
                     assert "context_unverified" in turn(key)
                 addresses = [address for address, _, _ in service.calls]

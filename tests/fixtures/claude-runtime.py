@@ -93,7 +93,22 @@ def exercise(claude, catalog, root, server, mode, service):
     if mode == "folder":
         flags = ["--plugin-dir", str(catalog / "plugins/claude")]
     elif mode == "user":
+        # Install an older catalog revision and exercise the host's updater.
+        plugin = catalog / "plugins/claude/.claude-plugin/plugin.json"
+        index = catalog / ".claude-plugin/marketplace.json"
+        original = {path: path.read_text() for path in (plugin, index)}
+        version = json.loads(original[plugin])["version"]
+        metadata, marketplace = json.loads(original[plugin]), json.loads(original[index])
+        metadata["version"] = marketplace["plugins"][0]["version"] = "0.0.1"
+        write(plugin, metadata)
+        write(index, marketplace)
         run("plugin", "install", "nearic", "--marketplace", str(catalog))
+        assert json.loads(run("plugin", "list", "--json"))[0]["version"] == "0.0.1"
+        for path, content in original.items():
+            path.write_text(content)
+        run("plugin", "marketplace", "update", "nearic")
+        run("plugin", "update", "nearic@nearic")
+        assert json.loads(run("plugin", "list", "--json"))[0]["version"] == version
     else:
         run("plugin", "marketplace", "add", str(catalog))
         run("plugin", "install", "nearic@nearic", "--scope", "project")

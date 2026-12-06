@@ -33,6 +33,17 @@ function privateSession(entry, sessionId) {
     entry.participants?.length === 1 && participant?.type === "profile" && participant.id === "gateway-owner";
 }
 
+async function generation({ agentId, sessionKey, sessionId }) {
+  try {
+    const entry = await getSessionEntryAsync({
+      agentId, sessionKey, readConsistency: "latest", hydrateSkillPromptRefs: false,
+    });
+    return privateSession(entry, sessionId) ? entry.lifecycleRevision : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export default {
   id: "nearic",
   name: "Nearic",
@@ -45,7 +56,17 @@ export default {
       contextVersion: 2,
       create(turn) {
         if (id(turn.runId)) {
-          turns.set(turn.runId, turn);
+          // Start reading the generation when the host assembles this turn.
+          // A delayed tool call must never adopt a revision created by reset.
+          const existing = turns.get(turn.runId);
+          if (!existing) {
+            const revision = turn.senderIsOwner === true && turn.messageChannel === "webchat" &&
+              [turn.agentId, turn.sessionKey, turn.sessionId].every(id) ? generation(turn) : undefined;
+            turns.set(turn.runId, { turn, revision });
+          } else if (["senderIsOwner", "messageChannel", "requesterSenderId", "agentId", "sessionKey", "sessionId"]
+            .some(field => existing.turn[field] !== turn[field])) {
+            existing.revision = undefined;
+          }
           // Bound retention even if the host drops a lifecycle event.
           if (turns.size > 256) turns.delete(turns.keys().next().value);
         }
@@ -61,22 +82,24 @@ export default {
       if (!event.toolName.startsWith("nearic__")) return;
       try {
         const { runId, agentId, sessionKey, sessionId, requester } = ctx;
-        const turn = turns.get(runId);
-        if (![runId, agentId, sessionKey, sessionId].every(id) || !turn ||
+        const captured = turns.get(runId);
+        const turn = captured?.turn;
+        if (![runId, agentId, sessionKey, sessionId].every(id) || !turn || event.runId !== runId ||
             turn.agentId !== agentId || turn.sessionKey !== sessionKey || turn.sessionId !== sessionId ||
             (requester && (requester.senderIsOwner !== true || requester.senderId !== turn.requesterSenderId)) ||
             !currentOwner(turn)) return denied;
 
         // A restricted sender can share the creator's profile. Require both
         // live authority and the exact private generation on every action.
-        const entry = await getSessionEntryAsync({
-          agentId, sessionKey, readConsistency: "latest", hydrateSkillPromptRefs: false,
-        });
-        if (ctx.abortSignal?.aborted || !privateSession(entry, sessionId) ||
-            turns.get(runId) !== turn || !currentOwner(turn)) return denied;
-        // sessions.reset may keep sessionId while rotating lifecycleRevision.
-        const nearicContext = { source: "openclaw", agentId, sessionKey, sessionId,
-          lifecycleRevision: entry.lifecycleRevision };
+        const first = captured.revision;
+        const lifecycleRevision = await first;
+        if (!lifecycleRevision || await generation(turn) !== lifecycleRevision ||
+            ctx.abortSignal?.aborted || turns.get(runId) !== captured ||
+            captured.revision !== first || !currentOwner(turn)) return denied;
+
+        // The Gateway's own OAuth prompt is local. It never takes an address.
+        if (event.toolName === "nearic__connect") return { params: {} };
+        const nearicContext = { source: "openclaw", agentId, sessionKey, sessionId, lifecycleRevision };
         return { params: { ...event.params, nearicContext } };
       } catch {
         return denied;
