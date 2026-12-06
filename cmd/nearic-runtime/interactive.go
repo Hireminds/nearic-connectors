@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -19,8 +21,31 @@ func tty(f *os.File) bool {
 	return err == nil
 }
 
+// The core validates the URL against the configured HTTPS origin. Always
+// print the link, including when the desktop opener cannot be started.
+func browserCommand() string {
+	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_CLIENT") != "" || os.Getenv("SSH_TTY") != "" {
+		return ""
+	}
+	if runtime.GOOS == "darwin" {
+		return "/usr/bin/open"
+	}
+	if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+		return "xdg-open"
+	}
+	return ""
+}
+
 func showLogin(w io.Writer, r core.RuntimeResult) {
 	fmt.Fprintf(w, "Open %s\nCode %s\nInstallation %s\nFingerprint %s\n", r["verificationUri"], r["userCode"], r["installationId"], r["fingerprint"])
+	if cmd := browserCommand(); cmd != "" && w == os.Stdout && tty(os.Stdout) && tty(os.Stdin) {
+		if link, ok := r["verificationUri"].(string); ok {
+			opener := exec.Command(cmd, link)
+			if opener.Start() == nil {
+				go opener.Wait()
+			}
+		}
+	}
 }
 
 func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Context, core.RuntimeRequest) core.RuntimeResult, input io.Reader, out io.Writer) (core.RuntimeResult, error) {

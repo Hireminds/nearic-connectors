@@ -82,6 +82,16 @@ func (f *runtimeFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		write(200, map[string]any{"grantId": f.grant, "token_type": "Bearer", "scope": runtimeScope, "access_token": "private-access", "refresh_token": refresh, "expires_in": 3600})
+	case "/connector/v1/account":
+		if f.revoked {
+			write(403, outcome("access_revoked"))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer private-access" {
+			write(403, outcome("access_denied"))
+			return
+		}
+		write(200, map[string]any{"outcome": "ok", "profileShared": true, "email": "owner@example.org", "displayName": nil, "ignored": "private-token"})
 	case channelCheckPath:
 		time.Sleep(f.checkDelay)
 		if f.revoked {
@@ -518,5 +528,31 @@ func TestRuntimeLostExchangeAtExpiry(t *testing.T) {
 	}
 	if f.exchanges != 1 || f.uses != 0 || f.pings != 0 {
 		t.Fatal("expired operation escaped")
+	}
+}
+
+func TestSetupWithoutConversationAndAccountRevocation(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	call := func(action, want string) RuntimeResult {
+		return expectRuntime(t, f.invoke(context.Background(), r, RuntimeRequest{Action: action}), want)
+	}
+	if call("account", "account")["signedIn"] != false || f.starts != 0 {
+		t.Fatal("account must not initiate login")
+	}
+	call("login", "authorization_pending")
+	call("login", "authorization_pending")
+	allowPoll(t, r)
+	call("login", "authorized")
+	a := call("account", "account")
+	if a["signedIn"] != true || a["email"] != "owner@example.org" || a["displayName"] != nil {
+		t.Fatal(a)
+	}
+	if f.starts != 1 || f.exchanges != 1 || f.uses != 0 || f.pings != 0 {
+		t.Fatal("setup repeated or contacted a BOX")
+	}
+	f.revoked = true
+	call("account", "access_revoked")
+	if a = call("account", "account"); a["signedIn"] != false || a["email"] != nil {
+		t.Fatal(a)
 	}
 }

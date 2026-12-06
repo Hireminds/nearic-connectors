@@ -79,7 +79,8 @@ def build_catalog(source, root, destination, revision, version, checksums):
     cases = "\n".join(f"        {target}) expected={value} ;;" for target, value in checksums.items())
     fetch = (templates / "fetch.sh.in").read_text().replace("@CHECKSUMS@", cases).replace("@VERSION@", version)
     launcher = '#!/bin/sh\nset -eu\n' + fetch + '\nbinary=$(nearic_binary plugin)\nexec "$binary" "$@"\n'
-    installer = (templates / "install.sh.in").read_text().replace("@FETCH@", fetch)
+    offer = (templates / "offer-login.sh.in").read_text()
+    installer = (templates / "install.sh.in").read_text().replace("@FETCH@", fetch).replace("@OFFER@", offer)
     (destination / "install-runtime.sh").write_text(installer, encoding="utf-8")
 
     catalog = root / "nearic-catalog"
@@ -103,6 +104,7 @@ def build_catalog(source, root, destination, revision, version, checksums):
     shutil.copyfile(destination / "install-runtime.sh", catalog / "install-runtime.sh")
     write_archive(destination / "nearic-catalog.tar.gz", catalog)
     write_zip(destination / "nearic-codex.zip", catalog / "plugins/codex")
+    write_zip(destination / "nearic-claude.zip", catalog / "plugins/claude")
     write_archive(destination / "nearic-claude.tar.gz", catalog / "plugins/claude")
     write_archive(destination / "nearic-skill.tar.gz", catalog / "skills/nearic")
     package = root / "package"
@@ -110,7 +112,7 @@ def build_catalog(source, root, destination, revision, version, checksums):
     gateway = destination / "nearic-openclaw.tgz"
     write_archive(gateway, package)
     template = (templates / "install-openclaw.sh.in").read_text()
-    installer = template.replace("@VERSION@", version).replace("@SHA256@", digest(gateway))
+    installer = template.replace("@OFFER@", offer).replace("@FETCH@", fetch).replace("@VERSION@", version).replace("@SHA256@", digest(gateway))
     (destination / "install-openclaw.sh").write_text(installer, encoding="utf-8")
     shutil.copyfile(source / "skills/nearic/SKILL.md", destination / "SKILL.md")
 
@@ -123,7 +125,7 @@ def main():
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     revision = output("git", "rev-parse", "--verify", "--end-of-options", args.revision + "^{commit}", cwd=repo)
-    version = args.version or "0.3.2-preview.g" + revision[:12]
+    version = args.version or "0.3.3-preview.g" + revision[:12]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
         parser.error("expected a release version such as 0.2.0 or 0.2.0-rc.1")
     if output("go", "env", "GOVERSION", env=dict(os.environ, GOTOOLCHAIN="local")) != GO_VERSION:

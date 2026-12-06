@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+@OFFER@
+@FETCH@
 install_nearic() {
     command -v openclaw >/dev/null || { echo 'Install OpenClaw first.' >&2; exit 1; }
     command -v node >/dev/null || { echo 'OpenClaw requires Node.js on PATH.' >&2; exit 1; }
@@ -65,6 +67,12 @@ try {
     fs.rmdirSync(lock);
 }
 NODE
+    # Resolve the same pinned binary only if the user accepts the invitation.
+    gateway_login() (
+        binary=$(nearic_binary plugin) || exit 1
+        "$binary" "$@"
+    )
+    offer_login gateway_login
     printf '%s\n' 'Start Gateway to load Nearic. For a running Gateway use openclaw gateway restart.'
 }
 

@@ -84,7 +84,7 @@ def exercise(root, assets, client, service, model):
     settings["agents"] = {"defaults": {"model": {"primary": "fixture/fixture"}}}
     settings["plugins"]["allow"] = ["nearic", "openai", "memory-core"]
     settings["tools"] = {"allow": ["nearic_use", "nearic_continue", "nearic_status", "nearic_cancel",
-                                     "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"]}
+                                     "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout", "nearic_login", "nearic_account"]}
     config.write_text(json.dumps(settings))
 
     def turn(key, action, expected, *, owner_call=True):

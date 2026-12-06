@@ -19,7 +19,7 @@ def exercise(root, service):
     assert manifest["id"] == "nearic"
     assert set(manifest["contracts"]["tools"]) == {
         "nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
-        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout",
+        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout", "nearic_login", "nearic_account",
     }
     assert (root / "package/skills/nearic/SKILL.md").is_file()
     # Supply just the public session reader normally resolved by the Gateway
@@ -62,7 +62,11 @@ def exercise(root, service):
     call("nearic_status", "invalid_request", session="design")
     call("nearic_logout", "context_unverified", context={"senderIsOwner": False})
     call("nearic_sessions", "context_unverified", context={"entry": {"chatType": "group"}})
+    call("nearic_account", "context_unverified", context={"senderIsOwner": False})
+    call("nearic_login", "context_unverified", context={"senderIsOwner": False})
+    assert not call("nearic_account", "account")["signedIn"]
     assert service.starts == 0
+    call("nearic_login", "authorization_pending")
     pending = call("nearic_use", "authorization_pending", session="design")
     assert pending["verificationUri"].startswith(service.origin)
     service.approved = True
