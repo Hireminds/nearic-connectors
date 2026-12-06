@@ -5,6 +5,6 @@
 - [Единая команда nearic для подготовки BOX и подключения агента](002-unified-cli/spec.md)
 - [Приёмка по клиентам](001-common-connector/quickstart.md)
 - [План и задачи коннекторов](001-common-connector/tasks.md#плагины-remote-mcp-и-переносимый-скилл)
-- [Совместимость локальных комплектов](001-common-connector/compatibility.md)
+- [Границы адаптеров, CLI, MCP и ядра](001-common-connector/contracts/shared-runtime.md)
 
 Поддерживаемые контракты описывают ожидаемое поведение. Для установки опубликованного выпуска используйте [руководство](../README.md).
