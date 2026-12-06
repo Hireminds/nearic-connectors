@@ -1,19 +1,14 @@
-"""Exercise the packaged Gateway adapter and real CLI with synthetic SDK contexts."""
+"""Keep owner isolation coverage for the currently published local Gateway package."""
 
-import argparse
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 import tempfile
-import time
-
-from runtime_service import fixture
 
 
-def exercise(root, service):
+def exercise(root):
     entry = root / "package/index.mjs"
     manifest = json.loads((root / "package/openclaw.plugin.json").read_text())
     assert manifest["id"] == "nearic"
@@ -23,7 +18,7 @@ def exercise(root, service):
     }
     assert (root / "package/skills/nearic/SKILL.md").is_file()
     # Supply just the public session reader normally resolved by the Gateway
-    # loader. The adapter and pinned CLI run unmodified from the archive.
+    # loader. Echo the bridge request to check the boundary before any I/O.
     sdk = root / "node_modules/openclaw"
     sdk.mkdir(parents=True)
     (sdk / "package.json").write_text(json.dumps({
@@ -32,11 +27,11 @@ def exercise(root, service):
     (sdk / "session.mjs").write_text(
         "export const getSessionEntryAsync = query => globalThis.readFixtureSession(query);"
     )
-    env = {
-        "HOME": str(root), "PATH": str(root) + os.pathsep + os.environ["PATH"],
-        "NEARIC_ORIGIN": service.origin, "SSL_CERT_FILE": str(service.cert),
-        "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": "127.0.0.1",
-    }
+    (root / "package/bin/nearic").write_text(
+        "test \"$1\" = bridge || exit 1\n"
+        """node -e 'console.log(JSON.stringify({...JSON.parse(require("fs").readFileSync(0)), outcome:"observed"}))'\n"""
+    )
+    env = {"HOME": str(root), "PATH": os.environ["PATH"]}
 
     def call(tool, expected, *, context=None, reset=False, **args):
         result = subprocess.run(
@@ -62,61 +57,21 @@ def exercise(root, service):
     call("nearic_status", "invalid_request", session="design")
     call("nearic_logout", "context_unverified", context={"senderIsOwner": False})
     call("nearic_sessions", "context_unverified", context={"entry": {"chatType": "group"}})
-    missing = call("nearic_status", "authentication_required")
-    assert "nearic_use" in missing["message"] and "nearic_continue" in missing["message"]
-    assert service.starts == service.pings == 0
-    pending = call("nearic_use", "authorization_pending", session="design")
-    assert pending["verificationUri"].startswith(service.origin)
-    service.approved = True
-    time.sleep(1.1)
-    first = call("nearic_continue", "connected")
-    assert first["device"]["name"] == "Fixture BOX"
-    # Even possession of the exact request ID and route cannot authorize a
-    # foreign Gateway caller. Host processes with the same UID are trusted.
-    call("nearic_continue", "context_unverified", context={"senderIsOwner": False},
-         requestId=first["requestId"])
-    call("nearic_continue", "request_not_found", context={"requesterSenderId": "different"},
-         requestId=first["requestId"])
-    assert call("nearic_continue", "connected", context={"memoryAudience": None})["channelId"] == first["channelId"]
-    for other in ({"sessionKey": "agent:main:b"}, {"sessionId": "generation-two"}, {"agentId": "other"}):
-        call("nearic_continue", "request_not_found", context=other, requestId=first["requestId"])
-        assert call("nearic_use", "connected", context=other)["channelId"] != first["channelId"]
-    assert len(service.channels) == 4 and service.starts == service.exchanges == 1 and service.pings == 0
-    assert call("nearic_session_status", "status")["session"] == "design"
-    sessions = call("nearic_sessions", "sessions")["sessions"]
-    assert [s["session"] for s in sessions if s["active"]] == ["design"]
-    assert service.pings == 0
-    assert call("nearic_status", "ok")["channelId"] == first["channelId"]
+    first = call("nearic_use", "observed", session="design")
+    assert first["action"] == "connect" and first["session"] == "design"
+    resumed = call("nearic_status", "observed", context={"memoryAudience": None})
+    assert (resumed["profile"], resumed["conversation"]) == (first["profile"], first["conversation"])
+    for other in ({"sessionKey": "agent:main:b"}, {"sessionId": "generation-two"}, {"agentId": "other"},
+                  {"requesterSenderId": "different"}):
+        changed = call("nearic_use", "observed", context=other)
+        assert (changed["profile"], changed["conversation"]) != (first["profile"], first["conversation"])
+    call("nearic_continue", "context_unverified", context={"senderIsOwner": False}, requestId="known")
     assert call("nearic_status", "context_unverified", reset=True) == {"outcome": "context_unverified"}
-    assert service.pings == 2
-    target = {"sessionKey": "agent:main:b"}
-    challenge = call("nearic_use", "transfer_required", context=target, session="design")
-    assert call("nearic_session_status", "status")["session"] == "design"
-    moved = call("nearic_use", "connected", context=target, session="design", transfer=challenge["transfer"])
-    assert moved["channelId"] == first["channelId"]
-    call("nearic_status", "connect_required")
-    call("nearic_disconnect", "disconnected", context=target)
-    call("nearic_status", "connect_required", context=target)
-    assert call("nearic_use", "connected", session="design")["channelId"] == first["channelId"]
-    service.revoked = True
-    call("nearic_status", "access_revoked")
-    assert service.pings == 2
-    print("Gateway adapter with synthetic host contexts: consent, routes, reset, late response and revocation passed")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("assets", type=Path)
-    args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="nearic-gateway-") as tmp:
-        root = Path(tmp)
-        with tarfile.open(args.assets / "nearic-openclaw.tgz") as archive:
-            archive.extractall(root, filter="data")
-        shutil.copy2(args.assets / "nearic-linux-amd64", root / "nearic")
-        (root / "nearic").chmod(0o755)
-        with fixture(root) as service:
-            exercise(root, service)
+    print("Published Gateway owner, generation, reset and late reply guards passed")
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory(prefix="nearic-gateway-owner-") as tmp:
+        root = Path(tmp)
+        shutil.copytree(Path(__file__).resolve().parents[2] / "plugins/openclaw", root / "package")
+        exercise(root)

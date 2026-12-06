@@ -1,7 +1,7 @@
-"""Run the release in a real npm OpenClaw Gateway with isolated loopback services."""
+"""Measure Remote MCP metadata in a native isolated OpenClaw Gateway."""
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -11,12 +11,12 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
+import tarfile
 import time
 import uuid
 from urllib.request import ProxyHandler, build_opener
 
-from runtime_service import fixture
+from remote_probe import MCP, plugin, serve, write
 
 
 class Model(BaseHTTPRequestHandler):
@@ -29,14 +29,14 @@ class Model(BaseHTTPRequestHandler):
         last = request.get("messages", [{}])[-1]
         action = None
         if last.get("role") == "tool":
-            envelope = json.loads(last["content"])
-            self.server.replies.put(json.loads(envelope["result"]["content"][0]["text"]))
-        elif "dispatch_action" in tools:
-            action = self.server.actions.get_nowait()
+            self.server.replies.put(last["content"])
+        elif not self.server.actions.empty():
+            self.server.actions.get_nowait()
+            action, = [tool for tool in tools if tool.endswith("nearic_use")]
 
         delta = {"role": "assistant", "content": "done"}
         if action:
-            call = {"name": "dispatch_action", "arguments": json.dumps({"id": action, "args": {}})}
+            call = {"name": action, "arguments": "{}"}
             delta = {"role": "assistant", "tool_calls": [
                 {"index": 0, "id": "call" + uuid.uuid4().hex, "type": "function", "function": call},
             ]}
@@ -55,12 +55,22 @@ def exercise(root, assets, client, service, model):
     (root / "node_modules").mkdir()
     (root / "node_modules/openclaw").symlink_to(client.resolve().parent)
     owner = shutil.copy2(Path(__file__).with_name("openclaw-owner.mjs"), root)
-    shutil.copy2(assets / "nearic-linux-amd64", root / "nearic")
-    (root / "nearic").chmod(0o755)
+    package = root / "package"
+    manifest = plugin(assets, package)
+    write(package / "package.json", {
+        **manifest, "type": "module", "openclaw": {"extensions": ["./index.mjs"]},
+    })
+    write(package / "openclaw.plugin.json", {
+        "id": "nearic", "name": "Nearic", "skills": ["./skills"],
+        "configSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "mcpServers": {"nearic": {"url": service.url, "transport": "streamable-http"}},
+    })
+    (package / "index.mjs").write_text('export default { id: "nearic", name: "Nearic", register() {} };')
+    archive = root / "nearic-probe.tgz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(package, arcname="package")
     env = {
-        "HOME": str(root), "PATH": str(root) + os.pathsep + os.environ["PATH"],
-        "OPENCLAW_NO_RESPAWN": "1", "NEARIC_ORIGIN": service.origin,
-        "NEARIC_CA_FILE": str(service.cert), "SSL_CERT_FILE": str(service.cert),
+        "HOME": str(root), "PATH": os.environ["PATH"], "OPENCLAW_NO_RESPAWN": "1",
         "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:1",
         "HTTPS_PROXY": "http://127.0.0.1:1",
     }
@@ -68,7 +78,7 @@ def exercise(root, assets, client, service, model):
     def run(*command):
         subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=180, check=True)
 
-    run(client, "plugins", "install", "--force", "--accept-capabilities", assets / "nearic-openclaw.tgz")
+    run(client, "plugins", "install", "--force", "--accept-capabilities", archive)
     config = root / ".openclaw/openclaw.json"
     settings = json.loads(config.read_text())
     with socket.socket() as listener:
@@ -83,22 +93,15 @@ def exercise(root, assets, client, service, model):
     }}}
     settings["agents"] = {"defaults": {"model": {"primary": "fixture/fixture"}}}
     settings["plugins"]["allow"] = ["nearic", "openai", "memory-core"]
-    settings["tools"] = {"allow": ["nearic_use", "nearic_continue", "nearic_status", "nearic_cancel",
-                                     "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"]}
+    settings["tools"] = {"toolSearch": False}
     config.write_text(json.dumps(settings))
 
-    def turn(key, action, expected, *, owner_call=True):
-        model.actions.put(action)
-        params = json.dumps({"sessionKey": "agent:main:" + key, "message": action,
+    def turn(key):
+        model.actions.put("nearic_use")
+        params = json.dumps({"sessionKey": "agent:main:" + key, "message": "probe",
                              "idempotencyKey": uuid.uuid4().hex})
-        if owner_call:
-            run("node", owner, params)
-        else:
-            run(client, "gateway", "call", "chat.send", "--params", params)
-        reply = model.replies.get(timeout=120)
-        assert reply["outcome"] == expected, (key, action, reply["outcome"])
-        print(key, action, expected, flush=True)
-        return reply
+        run("node", owner, params)
+        assert "context_unverified" in model.replies.get(timeout=65)
 
     log = root / "gateway.log"
     with log.open("w") as output:
@@ -118,18 +121,13 @@ def exercise(root, assets, client, service, model):
                 time.sleep(1)
             else:
                 raise AssertionError("Gateway startup timeout")
-            turn("owner-a", "nearic_use", "authorization_pending")
-            service.approved = True
-            time.sleep(1.1)
-            first = turn("owner-a", "nearic_continue", "connected")
-            second = turn("owner-b", "nearic_use", "connected")
-            assert first["device"]["name"] and first["channelId"] != second["channelId"]
-            assert turn("owner-a", "nearic_session_status", "status")["session"]
-            assert service.starts == service.exchanges == 1 and service.pings == 0
-            assert turn("owner-a", "nearic_status", "ok")["channelId"] == first["channelId"]
-            turn("restricted", "nearic_use", "context_unverified", owner_call=False)
-            turn("restricted", "nearic_logout", "context_unverified", owner_call=False)
-            assert len(service.channels) == 2 and service.pings == 1
+            for key in ("owner-a", "owner-b", "owner-a"):
+                turn(key)
+            assert len(service.calls) == 3
+            for meta, headers in service.calls:
+                assert not set(meta) - {"progressToken"}, "review new Gateway metadata"
+                assert not headers, "review new Gateway context headers"
+            print("Gateway A/B/A sent no verified conversation address. Keep the remote package disabled.")
         finally:
             process.terminate()
             try:
@@ -145,14 +143,10 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nearic-gateway-host-") as tmp:
         root = Path(tmp)
-        with fixture(root) as service, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        with serve(MCP) as service, serve(Model) as model:
             model.actions = queue.Queue()
             model.replies = queue.Queue()
-            threading.Thread(target=model.serve_forever, daemon=True).start()
-            try:
-                exercise(root, args.assets.resolve(), Path(shutil.which("openclaw")), service, model)
-            finally:
-                model.shutdown()
+            exercise(root, args.assets.resolve(), Path(shutil.which("openclaw")), service, model)
 
 
 if __name__ == "__main__":

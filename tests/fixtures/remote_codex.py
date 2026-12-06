@@ -78,7 +78,11 @@ def run(codex, assets, url, cert, consent, exercise, *, use_git=False):
         manifest.write_text(json.dumps(document))
         env = dict(environment(root), CODEX_CA_CERTIFICATE=str(Path(cert).resolve()))
         source = catalog
+        plugin = catalog / "plugins/codex/.codex-plugin/plugin.json"
+        candidate = plugin.read_text()
         if use_git:
+            # Seed an older revision of this OAuth package, then upgrade in place.
+            plugin.write_text(json.dumps({**json.loads(candidate), "version": "0.0.1"}))
             commit_fixture(env, catalog)
             source = "https://github.com/example/nearic-fixture.git"
             git(env, root, "config", "--global", "url." + catalog.as_uri() + ".insteadOf", source)
@@ -104,7 +108,17 @@ def run(codex, assets, url, cert, consent, exercise, *, use_git=False):
                 host.assert_transport_rejected(server, threads["A"], "nearic_use")
                 login(server, consent)
             for stage in ("connected", "resumed"):
+                if stage == "resumed" and use_git:
+                    plugin.write_text(candidate)
+                    commit_fixture(env, catalog)
+                    base = f'chatgpt_base_url="http://127.0.0.1:{model.server_port}/backend-api/"'
+                    for step in (["marketplace", "upgrade", "nearic"], ["add", "nearic@nearic"]):
+                        subprocess.run([codex, "plugin", "--disable", "remote_plugin", "-c", base, *step],
+                                       cwd=workspace, env=env, check=True, timeout=30)
                 with host.app_server(*launch, show_log=False) as server:
+                    if stage == "resumed" and use_git:
+                        version = json.loads(candidate)["version"]
+                        assert any(version in Path(item["path"]).parts for item in skills(server, workspace))
                     server.approval_tools = TOOLS
                     for thread in threads.values():
                         server.rpc("thread/resume", {"threadId": thread, "excludeTurns": True})

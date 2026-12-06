@@ -1,6 +1,7 @@
 """Install the GitHub release with native OpenClaw and an offline asset mirror."""
 
-import argparse
+import shutil
+import sys
 import json
 import os
 from pathlib import Path
@@ -8,16 +9,21 @@ import subprocess
 import tempfile
 
 
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+from package_common import write_archive
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("assets", type=Path)
-    args = parser.parse_args()
-    assets = args.assets.resolve()
-    release = json.loads((assets / "release.json").read_text())
-    url = f'https://github.com/Hireminds/nearic-connectors/releases/download/{release["tag"]}/nearic-openclaw.tgz'
-    installer = (assets / "install-openclaw.sh").read_text()
+    plugin_source = REPO / "plugins/openclaw"
+    skill = plugin_source / "skills/nearic/SKILL.md"
+    version = json.loads((plugin_source / "package.json").read_text())["version"]
+    url = f"https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v{version}/nearic-openclaw.tgz"
+    installer = (REPO / "install-openclaw.sh").read_text()
     with tempfile.TemporaryDirectory(prefix="nearic-openclaw-") as tmp:
         root = Path(tmp)
+        shutil.copytree(plugin_source, root / "package")
+        write_archive(root / "nearic-openclaw.tgz", root / "package")
         home = root / "clean home"
         downloads = root / "downloads"
         home.mkdir()
@@ -33,7 +39,7 @@ cp "$PAYLOAD" "$2"
         env = {
             "HOME": str(home), "TMPDIR": str(downloads),
             "PATH": str(root) + os.pathsep + os.environ["PATH"],
-            "EXPECTED_URL": url, "PAYLOAD": str(assets / "nearic-openclaw.tgz"),
+            "EXPECTED_URL": url, "PAYLOAD": str(root / "nearic-openclaw.tgz"),
             "OPENCLAW_NO_RESPAWN": "1", "NO_PROXY": "127.0.0.1,localhost",
             "HTTPS_PROXY": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1",
         }
@@ -46,7 +52,7 @@ cp "$PAYLOAD" "$2"
             return result.stdout + result.stderr
 
         state = home / ".openclaw"
-        assert "SHA-256" in install(fail=True, PAYLOAD=str(assets / "SKILL.md"))
+        assert "SHA-256" in install(fail=True, PAYLOAD=str(skill))
         assert not state.exists(), "tampered archive reached OpenClaw"
         # Invalid profiles fall back to default in the SDK. Preserve even
         # unregistered files there before invoking OpenClaw with --force.
@@ -60,8 +66,8 @@ cp "$PAYLOAD" "$2"
             assert marker.read_text() == "keep"
         assert "openclaw gateway restart" in install()
         plugin = state / "extensions/nearic"
-        assert (plugin / "skills/nearic/SKILL.md").read_bytes() == (assets / "SKILL.md").read_bytes()
-        assert json.loads((plugin / "package.json").read_text())["version"] == release["version"]
+        assert (plugin / "skills/nearic/SKILL.md").read_bytes() == (skill).read_bytes()
+        assert json.loads((plugin / "package.json").read_text())["version"] == version
         result = subprocess.check_output(["openclaw", "plugins", "inspect", "nearic", "--json"],
                                          cwd=home, env=env, text=True, timeout=90)
         details = json.loads(result)["plugin"]

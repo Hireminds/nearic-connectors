@@ -1,19 +1,15 @@
-"""Exercise the packaged Claude plugin with a local model and isolated profiles."""
+"""Measure Remote MCP metadata in isolated Claude Code conversations."""
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
-import tarfile
 import tempfile
-import time
-import threading
 import uuid
 
-from runtime_service import fixture
+from remote_probe import MCP, plugin, serve, write
 
 
 class Messages(BaseHTTPRequestHandler):
@@ -28,12 +24,12 @@ class Messages(BaseHTTPRequestHandler):
             self.wfile.write(b'{"input_tokens":12}')
             return
         messages = request.get("messages", [])
-        use_tool = any(t["name"] == "Bash" for t in request.get("tools", [])) and (
+        use_tool = any(t["name"] == "mcp__plugin_nearic_nearic__nearic_use" for t in request.get("tools", [])) and (
             messages and "tool_result" not in json.dumps(messages[-1]))
         part = {"type": "text", "text": "done"}
         if use_tool:
-            part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": "Bash",
-                    "input": {"command": '"$NEARIC_CLAUDE_BIN" ' + self.server.action + " --json"}}
+            part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": "mcp__plugin_nearic_nearic__nearic_use",
+                    "input": {}}
         result = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant",
                   "model": request.get("model", "claude-sonnet-4-6"), "content": [part],
                   "stop_reason": "tool_use" if use_tool else "end_turn", "stop_sequence": None,
@@ -69,12 +65,11 @@ def exercise(claude, catalog, root, server, mode, service):
     home = root / "home"
     home.mkdir()
     env = {
-        "HOME": str(home), "PATH": str(catalog.parent / "bin") + os.pathsep + os.environ["PATH"], "SHELL": "/bin/bash",
+        "HOME": str(home), "PATH": os.environ["PATH"], "SHELL": "/bin/bash",
         "ANTHROPIC_API_KEY": "synthetic", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
         "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:1",
-        "HTTPS_PROXY": "http://127.0.0.1:1", "NEARIC_ORIGIN": service.origin,
-        "SSL_CERT_FILE": str(service.cert),
+        "HTTPS_PROXY": "http://127.0.0.1:1", "ENABLE_TOOL_SEARCH": "false",
     }
 
     def run(*args):
@@ -83,6 +78,8 @@ def exercise(claude, catalog, root, server, mode, service):
             raise AssertionError((result.stdout + result.stderr)[-1200:])
         return result.stdout
 
+    run("plugin", "validate", str(catalog))
+    run("plugin", "validate", str(catalog / "plugins/claude"))
     flags = []
     if mode == "folder":
         flags = ["--plugin-dir", str(catalog / "plugins/claude")]
@@ -91,59 +88,40 @@ def exercise(claude, catalog, root, server, mode, service):
     else:
         run("plugin", "marketplace", "add", str(catalog))
         run("plugin", "install", "nearic@nearic", "--scope", "project")
-    def turn(option, session, action):
-        server.action = action
-        output = run(*flags, option, session, "--allowedTools", "Bash", "--max-turns", "3",
-                     "--verbose", "--output-format", "stream-json", "-p", action)
-        for line in output.splitlines():
-            event = json.loads(line)
-            if event.get("type") != "user":
-                continue
-            for part in event["message"]["content"]:
-                if isinstance(part, dict) and part.get("type") == "tool_result":
-                    return json.loads(part["content"])
-        raise AssertionError("Claude did not return a tool result")
 
+    service.calls.clear()
     first, second = str(uuid.uuid4()), str(uuid.uuid4())
-    pending = turn("--session-id", first, "connect --session design")
-    assert pending["outcome"] == "authorization_pending", pending
-    assert pending["verificationUri"].startswith(service.origin)
-    service.approved = True
-    time.sleep(1.1)
-    connected = turn("--resume", first, "continue")
-    assert connected["outcome"] == "connected" and connected["device"]["name"] == "Fixture BOX"
-    other = turn("--session-id", second, "connect")
-    assert other["channelId"] != connected["channelId"]
-    status = turn("--resume", first, "status")
-    assert status["outcome"] == "status" and status["session"] == "design"
-    assert service.pings == 0
-    diagnostic = turn("--resume", first, "ping")
-    assert diagnostic["outcome"] == "ok" and diagnostic["channelId"] == connected["channelId"]
-    assert service.starts == service.exchanges == service.pings == 1
-    print(f"Claude {mode}: one consent, A/B, resumed A and one requested diagnostic", flush=True)
+    for option, chat in (("--session-id", first), ("--session-id", second), ("--resume", first)):
+        run(*flags, option, chat, "--allowedTools", "mcp__plugin_nearic_nearic__nearic_use",
+            "--max-turns", "3", "-p", "probe")
+    assert len(service.calls) == 3, "expected three native plugin calls"
+    ids = set()
+    for meta, headers in service.calls:
+        assert not set(meta) - {"claudecode/toolUseId", "progressToken"}, "review new Claude metadata"
+        assert not headers, "review new Claude context headers"
+        ids.add(meta["claudecode/toolUseId"])
+    assert len(ids) == 3, "check whether Claude supplied a stable address"
+    print(f"Claude Code {mode} A/B/A sent three distinct invocation IDs. Addressing remains unavailable.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
-    parser.add_argument("--claude", default="claude")
+    parser.add_argument("--claude", required=True, type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="nearic-claude-") as tmp:
-        root = Path(tmp)
-        with tarfile.open(args.assets / "nearic-catalog.tar.gz") as archive:
-            archive.extractall(root, filter="data")
-        catalog = (root / "nearic-catalog").rename(root / "catalog with spaces")
-        (root / "bin").mkdir()
-        shutil.copy2(args.assets / "nearic-linux-amd64", root / "bin/nearic")
-        (root / "bin/nearic").chmod(0o755)
-        with ThreadingHTTPServer(("127.0.0.1", 0), Messages) as server:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                for mode in ("user", "project", "folder"):
-                    with fixture(root) as service:
-                        exercise(args.claude, catalog, root / mode, server, mode, service)
-            finally:
-                server.shutdown()
+    with tempfile.TemporaryDirectory(prefix="nearic-claude-") as tmp, serve(Messages) as model, serve(MCP) as service:
+        root = Path(tmp).resolve()
+        catalog = root / "catalog"
+        directory = catalog / "plugins/claude"
+        manifest = plugin(args.assets, directory)
+        write(directory / ".claude-plugin/plugin.json", manifest)
+        write(directory / ".mcp.json", {"mcpServers": {"nearic": {"type": "http", "url": service.url}}})
+        write(catalog / ".claude-plugin/marketplace.json", {
+            "name": "nearic", "owner": {"name": "Nearic"},
+            "plugins": [{**manifest, "source": "./plugins/claude"}],
+        })
+        for mode in ("user", "project", "folder"):
+            exercise(args.claude.resolve(), catalog, root / mode, model, mode, service)
 
 
 if __name__ == "__main__":
