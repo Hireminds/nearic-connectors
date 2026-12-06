@@ -106,7 +106,13 @@ def exercise(claude, catalog, root, server, mode, service):
     assert len(service.calls) == 3, "expected three native plugin calls"
     expected = [{"source": "claude-code", "sessionId": chat} for chat in (first, second, first)]
     assert [address for address, _, _ in service.calls] == expected
-    print(f"Claude Code {mode} hook attached the correct address for A/B/A.")
+    cleared = json.loads(run(*flags, "--resume", first, "--output-format", "json", "-p", "/clear"))
+    renewed = cleared["session_id"]
+    assert renewed and renewed not in {first, second}
+    run(*flags, "--resume", renewed, "--allowedTools", "mcp__plugin_nearic_nearic__nearic_use",
+        "--max-turns", "3", "-p", "probe")
+    assert len(service.calls) == 4 and service.calls[-1][0] == {"source": "claude-code", "sessionId": renewed}
+    print(f"Claude Code {mode} hook attached the correct address for A/B/A and /clear.")
 
 
 def main():

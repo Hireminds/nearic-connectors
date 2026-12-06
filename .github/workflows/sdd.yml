@@ -362,8 +362,8 @@ jobs:
           test -x "$native"
           python3 -B tests/fixtures/runtime-codex.py "$RUNNER_TEMP/plugins" --skill-assets "$RUNNER_TEMP/runtime" --codex "$native" --git
 
-      - name: Check conversation metadata from a loopback Claude Code plugin
-        if: matrix.runner == 'ubuntu-24.04'
+      - name: Check Claude Code hooks in installed, project and folder plugins
+        if: matrix.runner != 'ubuntu-24.04-arm'
         run: |
           client="$RUNNER_TEMP/nearic-claude"
           npm install --prefix "$client" --no-audit --no-fund @anthropic-ai/claude-code@2.1.337

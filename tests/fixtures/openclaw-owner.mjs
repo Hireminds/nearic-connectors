@@ -12,7 +12,7 @@ const client = new GatewayClient({
   scopes: ["operator.admin", "operator.read", "operator.write"],
   async onHelloOk() {
     try {
-      await client.request("chat.send", JSON.parse(process.argv[2]));
+      await client.request(process.argv[3] === "reset" ? "sessions.reset" : "chat.send", JSON.parse(process.argv[2]));
     } catch {
       process.exitCode = 1;
     } finally {

@@ -12,6 +12,9 @@ def write(path, value):
     path.write_text(json.dumps(value))
 
 
+TOOLS = ("nearic_use", "nearic_session_status", "nearic_logout")
+
+
 class MCP(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -33,9 +36,9 @@ class MCP(BaseHTTPRequestHandler):
                                   "serverInfo": {"name": "nearic-fixture", "version": "1"}}
         elif request["method"] == "tools/list":
             schema = {"type": "object", "properties": {}, "additionalProperties": False}
-            response["result"] = {"tools": [{"name": "nearic_use", "description": "Test", "inputSchema": schema}]}
+            response["result"] = {"tools": [{"name": name, "description": "Test", "inputSchema": schema} for name in TOOLS]}
         elif request["method"] == "tools/call":
-            assert params["name"] == "nearic_use" and set(params["arguments"]) == {"nearicContext"}
+            assert params["name"] in TOOLS and set(params["arguments"]) == {"nearicContext"}
             assert not set(params) - {"name", "_meta", "arguments", "task"}
             headers = {key.lower(): value for key, value in self.headers.items()
                        if any(s in key.lower() for s in ("thread", "conversation", "session", "chat", "nearic"))}

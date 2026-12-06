@@ -34,11 +34,15 @@ class Model(BaseHTTPRequestHandler):
             self.server.replies.put(last["content"])
         elif not self.server.actions.empty():
             requested = self.server.actions.get_nowait()
-            action, = [tool for tool in tools if tool.endswith("__" + requested)]
+            action = "nearic__" + requested
+            if action not in tools:
+                assert "dispatch_action" in tools
+                action = "dispatch_action"
 
         delta = {"role": "assistant", "content": "done"}
         if action:
-            call = {"name": action, "arguments": "{}"}
+            args = {"id": "nearic__" + requested, "args": {}} if action == "dispatch_action" else {}
+            call = {"name": action, "arguments": json.dumps(args)}
             delta = {"role": "assistant", "tool_calls": [
                 {"index": 0, "id": "call" + uuid.uuid4().hex, "type": "function", "function": call},
             ]}
@@ -105,7 +109,9 @@ def gateway(root, assets, client, url, model, cert=None):
     settings["tools"] = {"toolSearch": False}
     config.write_text(json.dumps(settings))
 
-    def turn(key, *, owner_call=True):
+    def turn(key, *, owner_call=True, reset=False):
+        if reset:
+            run("node", owner, json.dumps({"key": "agent:main:" + key, "reason": "new"}), "reset")
         model.actions.put(model.tool)
         params = json.dumps({"sessionKey": "agent:main:" + key, "message": "probe",
                              "idempotencyKey": uuid.uuid4().hex})
@@ -158,10 +164,18 @@ def main():
                 assert first == resumed and first["sessionId"] != second["sessionId"]
                 for key, address in zip(("owner-a", "owner-b"), addresses):
                     assert address == {"source": "openclaw", "agentId": "main", "sessionKey": "agent:main:" + key,
-                                       "sessionId": address["sessionId"]}
-                assert "context_unverified" in turn("restricted", owner_call=False)
-                assert len(service.calls) == 3, "restricted caller reached the MCP server"
-                print("Gateway A/B/A and rejection before dispatch verified")
+                                       "sessionId": address["sessionId"],
+                                       "lifecycleRevision": address["lifecycleRevision"]}
+                    assert address["lifecycleRevision"]
+                model.tool = "nearic_session_status"
+                assert "context_unverified" in turn("owner-a", reset=True)
+                changed = service.calls[-1][0]
+                assert changed["sessionKey"] == first["sessionKey"] and changed["lifecycleRevision"] != first["lifecycleRevision"]
+                for name in ("nearic_use", "nearic_session_status", "nearic_logout"):
+                    model.tool = name
+                    assert "context_unverified" in turn("restricted", owner_call=False)
+                assert len(service.calls) == 4, "restricted caller reached the MCP server"
+                print("Gateway A/B/A, reset and denial of use, account and logout before dispatch verified")
 
 
 if __name__ == "__main__":

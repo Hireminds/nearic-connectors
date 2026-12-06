@@ -74,7 +74,9 @@ export default {
         });
         if (ctx.abortSignal?.aborted || !privateSession(entry, sessionId) ||
             turns.get(runId) !== turn || !currentOwner(turn)) return denied;
-        const nearicContext = { source: "openclaw", agentId, sessionKey, sessionId };
+        // sessions.reset may keep sessionId while rotating lifecycleRevision.
+        const nearicContext = { source: "openclaw", agentId, sessionKey, sessionId,
+          lifecycleRevision: entry.lifecycleRevision };
         return { params: { ...event.params, nearicContext } };
       } catch {
         return denied;
