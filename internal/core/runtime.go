@@ -66,9 +66,6 @@ type runtimeSession struct {
 
 const runtimeSchema = `
 CREATE TABLE IF NOT EXISTS runtime_profile(origin TEXT PRIMARY KEY, data BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS runtime_actions(
- id TEXT PRIMARY KEY, route TEXT NOT NULL, data BLOB NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS runtime_route ON runtime_actions(route);
 `
 
 // Only a single bounded step holds this lock. Browser waits and polling delays
@@ -116,7 +113,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 		if pending.ExchangeUncertain {
 			reason = "check_owner_access"
 		}
-		if _, err = s.clearAccess(reason); err != nil {
+		if _, err = s.endLogin(reason); err != nil {
 			return profileFailure("expired_authorization", err)
 		}
 		if pending.ExchangeUncertain {
@@ -134,7 +131,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	if login {
 		// Explicit login must discover revocation even while the cached token is young.
 		s.p.Expires = time.Time{}
-		result, err = s.authorize(ctx)
+		result, err = s.ensureAccess(ctx)
 	} else {
 		result, err = s.action(ctx, req)
 	}
@@ -150,7 +147,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 func (r *Runtime) Login(ctx context.Context) RuntimeResult { return r.run(ctx, RuntimeRequest{}, true) }
 
 func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
-	if (q.Action == "sessions" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
+	if (q.Action == "status" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
 		if q.Session != "" || q.Transfer != "" || q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
 		}
@@ -229,5 +226,5 @@ func (s *runtimeSession) load(ctx context.Context) error {
 	digest := sha256.Sum256(der)
 	s.public = base64.RawURLEncoding.EncodeToString(der)
 	s.fingerprint = base64.RawURLEncoding.EncodeToString(digest[:])
-	return s.migrate(ctx)
+	return nil
 }

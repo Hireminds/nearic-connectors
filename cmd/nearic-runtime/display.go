@@ -34,14 +34,15 @@ const help = `Nearic CLI
 Для одного шага в формате JSON добавьте --json к команде владельца.
 Для выбора BOX используйте --device ID, для продолжения запроса — --request-id ID.`
 
-// Results can be fresh Go structs or JSON restored from SQLite.
 func display(r core.RuntimeResult) error {
 	var view struct {
-		Outcome, Message, Stage, Session, DeviceName, FirmwareVersion, BindingURL string
-		UptimeMs                                                                  uint64
-		SignedIn                                                                  bool
-		Device                                                                    struct{ Name string }
-		Sessions                                                                  []struct {
+		Outcome, Message, Stage, Account, RequestID, Session, DeviceName, FirmwareVersion, BindingURL string
+		UptimeMs                                                                                      uint64
+		MayHaveStarted                                                                                bool
+		Operations                                                                                    []struct{ RequestID, Action string }
+		SignedIn                                                                                      bool
+		Device                                                                                        struct{ Name string }
+		Sessions                                                                                      []struct {
 			Session, DeviceName string
 			Active              bool
 		}
@@ -61,7 +62,11 @@ func display(r core.RuntimeResult) error {
 			fmt.Println("Вход не выполнен. Выполните nearic connect.")
 			return nil
 		}
-		fmt.Println("Вход в Nearic выполнен.")
+		if view.Account != "" {
+			fmt.Printf("Аккаунт Nearic %q.\n", view.Account)
+		} else {
+			fmt.Println("Вход в Nearic выполнен.")
+		}
 		if view.Outcome == "sessions" {
 			if len(view.Sessions) == 0 {
 				fmt.Println("Нет подключённых сессий.")
@@ -84,13 +89,24 @@ func display(r core.RuntimeResult) error {
 		showLogin(os.Stdout, r)
 		fmt.Println("После подтверждения выполните nearic continue.")
 	case "pending":
-		fmt.Println("Ответ ожидается. Выполните nearic continue.")
+		fmt.Printf("Ответ ожидается. Выполните nearic continue --request-id %s.\n", view.RequestID)
 	case "logged_out":
 		fmt.Println("Выполнен выход из профиля владельца.")
 	case "disconnected":
 		fmt.Println("Разговор отключён.")
 	case "cancelled", "transfer_declined":
-		fmt.Println("Операция отменена.")
+		if view.MayHaveStarted {
+			fmt.Println("Ожидание прекращено. BOX уже могла получить команду.")
+		} else if view.Message != "" {
+			fmt.Println(view.Message)
+		} else {
+			fmt.Println("Операция отменена.")
+		}
+	case "operation_required":
+		for _, op := range view.Operations {
+			fmt.Printf("%s  %s\n", op.Action, op.RequestID)
+		}
+		return fmt.Errorf("выберите запрос через nearic continue --request-id ID или nearic cancel --request-id ID")
 	case "authentication_required":
 		return fmt.Errorf("сначала войдите и подключите BOX командой nearic connect")
 	case "connect_required":
@@ -102,6 +118,9 @@ func display(r core.RuntimeResult) error {
 	case "access_revoked", "authorization_expired", "authorization_denied":
 		return fmt.Errorf("доступ отсутствует (%s). Для нового входа выполните nearic connect", view.Outcome)
 	case "temporarily_unavailable":
+		if view.Message != "" {
+			return fmt.Errorf("%s", view.Message)
+		}
 		return fmt.Errorf("Nearic временно недоступен. Проверьте сеть и повторите попытку")
 	default:
 		if view.Stage != "" {

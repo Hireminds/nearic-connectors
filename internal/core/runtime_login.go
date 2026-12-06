@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-const runtimeScope = "nearic:channel:ping"
+const oldScope = "nearic:channel:ping"
+const runtimeScope = "nearic:sessions"
 const runtimeClient = "nearic-pilot"
 
 type runtimeLogin struct {
-	ID, Code          string
+	ID, Code, Scope   string
 	ExchangeUncertain bool
 	Prompt            DevicePrompt
 	Next              time.Time
@@ -56,6 +57,9 @@ func (s *runtimeSession) startLogin(ctx context.Context) error {
 		"installation_public_key":      {s.public},
 		"installation_key_fingerprint": {s.fingerprint},
 	}
+	if s.p.Token.Scope == oldScope {
+		values.Set("previous_grant_id", s.p.Token.GrantID)
+	}
 	req, err := s.form(ctx, client.config.AuthorizationEndpoint, values, s.fingerprint)
 	if err != nil {
 		return err
@@ -71,7 +75,7 @@ func (s *runtimeSession) startLogin(ctx context.Context) error {
 	if p.VerificationURIComplete != "" && p.VerificationURIComplete != p.VerificationURI+"?user_code="+url.QueryEscape(p.UserCode) {
 		return ErrInvalidDeviceAuthorizationResponse
 	}
-	s.p.Pending = &runtimeLogin{ID: id, Code: a.deviceCode, Prompt: p, Next: time.Now().Add(a.interval), Interval: a.interval}
+	s.p.Pending = &runtimeLogin{Scope: runtimeScope, ID: id, Code: a.deviceCode, Prompt: p, Next: time.Now().Add(a.interval), Interval: a.interval}
 	return s.save()
 }
 
@@ -88,29 +92,37 @@ func (s *runtimeSession) invitation() RuntimeResult {
 	}
 }
 
+func (s *runtimeSession) endLogin(reason string) (RuntimeResult, error) {
+	// Refusing an upgrade must not erase an existing limited grant.
+	return s.endAccess(reason, s.p.Token.Scope == oldScope)
+}
 func (s *runtimeSession) clearAccess(reason string) (RuntimeResult, error) {
+	return s.endAccess(reason, false)
+}
+func (s *runtimeSession) endAccess(reason string, keepGrant bool) (RuntimeResult, error) {
 	// Terminate all waiters for this installation before another account can enter.
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`UPDATE runtime_actions
- SET finished=1,data=json_set(data,'$.Result',json_object('outcome',?))
- WHERE finished=0 AND route IN
- (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, reason, s.origin, s.p.ID)
+	_, err = tx.Exec(`UPDATE session_attempts SET data=json_object('ID',id,'Route',route,'Ended',?)
+ WHERE route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, reason, s.origin, s.p.ID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = tx.Exec(`UPDATE local_sessions SET owner=NULL,generation=? WHERE owner IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, NewOperationID(), s.origin, s.p.ID); err != nil {
-		return nil, err
-	}
 	s.p.Pending = nil
-	s.p.Token = DeviceAccessToken{}
-	s.p.Rotation = ""
+	if !keepGrant {
+		s.p.Token = DeviceAccessToken{}
+		s.p.Rotation = ""
+	}
 	// The service binds an installation to its original account even after
 	// revocation. Explicit logout must allow enrollment by another owner.
 	if reason == "logged_out" {
+		if _, err = tx.Exec(`DELETE FROM session_attempts WHERE route IN
+ (SELECT channel_key FROM conversations WHERE origin=? AND installation=?)`, s.origin, s.p.ID); err != nil {
+			return nil, err
+		}
 		s.p, err = newProfile()
 		if err != nil {
 			return nil, err
@@ -126,8 +138,8 @@ func (s *runtimeSession) clearAccess(reason string) (RuntimeResult, error) {
 	return outcome(reason), tx.Commit()
 }
 
-func (s *runtimeSession) accept(t DeviceAccessToken) (RuntimeResult, error) {
-	if t.GrantID == "" || t.TokenType != "Bearer" || t.Scope != runtimeScope || t.RefreshToken == "" || t.AccessToken == "" || t.RefreshToken == t.AccessToken || t.ExpiresIn <= 0 {
+func (s *runtimeSession) accept(t DeviceAccessToken, expectedScope string) (RuntimeResult, error) {
+	if t.GrantID == "" || t.TokenType != "Bearer" || t.Scope != expectedScope || t.RefreshToken == "" || t.AccessToken == "" || t.RefreshToken == t.AccessToken || t.ExpiresIn <= 0 {
 		return nil, ErrInvalidDeviceAuthorizationResponse
 	}
 	if s.p.Token.GrantID != "" && (s.p.Token.GrantID != t.GrantID || s.p.Token.RefreshToken == t.RefreshToken) {
@@ -140,30 +152,58 @@ func (s *runtimeSession) accept(t DeviceAccessToken) (RuntimeResult, error) {
 	return outcome("authorized"), s.save()
 }
 
-func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
-	if s.p.Token.GrantID != "" {
-		if s.p.Rotation == "" && time.Until(s.p.Expires) > time.Minute {
-			return outcome("authorized"), nil
-		}
-		if s.p.Rotation == "" {
-			s.p.Rotation = NewOperationID()
-			if err := s.save(); err != nil {
-				return nil, err
-			}
-		}
-		client, err := s.oauth(s.p.Rotation)
-		if err != nil {
-			return nil, err
-		}
-		t, err := client.Refresh(ctx, s.p.Token.RefreshToken)
-		if errors.Is(err, ErrDeviceAuthorizationDenied) {
-			return s.clearAccess("access_revoked")
-		}
-		if err != nil {
-			return nil, err
-		}
-		return s.accept(t)
+func (s *runtimeSession) refresh(ctx context.Context) (RuntimeResult, error) {
+	if s.p.Rotation == "" && time.Until(s.p.Expires) > time.Minute {
+		return outcome("authorized"), nil
 	}
+	if s.p.Rotation == "" {
+		s.p.Rotation = NewOperationID()
+		if err := s.save(); err != nil {
+			return nil, err
+		}
+	}
+	client, err := s.oauth(s.p.Rotation)
+	if err != nil {
+		return nil, err
+	}
+	client.config.Scope = s.p.Token.Scope
+	t, err := client.Refresh(ctx, s.p.Token.RefreshToken)
+	if errors.Is(err, ErrDeviceAuthorizationDenied) {
+		return s.clearAccess("access_revoked")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.accept(t, s.p.Token.Scope)
+}
+
+func (s *runtimeSession) ensureAccess(ctx context.Context) (RuntimeResult, error) {
+	if s.p.Token.Scope == oldScope {
+		if result, err := s.prepareImport(); err != nil || result != nil {
+			return result, err
+		}
+	}
+	if s.p.Pending != nil || s.p.Token.GrantID == "" || s.p.Token.Scope == oldScope {
+		result, err := s.loginStep(ctx)
+		if err != nil || result["outcome"] != "authorized" {
+			return result, err
+		}
+		if s.p.Token.Scope == oldScope {
+			return upgradeNotice(), nil
+		}
+	} else {
+		result, err := s.refresh(ctx)
+		if err != nil || result["outcome"] != "authorized" {
+			return result, err
+		}
+	}
+	if s.p.Token.Scope != runtimeScope {
+		return outcome("access_denied"), nil
+	}
+	return s.completeImport(ctx)
+}
+
+func (s *runtimeSession) loginStep(ctx context.Context) (RuntimeResult, error) {
 	if s.p.Pending == nil {
 		if err := s.startLogin(ctx); err != nil {
 			return nil, err
@@ -172,9 +212,9 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 	a := s.p.Pending
 	if !time.Now().Before(a.Prompt.ExpiresAt) {
 		if a.ExchangeUncertain {
-			return s.clearAccess("check_owner_access")
+			return s.endLogin("check_owner_access")
 		}
-		return s.clearAccess("authorization_expired")
+		return s.endLogin("authorization_expired")
 	}
 	if time.Now().Before(a.Next) {
 		return s.invitation(), nil
@@ -197,11 +237,16 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 		return nil, err
 	}
 	if status == 200 && response.Error == "" {
+		expected := a.Scope
+		if expected == "" {
+			expected = oldScope
+		}
+		client.config.Scope = expected
 		t, err := client.parseToken(response)
 		if err != nil {
 			return nil, err
 		}
-		return s.accept(t)
+		return s.accept(t, expected)
 	}
 	if status != 400 {
 		return nil, ErrInvalidDeviceAuthorizationResponse
@@ -212,14 +257,14 @@ func (s *runtimeSession) authorize(ctx context.Context) (RuntimeResult, error) {
 	case "authorization_pending":
 	case "expired_token":
 		if uncertain {
-			return s.clearAccess("check_owner_access")
+			return s.endLogin("check_owner_access")
 		}
-		return s.clearAccess("authorization_expired")
+		return s.endLogin("authorization_expired")
 	case "access_denied", "invalid_grant":
 		if uncertain && response.Error == "invalid_grant" {
-			return s.clearAccess("check_owner_access")
+			return s.endLogin("check_owner_access")
 		}
-		return s.clearAccess("access_denied")
+		return s.endLogin("access_denied")
 	default:
 		return nil, ErrInvalidDeviceAuthorizationResponse
 	}

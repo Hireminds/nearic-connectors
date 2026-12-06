@@ -82,7 +82,7 @@ func TestInteractiveConnect(t *testing.T) {
 			}
 			return core.RuntimeResult{"outcome": "selection_required", "requestId": "select", "devices": []core.ChannelDevice{{ID: "a", Name: "One"}, {ID: "b", Name: "Two"}}}
 		default:
-			if q.DeviceID != "b" || q.RequestID != "select" || q.Transfer != "challenge" {
+			if q.DeviceID != "b" || q.RequestID != "select" || q.Action != "continue" || q.Transfer != "" {
 				t.Fatal(q)
 			}
 			return core.RuntimeResult{"outcome": "connected"}

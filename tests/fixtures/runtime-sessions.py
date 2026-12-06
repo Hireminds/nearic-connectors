@@ -38,6 +38,7 @@ def exercise(binary, root, service):
     time.sleep(first["retryAfterMs"] / 1000 + .1)
     original = expect("one", "connected", "continue")["channelId"]
     assert run("one", "status", cwd=other)["session"] == "design"
+    expect("two", "disconnected", "disconnect")
     unlinked = expect("two", "connect_required", "ping")
     assert "connect --json" in unlinked["message"] and "verificationUri" not in unlinked["message"]
     separate = expect("two", "connected", "connect", "--session", "docs")["channelId"]

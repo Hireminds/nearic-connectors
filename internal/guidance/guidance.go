@@ -23,7 +23,7 @@ func describe(q core.RuntimeRequest, r core.RuntimeResult, connect, resume strin
 	case "authentication_required":
 		r["message"] = "Sign in to Nearic. No ping was sent. Start " + connect + " in this conversation. On authorization_pending show the verificationUri link, userCode, installationId and fingerprint for approval. Resume with " + resume + ". Ping the requested BOX once connected."
 	case "connect_required":
-		r["message"] = "This conversation needs a BOX connection. No ping was sent. Start " + connect + " here to reuse saved access. Ping the requested BOX once connected."
+		r["message"] = "This conversation needs a BOX connection. No ping was sent. Ask the owner before reconnecting a detached conversation. With approval, start " + connect + " here to reuse saved access and then ping the requested BOX once."
 	}
 	return r
 }

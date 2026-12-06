@@ -40,6 +40,7 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 			}
 			delay = time.Duration(r["retryAfterMs"].(int64)) * time.Millisecond
 		case "pending":
+			q.Action, q.Session, q.Transfer, q.DeviceID = "continue", "", "", ""
 			delay = time.Duration(r["retryAfterMs"].(uint64)) * time.Millisecond
 		case "transfer_required":
 			token, _ := r["transfer"].(string)
@@ -53,6 +54,11 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 				return nil, err
 			}
 			if !yes(answer) {
+				if q.RequestID != "" {
+					cancel := q
+					cancel.Action, cancel.Session, cancel.Transfer, cancel.DeviceID = "cancel", "", "", ""
+					handle(ctx, cancel)
+				}
 				q.Action, q.Session, q.Transfer, q.DeviceID, q.RequestID = "status", "", "", "", ""
 				current := handle(ctx, q)
 				declined := core.RuntimeResult{"outcome": "transfer_declined"}
@@ -69,6 +75,7 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 			if !ok || len(devices) == 0 || q.RequestID == "" {
 				return r, nil
 			}
+			q.Action, q.Session, q.Transfer = "continue", "", ""
 			for i, d := range devices {
 				fmt.Fprintf(out, "%d. %q (%s)\n", i+1, d.Name, d.ID)
 			}

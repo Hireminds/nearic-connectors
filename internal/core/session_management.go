@@ -3,121 +3,230 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"sort"
+	"strings"
 )
 
-// Every disclosure of a BOX name or session requires fresh server evidence.
-// A channel check neither pings the BOX nor creates a replacement channel.
-func (s *runtimeSession) verify(ctx context.Context, v localSession) (RuntimeResult, error) {
-	if s.p.Token.GrantID == "" {
-		return outcome("access_revoked"), nil
-	}
-	auth, err := s.authorize(ctx)
-	if err != nil || auth["outcome"] != "authorized" {
-		return auth, err
-	}
-	key := v.Key
-	if key == "" {
-		key = NewOperationID()
-	}
-	checked, err := s.check(ctx, &runtimeAction{Key: key, Channel: v.Channel, Device: v.Device})
-	if err != nil {
-		return nil, err
-	}
-	if checked.Outcome == "access_revoked" {
-		return s.clearAccess(checked.Outcome)
-	}
-	if checked.Outcome == "connected" {
-		return RuntimeResult{"outcome": "connected", "session": v.Name, "deviceId": v.Device, "deviceName": checked.Device.Name}, nil
-	}
-	return outcome(checked.Outcome), nil
+const sessionPath = "/connector/v1/sessions"
+
+var errSessionResponse = errors.New("invalid session response")
+
+// Explicit wire types prevent accidental disclosure of host addresses, names,
+// signing material or unrecognised service response fields.
+type sessionAddress struct {
+	SourceKey  string `json:"sourceKey,omitempty"`
+	ContextKey string `json:"contextKey,omitempty"`
+}
+type sessionRequest struct {
+	sessionAddress
+	Action       string `json:"action"`
+	RequestID    string `json:"requestId,omitempty"`
+	DeviceID     string `json:"deviceId,omitempty"`
+	Session      string `json:"session,omitempty"`
+	SelectionKey string `json:"selectionKey,omitempty"`
+	Transfer     string `json:"transfer,omitempty"`
 }
 
-func (s *runtimeSession) manage(ctx context.Context, q RuntimeRequest, route string) (RuntimeResult, error) {
-	if q.Action == "disconnect" {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
+type sessionView struct {
+	SessionID    string `json:"sessionId"`
+	SelectionKey string `json:"selectionKey"`
+	ChannelID    string `json:"channelId"`
+	DeviceID     string `json:"deviceId"`
+	DeviceName   string `json:"deviceName"`
+	Active       bool   `json:"active"`
+}
+type pendingView struct {
+	RequestID string `json:"requestId"`
+	Action    string `json:"action"`
+	Outcome   string `json:"outcome,omitempty"`
+}
+type sessionReply struct {
+	MayHaveStarted bool
+	sessionView
+	Outcome, RequestID, Account, Transfer, PreviousContextKey, FirmwareVersion string
+	SignedIn                                                                   bool
+	SnapshotVersion                                                            int
+	RetryAfterMs                                                               uint64
+	UptimeMs                                                                   *uint64
+	Device                                                                     *ChannelDevice
+	Devices                                                                    []ChannelDevice
+	Sessions                                                                   []sessionView
+	Operations                                                                 []pendingView
+}
+
+func (s *runtimeSession) signed(ctx context.Context, path string, body []byte) (*http.Request, error) {
+	return SignRequest(ctx, s.origin+path, "application/json", body, s.p.Key, s.p.KeyID, s.p.Token.AccessToken)
+}
+
+func (s *runtimeSession) postSessions(ctx context.Context, body []byte) (sessionReply, error) {
+	var v sessionReply
+	req, err := s.signed(ctx, sessionPath, body)
+	if err != nil {
+		return v, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return v, err
+	}
+	defer resp.Body.Close()
+	data, err := readConnectorResponse(resp.Body)
+	if err != nil {
+		return v, err
+	}
+	if json.Unmarshal(data, &v) != nil || v.Outcome == "" {
+		return v, errSessionResponse
+	}
+	switch resp.StatusCode {
+	case 200, 202:
+		return v, nil
+	case 401:
+		return sessionReply{Outcome: "access_revoked"}, nil
+	case 400, 403, 404, 409:
+		switch v.Outcome {
+		case "access_denied", "access_revoked", "invalid_request", "context_unverified", "request_not_found", "request_conflict", "import_required", "connect_required":
+			return sessionReply{Outcome: v.Outcome}, nil
 		}
-		defer tx.Rollback()
-		if _, err = tx.Exec("UPDATE local_sessions SET owner=NULL,generation=? WHERE owner=?", NewOperationID(), route); err != nil {
-			return nil, err
-		}
-		if _, err = tx.Exec(`UPDATE runtime_actions SET finished=1,data=json_set(data,'$.Result',json_object('outcome','cancelled'))
- WHERE route=? AND finished=0 AND json_extract(data,'$.Sent')=0`, route); err != nil {
-			return nil, err
-		}
-		return outcome("disconnected"), tx.Commit()
 	}
-	restore := "automatic"
-	if q.Platform == "terminal" {
-		restore = "shell"
+	return v, errSessionResponse
+}
+
+func (s *runtimeSession) sessionInfo(ns string, v sessionView) (RuntimeResult, error) {
+	if !channelUUID.MatchString(v.SessionID) {
+		return nil, errSessionResponse
 	}
-	result := RuntimeResult{"outcome": q.Action, "signedIn": false}
-	list := []RuntimeResult{}
-	if q.Action == "status" {
-		result["restore"], result["availability"], result["inbound"] = restore, "unknown", "unsupported"
-	} else {
-		result["sessions"] = list
-	}
-	if s.p.Token.GrantID == "" {
-		return result, nil
-	}
-	// Listing is independent of the caller's current BOX. A removed BOX
-	// must not prevent discovery of other authorized sessions.
-	var active localSession
-	if q.Action == "status" {
-		var err error
-		active, err = s.active(route)
-		if err != nil {
-			return nil, err
-		}
-	}
-	verified, err := s.verify(ctx, active)
-	if err != nil || (verified["outcome"] != "connected" && verified["outcome"] != "ok") {
-		return verified, err
-	}
-	result["signedIn"] = true
-	if q.Action == "status" {
-		if active.Key != "" {
-			result["session"] = active.Name
-			if active.Channel != "" {
-				result["deviceId"], result["deviceName"] = active.Device, verified["deviceName"]
-			}
-		}
-		return result, nil
-	}
-	ns, _ := json.Marshal([]string{q.Platform, q.Profile})
-	rows, err := s.db.QueryContext(ctx, selectSession+"WHERE l.scope=? AND h.channel_id IS NOT NULL ORDER BY l.name", s.scope(string(ns)))
+	name, err := s.displayName(ns, v)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var sessions []localSession
-	for rows.Next() {
-		v, err := scanSession(rows)
-		if err != nil {
-			return nil, err
+	result := RuntimeResult{"session": name, "sessionId": v.SessionID}
+	if v.DeviceID != "" {
+		if !channelUUID.MatchString(v.DeviceID) || strings.TrimSpace(v.DeviceName) == "" {
+			return nil, errSessionResponse
 		}
-		sessions = append(sessions, v)
+		result["deviceId"], result["deviceName"] = v.DeviceID, v.DeviceName
 	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, v := range sessions {
-		info, err := s.verify(ctx, v)
-		if err != nil {
-			return nil, err
-		}
-		if info["outcome"] == "access_denied" {
-			continue
-		}
-		if info["outcome"] != "connected" {
-			return info, nil
-		}
-		delete(info, "outcome")
-		info["active"] = v.Owner != "" && v.Owner == route
-		list = append(list, info)
-	}
-	result["sessions"] = list
 	return result, nil
+}
+
+func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (RuntimeResult, error) {
+	result := outcome(v.Outcome)
+	if v.RequestID != "" {
+		if !channelUUID.MatchString(v.RequestID) || q.RequestID != "" && v.RequestID != q.RequestID {
+			return nil, errSessionResponse
+		}
+		result["requestId"] = v.RequestID
+	}
+	switch v.Outcome {
+	case "access_revoked", "authorization_required":
+		return s.clearAccess("access_revoked")
+	case "status", "sessions":
+		if q.Action != v.Outcome || !v.SignedIn {
+			return nil, errSessionResponse
+		}
+		result["signedIn"] = true
+		if v.Account != "" {
+			result["account"] = v.Account
+		}
+		if v.Outcome == "status" {
+			if q.ContextKey == "" && v.SessionID != "" {
+				return nil, errSessionResponse
+			}
+			addStatus(result, ns)
+		} else {
+			list := make([]RuntimeResult, 0, len(v.Sessions))
+			for _, item := range v.Sessions {
+				info, err := s.sessionInfo(ns, item)
+				if err != nil {
+					return nil, err
+				}
+				info["active"] = item.Active
+				list = append(list, info)
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i]["session"].(string) < list[j]["session"].(string) })
+			result["sessions"] = list
+		}
+	case "connected":
+		if v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || !channelUUID.MatchString(v.SessionID) || v.Device == nil || !v.Device.valid() || q.DeviceID != "" && v.Device.ID != q.DeviceID {
+			return nil, errSessionResponse
+		}
+		result["device"], result["channelId"] = v.Device, v.ChannelID
+	case "transfer_required":
+		if !channelUUID.MatchString(v.Transfer) || v.SessionID == "" {
+			return nil, errSessionResponse
+		}
+		result["transfer"] = v.Transfer
+	case "selection_required":
+		if v.RequestID == "" || len(v.Devices) == 0 {
+			return nil, errSessionResponse
+		}
+		seen := map[string]bool{}
+		for _, d := range v.Devices {
+			if !d.valid() || seen[d.ID] {
+				return nil, errSessionResponse
+			}
+			seen[d.ID] = true
+		}
+		result["devices"] = v.Devices
+	case "operation_required":
+		if len(v.Operations) == 0 {
+			return nil, errSessionResponse
+		}
+
+	case "no_devices":
+		result["bindingUrl"] = s.origin + "/box"
+	case "pending":
+		if v.RequestID == "" || v.RetryAfterMs == 0 || v.RetryAfterMs > 600000 {
+			return nil, errSessionResponse
+		}
+		result["retryAfterMs"] = v.RetryAfterMs
+		if v.ChannelID != "" {
+			result["channelId"] = v.ChannelID
+		}
+	case "ok":
+		if (q.Action != "ping" && q.Action != "readPing" && q.Action != "continue") || v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || strings.TrimSpace(v.FirmwareVersion) == "" || v.UptimeMs == nil {
+			return nil, errSessionResponse
+		}
+		result["channelId"], result["firmwareVersion"], result["uptimeMs"] = v.ChannelID, v.FirmwareVersion, *v.UptimeMs
+	case "cancelled":
+		result["mayHaveStarted"] = v.MayHaveStarted
+	case "disconnected", "device_unavailable", "device_busy", "no_fresh_response", "expired", "confirmation_expired", "confirmation_cancelled", "already_sent":
+	case "connect_required", "channel_required", "access_denied", "context_unverified", "request_not_found", "request_conflict", "invalid_request", "import_required", "authentication_required":
+		return outcome(v.Outcome), nil
+	default:
+		return nil, errSessionResponse
+	}
+	if len(v.Operations) > 0 {
+		if (v.Outcome != "operation_required" && v.Outcome != "status") || q.ContextKey == "" {
+			return nil, errSessionResponse
+		}
+		for _, op := range v.Operations {
+			if !channelUUID.MatchString(op.RequestID) || (op.Action != "connect" && op.Action != "disconnect" && op.Action != "ping") {
+				return nil, errSessionResponse
+			}
+		}
+		result["operations"] = v.Operations
+	}
+	if v.SessionID != "" {
+		info, err := s.sessionInfo(ns, v.sessionView)
+		if err != nil {
+			return nil, err
+		}
+		for k, val := range info {
+			result[k] = val
+		}
+	}
+	return result, nil
+}
+
+func addStatus(result RuntimeResult, ns string) {
+	restore := "automatic"
+	switch ns {
+	case "":
+		restore = "unavailable"
+	case `["terminal","shell"]`:
+		restore = "shell"
+	}
+	result["restore"], result["availability"], result["inbound"] = restore, "unknown", "unsupported"
 }
