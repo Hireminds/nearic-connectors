@@ -55,6 +55,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, outcome="access_revoked")
         params = json.loads(body)
         device = {"deviceId": DEVICE, "name": service.device_name}
+        if self.path == "/connector/v1/account":
+            assert params == {}
+            return self.reply(outcome="ok", profileShared=True, email="owner@example.org", displayName=None)
         if self.path == "/connector/v1/channels/check":
             if not isinstance(params, dict) or set(params) not in (
                 {"channelKey"}, {"channelKey", "deviceId", "channelId"}

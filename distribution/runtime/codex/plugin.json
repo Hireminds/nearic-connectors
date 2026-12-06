@@ -2,5 +2,10 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nearic",
   "version": "0.1.0",
-  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics."
+  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md"
+    }
+  }
 }

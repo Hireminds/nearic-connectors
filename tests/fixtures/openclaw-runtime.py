@@ -62,7 +62,11 @@ def exercise(root, service):
     call("nearic_status", "invalid_request", session="design")
     call("nearic_logout", "context_unverified", context={"senderIsOwner": False})
     call("nearic_sessions", "context_unverified", context={"entry": {"chatType": "group"}})
+    call("nearic_account", "context_unverified", context={"senderIsOwner": False})
+    call("nearic_login", "context_unverified", context={"senderIsOwner": False})
+    assert not call("nearic_account", "account")["signedIn"]
     assert service.starts == 0
+    call("nearic_login", "authorization_pending")
     pending = call("nearic_use", "authorization_pending", session="design")
     assert pending["verificationUri"].startswith(service.origin)
     service.approved = True

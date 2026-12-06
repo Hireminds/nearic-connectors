@@ -63,7 +63,7 @@ def verify_catalog(assets, root, release):
         assert archive.getinfo("bin/nearic").external_attr >> 16 & 0o111
     with zipfile.ZipFile(assets / "nearic-codex.zip") as archive:
         manifest = json.loads(archive.read(".codex-plugin/plugin.json"))
-        assert b"nearic_login" in archive.read(manifest["onboardingSkill"].removeprefix("./"))
+        assert b"nearic_login" in archive.read(manifest["extensions"]["com.openai"]["onboardingSkill"].removeprefix("./"))
         for file in plugins[0][0].rglob("*"):
             if file.is_file():
                 assert archive.read(file.relative_to(plugins[0][0]).as_posix()) == file.read_bytes()

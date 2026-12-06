@@ -2,9 +2,15 @@
   "name": "nearic",
   "version": "0.1.0",
   "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
-  "author": { "name": "Nearic" },
+  "author": {
+    "name": "Nearic"
+  },
   "license": "MIT",
-  "onboardingSkill": "./skills/setup/SKILL.md",
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.mcp.json",
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md"
+    }
+  }
 }

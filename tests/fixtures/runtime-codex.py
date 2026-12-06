@@ -129,6 +129,12 @@ def exercise(codex, root, catalog, model, service, use_git):
         for thread in threads:
             resume(server, thread)
         server.approval_server, server.approval_tools = SERVER, TOOLS
+        detail = server.rpc("plugin/read", {"marketplacePath": str(catalog / ".agents/plugins/marketplace.json"),
+                                             "pluginName": "nearic"})["plugin"]
+        assert detail["onboardingSkill"], "Codex did not discover setup"
+        assert not call(server, first, "nearic_account", "account")["signedIn"]
+        call(server, first, "nearic_login", "authorization_pending")
+        assert service.starts == 1 and not service.channels
         item, = server.turn(first, [("nearic_use", {})])
         assert item["server"] == SERVER and item["arguments"] == {}
         waiting = host.reply_outcome(item["result"], "authorization_pending")
@@ -144,6 +150,9 @@ def exercise(codex, root, catalog, model, service, use_git):
         for thread in threads:
             resume(server, thread)
         call(server, second, "nearic_continue", "request_not_found", requestId=waiting["requestId"])
+        call(server, first, "nearic_login", "authorized")
+        assert call(server, second, "nearic_account", "account")["email"] == "owner@example.org"
+        assert not service.channels
         first_result = call(server, first, "nearic_continue", "connected")
         second_result = call(server, second, "nearic_continue", "connected")
         assert first_result["requestId"] == waiting["requestId"]
