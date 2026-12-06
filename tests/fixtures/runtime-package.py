@@ -158,8 +158,13 @@ cp "$PAYLOAD" "$2"
         link.symlink_to(operator.resolve())
     else:
         link.symlink_to(old / "nearic")
+    previous = link.resolve()
+    run(shell, "-c", install, fail=True, CLI_ARCHIVE=str(bad))
+    assert link.resolve() == previous and alternate.exists()
     assert run(shell, "-c", install).splitlines()[-1] == version
     assert digest(link) == digest(binary) and not alternate.exists()
+    python = link.resolve().parent / "usb/bin/python"
+    run(python, "-I", str(Path(__file__).with_name("installed-station-tls.py").resolve()), str(link))
     installed_path = str(link.parent) + ":" + env["PATH"]
     for action in ("login", "prepare", "label", "reset"):
         run("nearic", "operator", action, "--help", PATH=installed_path)
@@ -197,14 +202,18 @@ cp "$PAYLOAD" "$2"
         assert connected["channelId"] not in (first["channelId"], second["channelId"])
         assert json.loads(run("nearic", "status", "--json", **portable))["session"] == "design"
         assert json.loads(run("nearic", "disconnect", "--json", **portable))["outcome"] == "disconnected"
+        run(shell, "-c", install)
+        assert json.loads(run("nearic", "status", "--json", **settings,
+                              NEARIC_CONTEXT_PROFILE="example", NEARIC_CONTEXT_ID="thread-a"))["signedIn"]
         # The plugin shares the owner grant while resolving its own conversation.
+        (home / ".codex").mkdir(exist_ok=True)
         request = {"jsonrpc":"2.0", "id":1, "method":"tools/call",
                    "params":{"name":"nearic_session_status","arguments":{},
                              "_meta":{"threadId":"00000000-0000-4000-8000-000000000001"}}}
         reply = subprocess.run([launcher, "mcp"], input=json.dumps(request)+"\n", text=True,
                                env={**env, **settings}, capture_output=True, check=True, timeout=30)
         status = json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])
-        assert status["signedIn"] and not status.get("session"), status
+        assert status.get("signedIn") and not status.get("session"), status
         assert service.starts == 1
     run(shell, "-c", 'source "$INSTALLER" --uninstall')
     assert not alternate.is_symlink() and not link.exists()

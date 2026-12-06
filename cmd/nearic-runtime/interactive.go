@@ -20,7 +20,7 @@ func tty(f *os.File) bool {
 }
 
 func showLogin(w io.Writer, r core.RuntimeResult) {
-	fmt.Fprintf(w, "Open %s\nCode %s\nInstallation %s\nFingerprint %s\n", r["verificationUri"], r["userCode"], r["installationId"], r["fingerprint"])
+	fmt.Fprintf(w, "Откройте %s\nКод %s\nУстановка %s\nОтпечаток %s\nСверьте данные и подтвердите вход в браузере.\n", r["verificationUri"], r["userCode"], r["installationId"], r["fingerprint"])
 }
 
 func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Context, core.RuntimeRequest) core.RuntimeResult, input io.Reader, out io.Writer) (core.RuntimeResult, error) {
@@ -47,7 +47,7 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 			if token == "" || name == "" {
 				return r, nil
 			}
-			fmt.Fprintf(out, "Move session %q from its current context? [y/N] ", name)
+			fmt.Fprintf(out, "Перенести сессию %q из другого разговора? [да/Нет] ", name)
 			answer, err := readAnswer(ctx, lines)
 			if err != nil {
 				return nil, err
@@ -73,7 +73,7 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 				fmt.Fprintf(out, "%d. %q (%s)\n", i+1, d.Name, d.ID)
 			}
 			for {
-				fmt.Fprintf(out, "Choose BOX [1-%d, Enter to cancel]: ", len(devices))
+				fmt.Fprintf(out, "Выберите BOX [1–%d, Enter для отмены] ", len(devices))
 				answer, err := readAnswer(ctx, lines)
 				if err != nil {
 					return nil, err

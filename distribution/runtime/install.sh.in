@@ -81,27 +81,27 @@ nearic_install() (
     stage=$(mktemp -d "$bin/.nearic.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
-    directory="$base/cli-$expected"
+    # Build privately. A failed download or dependency install leaves the old CLI usable.
+    pending=$(mktemp -d "$base/cli.XXXXXXXX")
+    trap 'rm -rf "$stage"; if [ -n "$pending" ]; then rm -rf "$pending"; fi' EXIT
+    directory="$pending"
     binary="$directory/nearic"
-    if [ ! -f "$directory/.ready" ] || ! "$binary" operator login --help >/dev/null 2>&1; then
-        fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v@VERSION@/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
-        if ! uv=$(command -v uv); then
-            fetch "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$uv_target.tar.gz" "$stage/uv.tar.gz" "$uv_sha"
-            tar -xzf "$stage/uv.tar.gz" -C "$stage" "uv-$uv_target/uv"
-            uv="$stage/uv-$uv_target/uv"
-        fi
-        mkdir -p "$directory"
-        tar -xzf "$stage/cli.tar.gz" -C "$directory" --strip-components=1
-        "$uv" venv --quiet --allow-existing --python 3.12 "$directory/usb"
-        python="$directory/usb/bin/python"
-        "$uv" pip install --quiet --python "$python" -r "$directory/nearic_cli/station/scripts/station-requirements.txt" "truststore==0.10.5; sys_platform == 'darwin'"
-        site=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-        ln -sfn "$directory/nearic_cli" "$site/nearic_cli"
-        "$binary" operator login --help >/dev/null
-        touch "$directory/.ready"
+    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v@VERSION@/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
+    if ! uv=$(command -v uv); then
+        fetch "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$uv_target.tar.gz" "$stage/uv.tar.gz" "$uv_sha"
+        tar -xzf "$stage/uv.tar.gz" -C "$stage" "uv-$uv_target/uv"
+        uv="$stage/uv-$uv_target/uv"
     fi
+    tar -xzf "$stage/cli.tar.gz" -C "$directory" --strip-components=1
+    "$uv" venv --quiet --python 3.12 "$directory/usb"
+    python="$directory/usb/bin/python"
+    "$uv" pip install --quiet --python "$python" -r "$directory/nearic_cli/station/scripts/station-requirements.txt" "truststore==0.10.5; sys_platform == 'darwin'"
+    site=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    ln -sfn "$directory/nearic_cli" "$site/nearic_cli"
+    "$binary" operator login --help >/dev/null
     "$binary" --version
     ln -s "$binary" "$stage/nearic"
+    pending=
     mv -f "$stage/nearic" "$link"
     if owned "$bin/nearic-runtime"; then rm "$bin/nearic-runtime"; fi
 
@@ -138,7 +138,11 @@ NEARIC_SHELL
             printf '%s\n' "$line" >> "$file"
         fi
     done
-    echo 'Nearic установлен. В новом терминале выполните nearic connect или nearic operator login.'
+    if "$binary" doctor >/dev/null; then
+        echo 'Nearic установлен. В новом терминале выполните nearic connect или nearic operator login.'
+    else
+        echo 'Nearic установлен. Для входа владельца проверьте профиль командой nearic doctor. Операторский вход доступен через nearic operator login.'
+    fi
 )
 
 nearic_install "$1"

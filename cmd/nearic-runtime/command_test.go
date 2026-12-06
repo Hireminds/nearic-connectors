@@ -89,7 +89,7 @@ func TestInteractiveConnect(t *testing.T) {
 		}
 	}
 	r, err := interact(context.Background(), core.RuntimeRequest{Action: "connect", Session: "design"}, handle, strings.NewReader("Да\n9\n2\n"), &out)
-	if err != nil || r["outcome"] != "connected" || !strings.Contains(out.String(), "Open https://example.org") || !strings.Contains(out.String(), "Two") {
+	if err != nil || r["outcome"] != "connected" || !strings.Contains(out.String(), "Откройте https://example.org") || !strings.Contains(out.String(), "Two") {
 		t.Fatal(r, err, out.String())
 	}
 }
