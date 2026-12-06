@@ -129,10 +129,17 @@ def exercise(codex, root, catalog, model, service, use_git):
         for thread in threads:
             resume(server, thread)
         server.approval_server, server.approval_tools = SERVER, TOOLS
+        # A first diagnostic needs a route. The skill guides the owner through
+        # connect here and completes the requested diagnostic after approval.
+        assert call(server, first, "nearic_session_status", "status")["signedIn"] is False
+        assert call(server, first, "nearic_sessions", "sessions")["signedIn"] is False
+        call(server, first, "nearic_status", "connect_required")
+        assert service.starts == service.pings == 0 and not service.channels
         item, = server.turn(first, [("nearic_use", {})])
         assert item["server"] == SERVER and item["arguments"] == {}
         waiting = host.reply_outcome(item["result"], "authorization_pending")
         assert waiting["verificationUri"].startswith(service.origin + "/oauth/device?")
+        assert all(waiting[key] for key in ("userCode", "installationId", "fingerprint", "retryAfterMs"))
         assert "private-fixture-device-code" not in json.dumps(waiting)
         other = call(server, second, "nearic_use", "authorization_pending", session="design")
         assert other["requestId"] != waiting["requestId"]
