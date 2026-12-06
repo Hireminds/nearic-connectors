@@ -160,7 +160,7 @@ func TestDisconnectLogoutAndRevocation(t *testing.T) {
 	old := a
 	old.RequestID = first["requestId"].(string)
 	x.call(old, "continue", "request_not_found")
-	x.call(b, "ping", "connect_required")
+	x.call(b, "ping", "authentication_required")
 	if x.call(b, "status", "status")["signedIn"] != false {
 		t.Fatal("still signed in")
 	}
@@ -172,7 +172,7 @@ func TestDisconnectLogoutAndRevocation(t *testing.T) {
 	if x.call(a, "sessions", "access_revoked")["sessions"] != nil {
 		t.Fatal("leaked revoked list")
 	}
-	x.call(a, "ping", "connect_required")
+	x.call(a, "ping", "authentication_required")
 }
 
 func TestTemporaryShellRestore(t *testing.T) {

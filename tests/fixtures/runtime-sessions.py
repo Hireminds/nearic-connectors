@@ -30,11 +30,16 @@ def exercise(binary, root, service):
         assert reply["outcome"] == expected, (args[0], expected, reply["outcome"])
         return reply
 
+    missing = expect("one", "authentication_required", "ping", "--json")
+    assert "connect --json" in missing["message"] and "continue --request-id" in missing["message"]
+    assert service.starts == service.pings == 0
     first = expect("one", "authorization_pending", "connect", "--session", "design")
     service.approved = True
     time.sleep(first["retryAfterMs"] / 1000 + .1)
     original = expect("one", "connected", "continue")["channelId"]
     assert run("one", "status", cwd=other)["session"] == "design"
+    unlinked = expect("two", "connect_required", "ping", "--json")
+    assert "connect --json" in unlinked["message"] and "verificationUri" not in unlinked["message"]
     separate = expect("two", "connected", "connect", "--session", "docs")["channelId"]
     assert separate != original
     assert not run("one", "status", profile="another host").get("session")
