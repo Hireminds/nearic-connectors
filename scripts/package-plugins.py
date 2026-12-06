@@ -44,6 +44,15 @@ def build(source, root, destination, revision, version):
             "category": "Productivity",
         }],
     })
+    claude = catalog / "plugins/claude"
+    shutil.copytree(source / "distribution/remote/claude", claude)
+    contents(source, claude)
+    write_json(claude / ".claude-plugin/plugin.json", {**manifest, "license": "MIT"})
+    write_json(claude / ".mcp.json", {"mcpServers": {"nearic": {"type": "http", "url": URL}}})
+    write_json(catalog / ".claude-plugin/marketplace.json", {
+        "name": "nearic", "owner": {"name": "Nearic"},
+        "plugins": [{**manifest, "source": "./plugins/claude"}],
+    })
     write_json(catalog / "VERSION.json", metadata)
     write_archive(destination / "nearic-catalog.tar.gz", catalog)
 
