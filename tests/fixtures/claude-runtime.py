@@ -89,6 +89,7 @@ def exercise(claude, catalog, root, server, mode, service):
 
     run("plugin", "validate", str(catalog))
     run("plugin", "validate", str(catalog / "plugins/claude"))
+    name = json.loads((catalog / ".claude-plugin/marketplace.json").read_text())["name"]
     flags = []
     if mode == "folder":
         flags = ["--plugin-dir", str(catalog / "plugins/claude")]
@@ -106,12 +107,12 @@ def exercise(claude, catalog, root, server, mode, service):
         assert json.loads(run("plugin", "list", "--json"))[0]["version"] == "0.0.1"
         for path, content in original.items():
             path.write_text(content)
-        run("plugin", "marketplace", "update", "nearic")
-        run("plugin", "update", "nearic@nearic")
+        run("plugin", "marketplace", "update", name)
+        run("plugin", "update", f"nearic@{name}")
         assert json.loads(run("plugin", "list", "--json"))[0]["version"] == version
     else:
         run("plugin", "marketplace", "add", str(catalog))
-        run("plugin", "install", "nearic@nearic", "--scope", "project")
+        run("plugin", "install", f"nearic@{name}", "--scope", "project")
 
     service.calls.clear()
     first, second = str(uuid.uuid4()), str(uuid.uuid4())

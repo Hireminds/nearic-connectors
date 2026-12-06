@@ -82,7 +82,9 @@ try {
   const expected = { source: "openclaw", agentId: "main", sessionKey: "chat", sessionId: "host", lifecycleRevision: "initial" };
   assert.deepEqual(await before(event, ctx), { params: { session: "chosen", nearicContext: expected } });
   assert.equal(event.params.nearicContext.sessionId, "forged");
-  assert.deepEqual(await before({ ...event, toolName: "nearic__connect" }, ctx), { params: {} });
+  const connect = { ...event, toolName: "nearic__connect" };
+  await deny({ ...connect, params: { callbackUrl: "synthetic" } });
+  assert.deepEqual(await before({ ...connect, params: {} }, ctx), { params: {} });
   globalThis.lookup = () => ({ ...entry, lifecycleRevision: "reset-before-first-call" });
   await deny();
   globalThis.lookup = () => { finish(ctx); return entry; };

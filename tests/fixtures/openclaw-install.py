@@ -18,8 +18,11 @@ from package_common import write_archive
 def main():
     with tempfile.TemporaryDirectory(prefix="nearic-openclaw-") as tmp:
         root = Path(tmp)
+        repo = "nearic-connectors"
         if len(sys.argv) == 2:
             assets = Path(sys.argv[1])
+            if json.loads((assets / "release.json").read_text()).get("marketplace") == "nearic-pilot":
+                repo = "nearic-pilot"
             installer = (assets / "install-openclaw.sh").read_text()
             archive = shutil.copy2(assets / "nearic-openclaw.tgz", root)
             with tarfile.open(archive) as bundle:
@@ -30,7 +33,7 @@ def main():
             write_archive(root / "nearic-openclaw.tgz", root / "package")
         skill = root / "package/skills/nearic/SKILL.md"
         version = json.loads((root / "package/package.json").read_text())["version"]
-        url = f"https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v{version}/nearic-openclaw.tgz"
+        url = f"https://github.com/Hireminds/{repo}/releases/download/runtime-v{version}/nearic-openclaw.tgz"
         home = root / "clean home"
         downloads = root / "downloads"
         home.mkdir()
@@ -83,6 +86,19 @@ cp "$PAYLOAD" "$2"
         marker.write_text("keep")
         assert "already exists" in install(fail=True)
         assert marker.read_text() == "keep"
+
+        if len(sys.argv) == 2:
+            # Explicit replacement is the native upgrade route for GitHub archives.
+            metadata = root / "package/package.json"
+            old = json.loads(metadata.read_text())
+            old["version"] = "0.0.1"
+            metadata.write_text(json.dumps(old))
+            previous = root / "previous.tgz"
+            write_archive(previous, root / "package")
+            for source, expected in ((previous, "0.0.1"), (archive, version)):
+                subprocess.run(["openclaw", "plugins", "install", "--force", "--accept-capabilities", source],
+                               cwd=home, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=180)
+                assert json.loads((plugin / "package.json").read_text())["version"] == expected
 
         other = root / "other state"
         orphan = other / "extensions/nearic"

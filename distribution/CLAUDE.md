@@ -29,4 +29,6 @@ claude plugin install nearic --marketplace Hireminds/nearic-connectors
 
 [Установка для проекта или из папки](AGENT-ADAPTERS.md#claude-code)
 
+[Проверка кандидата с Remote MCP](REMOTE.md)
+
 [Все способы подключения](../README.md#quick-start)

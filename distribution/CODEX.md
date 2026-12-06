@@ -34,4 +34,6 @@ codex plugin add nearic@nearic
 
 [Установка из локального каталога и формат архива](RUNTIME.md#codex-desktop-и-архив-плагина)
 
+[Проверка кандидата с Remote MCP](REMOTE.md)
+
 [Все способы подключения](../README.md#quick-start)

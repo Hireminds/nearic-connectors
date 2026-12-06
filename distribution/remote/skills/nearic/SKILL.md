@@ -9,10 +9,10 @@ Use this plugin's Nearic MCP tools. The host supplies the conversation address o
 
 Call the requested tool directly. No preliminary status check is required. For a bare Nearic invocation, call `nearic_session_status`, offer sign-in if needed and offer to connect this chat. For an explicit connection request, call `nearic_use`. For a live check, call `nearic_status`.
 
-If the host needs authorization or the tool reports `authentication_required`, immediately offer the host's **Connect Nearic** sign-in action. Use the actual authorization prompt or link supplied by the host. Some hosts hide tools until sign-in. When needed, use the host's own control:
+If tools are hidden before sign-in, the host needs authorization, or the tool reports `authentication_required`, immediately offer the host's **Connect Nearic** sign-in action. Use the actual authorization prompt or link supplied by the host. Some hosts hide tools until sign-in. When needed, use the host's own control:
 
 - In Claude Code open `/mcp`, select `plugin:nearic:nearic` and authenticate. The native CLI equivalent is `claude mcp login plugin:nearic:nearic`.
-- On a personal OpenClaw Gateway use `openclaw mcp login nearic` on the Gateway host. Use only the owner's private control chat. Stop on shared Gateways.
+- On a personal OpenClaw Gateway use only the owner's private control chat. Stop on shared Gateways. Look for the host's `nearic__connect` action, including in the deferred tool directory. Invoke it with empty arguments and offer the returned authorization link in that private chat. Never pass a callback URL through chat. If the host lacks this action, its native fallback is `openclaw mcp login nearic` on the Gateway host. After browser consent resume in the next turn.
 - In Codex use the Nearic connection prompt or `codex mcp login nearic` in Codex CLI.
 - In ChatGPT use **Connect** on the Nearic app.
 

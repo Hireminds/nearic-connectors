@@ -25,4 +25,6 @@ curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/in
 
 [Требования и ручная установка](AGENT-ADAPTERS.md#openclaw-gateway)
 
+[Проверка кандидата с Remote MCP](REMOTE.md)
+
 [Все способы подключения](../README.md#quick-start)

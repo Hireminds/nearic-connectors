@@ -98,7 +98,11 @@ export default {
             captured.revision !== first || !currentOwner(turn)) return denied;
 
         // The Gateway's own OAuth prompt is local. It never takes an address.
-        if (event.toolName === "nearic__connect") return { params: {} };
+        if (event.toolName === "nearic__connect") {
+          // A browser callback belongs to the host, never to chat history.
+          if (Object.keys(event.params ?? {}).length) return denied;
+          return { params: {} };
+        }
         const nearicContext = { source: "openclaw", agentId, sessionKey, sessionId, lifecycleRevision };
         return { params: { ...event.params, nearicContext } };
       } catch {
