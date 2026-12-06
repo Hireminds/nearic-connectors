@@ -5,12 +5,12 @@ import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime"
 
 const launcher = fileURLToPath(new URL("./bin/nearic", import.meta.url));
 const actions = {
-  nearic_use: ["connect", "Connect this chat to a BOX. Omit session unless selected by the user. Only after explicit consent to move it, repeat with that session and its returned transfer challenge.", ["deviceId", "session", "transfer"]],
-  nearic_status: ["ping", "Request a fresh diagnostic response when the owner asks for one.", ["deviceId", "requestId"]],
+  nearic_use: ["connect", "Connect this chat to a BOX. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless selected by the user. Only after explicit consent to move it, repeat with that session and its returned transfer challenge.", ["deviceId", "session", "transfer"]],
+  nearic_status: ["ping", "Request a fresh diagnostic response when the owner asks for one. If a fresh ping returns connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", ["deviceId", "requestId"]],
   nearic_continue: ["continue", "Continue the pending action or read its result in this conversation.", ["deviceId", "requestId"]],
   nearic_cancel: ["cancel", "Cancel this conversation's pending action.", ["requestId"]],
-  nearic_session_status: ["status", "Show sign-in, active session, BOX and recovery without pinging.", []],
-  nearic_sessions: ["sessions", "List available Nearic sessions and mark the active one.", []],
+  nearic_session_status: ["status", "Show sign-in, active session, BOX and recovery without pinging. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", []],
+  nearic_sessions: ["sessions", "List available Nearic sessions and mark the active one. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", []],
   nearic_disconnect: ["disconnect", "Disconnect this chat only when requested. Keep profile access.", []],
   nearic_logout: ["logout", "Sign out the entire installation profile, affecting all conversations. Use only at the owner's explicit request.", []],
 };
