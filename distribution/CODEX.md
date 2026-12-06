@@ -8,7 +8,7 @@
 2. Укажите `https://github.com/Hireminds/nearic-connectors.git`.
 3. Найдите **Nearic** и нажмите **+**. Плагин появится в установленных.
 
-Если приложение просит папку, [скачайте каталог](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.4-preview.gb7c131d90705/nearic-catalog.tar.gz), распакуйте и выберите папку `nearic-catalog`.
+Если приложение просит папку, [скачайте каталог](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.5-preview.g8c44a4bd3094/nearic-catalog.tar.gz), распакуйте и выберите папку `nearic-catalog`.
 
 [Перейти к подключению чата](#подключите-чат)
 

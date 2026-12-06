@@ -1,6 +1,6 @@
 {
   "name": "@nearic/openclaw",
-  "version": "0.3.4-preview.gb7c131d90705",
+  "version": "0.3.5-preview.g8c44a4bd3094",
   "description": "Connect this private owner conversation to a Nearic BOX, manage sessions and request live diagnostics.",
   "license": "MIT",
   "type": "module",
