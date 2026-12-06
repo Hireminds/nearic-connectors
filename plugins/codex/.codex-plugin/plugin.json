@@ -1,11 +1,12 @@
 {
   "name": "nearic",
-  "version": "0.4.1-preview.g526295cc6d17",
-  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
+  "version": "0.5.0-preview.geba9638374e8",
+  "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
   "author": {
     "name": "Nearic"
   },
   "license": "MIT",
+  "homepage": "https://nearic.ru",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"
 }

@@ -1,11 +1,12 @@
 {
   "hooks": {
-    "SessionStart": [
+    "PreToolUse": [
       {
+        "matcher": "^mcp__plugin_nearic_nearic__nearic_",
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"$CLAUDE_PLUGIN_ROOT/hooks/session-start.sh\""
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/context.sh\" || exit 2"
           }
         ]
       }

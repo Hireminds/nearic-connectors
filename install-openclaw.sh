@@ -2,6 +2,7 @@
 set -eu
 
 install_nearic() {
+    echo 'Nearic shares this login across the Gateway. Install only on your own private Gateway.'
     command -v openclaw >/dev/null || { echo 'Install OpenClaw first.' >&2; exit 1; }
     command -v node >/dev/null || { echo 'OpenClaw requires Node.js on PATH.' >&2; exit 1; }
     # An invalid profile falls back to the default in OpenClaw. Never
@@ -19,13 +20,13 @@ install_nearic() {
     trap 'exit 1' HUP INT TERM
     archive="$work/nearic-openclaw.tgz"
     curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-        --output "$archive" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.1-preview.g526295cc6d17/nearic-openclaw.tgz'
+        --output "$archive" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.0-preview.geba9638374e8/nearic-openclaw.tgz'
     if command -v sha256sum >/dev/null 2>&1; then
         digest=$(sha256sum < "$archive")
     else
         digest=$(shasum -a 256 < "$archive")
     fi
-    if [ "${digest%% *}" != 'f15fc96dbf8abbbcb984eeeb3c7146d9dc0281f23f95974bbd86b89b370497b8' ]; then
+    if [ "${digest%% *}" != 'bb3fc8ae94cf7206ead0f8f1a2bfaf8dc5a13cd948c93572261630011f2fff04' ]; then
         echo 'Nearic archive failed SHA-256 verification.' >&2
         exit 1
     fi
@@ -66,6 +67,7 @@ try {
 }
 NODE
     printf '%s\n' 'Start Gateway to load Nearic. For a running Gateway use openclaw gateway restart.'
+    printf '%s\n' 'Sign in with openclaw mcp login nearic and use your private Gateway control chat.'
 }
 
 install_nearic

@@ -77,8 +77,8 @@ def verify(assets, root):
     entry, = marketplace["plugins"]
     assert entry["name"] == "nearic"
     assert marketplace["name"] == release["marketplace"] == read(catalog / ".claude-plugin/marketplace.json")["name"]
-    repo_name = {"nearic": "nearic-connectors", "nearic-pilot": "nearic-pilot"}[marketplace["name"]]
-    assert f"/Hireminds/{repo_name}/releases/download/runtime-v{release['version']}/nearic-openclaw.tgz" in (
+    assert marketplace["name"] == "nearic"
+    assert f"/Hireminds/nearic-connectors/releases/download/runtime-v{release['version']}/nearic-openclaw.tgz" in (
         assets / "install-openclaw.sh").read_text()
     assert entry["policy"] == {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
     assert entry["source"] == {"source": "local", "path": "./plugins/codex"}

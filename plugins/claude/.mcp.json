@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nearic": {
+      "type": "http",
+      "url": "https://nearic.ru/connector/mcp"
+    }
+  }
+}

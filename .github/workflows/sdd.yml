@@ -263,7 +263,7 @@ jobs:
           test -n "$pid"
 
   plugins:
-    name: Build Remote MCP candidates
+    name: Build Remote MCP plugins
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -271,15 +271,23 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
 
+      - name: Verify the published marketplace against its pinned source
+        run: |
+          revision=$(jq -er '.revision | select(test("^[0-9a-f]{40}$"))' VERSION.json)
+          git fetch --no-tags --depth=1 origin "$revision"
+          python3 -B scripts/package-plugins.py --revision "$revision" --version "$(jq -er .version VERSION.json)" --out "$RUNNER_TEMP/pinned"
+          tar -xzf "$RUNNER_TEMP/pinned/nearic-catalog.tar.gz" -C "$RUNNER_TEMP"
+          for path in .agents/plugins/marketplace.json .claude-plugin/marketplace.json VERSION.json plugins; do
+            diff -r "$RUNNER_TEMP/nearic-catalog/$path" "$path"
+          done
+          cmp "$RUNNER_TEMP/pinned/install-openclaw.sh" install-openclaw.sh
+
       - name: Compare independent builds and check manifests and archive contents
         run: |
           python3 -B scripts/package-plugins.py --out "$RUNNER_TEMP/plugins"
           python3 -B scripts/package-plugins.py --out "$RUNNER_TEMP/rebuild"
           diff -r "$RUNNER_TEMP/plugins" "$RUNNER_TEMP/rebuild"
           python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/plugins"
-          python3 -B scripts/package-plugins.py --pilot --out "$RUNNER_TEMP/pilot"
-          python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/pilot"
-          test "$(jq -r .marketplace "$RUNNER_TEMP/pilot/release.json")" = nearic-pilot
           test "$(jq -r .marketplace "$RUNNER_TEMP/plugins/release.json")" = nearic
           cd "$RUNNER_TEMP/plugins"
           sha256sum --check SHA256SUMS
@@ -389,7 +397,7 @@ jobs:
           name: nearic-plugin-candidates
           path: ${{ runner.temp }}/plugins
 
-      - name: Check published local Gateway guards and measure remote plugin metadata
+      - name: Check the Gateway installer, owner isolation and conversation metadata
         run: |
           client="$RUNNER_TEMP/nearic-gateway"
           npm install --prefix "$client" --no-audit --no-fund node@24.23.0
@@ -397,6 +405,5 @@ jobs:
           npm install --prefix "$client" --no-audit --no-fund openclaw@2026.12.3
           openclaw --version
           python3 -B tests/fixtures/openclaw-install.py "$RUNNER_TEMP/plugins"
-          python3 -B tests/fixtures/openclaw-runtime.py
           node tests/fixtures/openclaw-guard.mjs "$RUNNER_TEMP/plugins"
           python3 -B tests/fixtures/openclaw-gateway.py "$RUNNER_TEMP/plugins"
