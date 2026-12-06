@@ -51,6 +51,7 @@ jobs:
             nearic operator login --help | grep -F https://nearic.ru
             nearic operator prepare --help
             nearic operator reset --help
-            nearic codex desktop'
+            nearic doctor
+            nearic status'
           curl -fsSL "$NEARIC_INSTALLER" | sh -s -- --uninstall
           ! /bin/zsh -lic 'command -v nearic'
