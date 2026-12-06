@@ -79,12 +79,8 @@ func privateRouteDirectory() (string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(dir)
-	if err == nil && info.IsDir() && privateRoutePath(info, info.Mode().Perm()) && info.Mode().Perm() != 0700 {
-		return "", errProfileMode
-	}
-	if err != nil || !info.IsDir() || !privateRoutePath(info, 0700) {
-		return "", errUnsafeRoutes
+	if err := secureProfileDirectory(dir, true); err != nil {
+		return "", err
 	}
 	return dir, nil
 }

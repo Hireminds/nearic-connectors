@@ -138,7 +138,7 @@ NEARIC_SHELL
             printf '%s\n' "$line" >> "$file"
         fi
     done
-    if "$binary" doctor >/dev/null; then
+    if "$binary" doctor --repair-permissions >/dev/null; then
         echo 'Nearic установлен. В новом терминале выполните nearic connect или nearic operator login.'
     else
         echo 'Nearic установлен. Для входа владельца проверьте профиль командой nearic doctor. Операторский вход доступен через nearic operator login.'

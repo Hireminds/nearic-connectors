@@ -241,7 +241,11 @@ cp "$HOME/fixture-binary" "$2"
             worker = threading.Thread(target=model.serve_forever, daemon=True)
             worker.start()
             try:
+                state = root / ("Library/Application Support/Nearic" if platform.system() == "Darwin" else ".local/state/nearic")
+                state.mkdir(parents=True, exist_ok=True)
+                state.chmod(0o755)
                 exercise(codex, root, catalog, model, service, args.git)
+                assert state.stat().st_mode & 0o777 == 0o700
             finally:
                 model.shutdown()
                 worker.join(timeout=3)
