@@ -4,6 +4,7 @@
   "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
   "author": { "name": "Nearic" },
   "license": "MIT",
+  "onboardingSkill": "./skills/setup/SKILL.md",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"
 }

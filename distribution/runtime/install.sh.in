@@ -1,6 +1,7 @@
 # Source this release asset in Bash or Zsh to update the current PATH.
 if ZDOTDIR="${ZDOTDIR:-$HOME}" sh -s -- "${1:-install}" <<'NEARIC_INSTALL'
 @FETCH@
+@OFFER@
 nearic_install() (
     set -eu
     umask 077
@@ -103,6 +104,7 @@ NEARIC_SHELL
         fi
     done
     "$link" --version
+    offer_login "$link"
     printf 'Sign in with %s login\n' "$name"
 )
 

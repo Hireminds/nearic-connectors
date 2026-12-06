@@ -29,7 +29,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("nearic login | connect [--session NAME] [--transfer TOKEN] | status | sessions | ping | continue | cancel | disconnect | logout | mcp | --version\nUse --device ID or --request-id ID for an operation. Append --json for a single noninteractive step.")
+		fmt.Println("nearic login | account | connect [--session NAME] [--transfer TOKEN] | status | sessions | ping | continue | cancel | disconnect | logout | mcp | --version\nUse --device ID or --request-id ID for an operation. Append --json for a single noninteractive step.")
 		return nil
 	}
 	if args[0] == "--version" {
@@ -59,6 +59,11 @@ func run(ctx context.Context, args []string) error {
 	}
 	var q core.RuntimeRequest
 	switch args[0] {
+	case "account":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: nearic account")
+		}
+		return json.NewEncoder(os.Stdout).Encode(runtime.Handle(ctx, core.RuntimeRequest{Action: "account"}))
 	case "login":
 		if len(args) != 1 {
 			return fmt.Errorf("usage: nearic login")
@@ -109,7 +114,7 @@ func login(ctx context.Context, r *core.Runtime) error {
 		result := r.Login(ctx)
 		switch result["outcome"] {
 		case "authorized":
-			fmt.Println("Nearic connected.")
+			fmt.Println("Signed in to Nearic.")
 			return nil
 		case "authorization_pending":
 			if !shown {
@@ -124,6 +129,9 @@ func login(ctx context.Context, r *core.Runtime) error {
 		case "check_owner_access":
 			return fmt.Errorf("%s", result["message"])
 		default:
+			if result["outcome"] == "installation_unavailable" {
+				return fmt.Errorf("Nearic login (%s): %s", result["stage"], result["message"])
+			}
 			return fmt.Errorf("Nearic login: %s", result["outcome"])
 		}
 	}

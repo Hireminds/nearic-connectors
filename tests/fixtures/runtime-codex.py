@@ -20,7 +20,7 @@ from runtime_service import fixture
 host = importlib.import_module("desktop-app-server")
 SERVER = "nearic_runtime"
 TOOLS = {"nearic_use", "nearic_continue", "nearic_cancel", "nearic_status",
-         "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"}
+         "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout", "nearic_login", "nearic_account"}
 
 
 def call(server, thread, tool, expected, **arguments):

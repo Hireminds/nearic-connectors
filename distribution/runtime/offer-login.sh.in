@@ -1,0 +1,11 @@
+# Installers may read their own source from stdin. Only ask on a controlling
+# terminal and leave unattended installs and explicit opt-outs alone.
+offer_login() {
+    [ -t 1 ] && [ -t 2 ] && [ -z "${CI:-}" ] && [ "${NEARIC_NO_PROMPT:-}" != 1 ] || return 0
+    ( : </dev/tty ) 2>/dev/null || return 0
+    printf 'Войти в Nearic сейчас? [Y/n] ' >&2
+    IFS= read -r answer </dev/tty || return 0
+    case "$answer" in
+        ''|y|Y|yes|да|Да) "$@" login </dev/tty || printf '%s\n' 'Установка завершена. Вход можно продолжить позже.' >&2 ;;
+    esac
+}

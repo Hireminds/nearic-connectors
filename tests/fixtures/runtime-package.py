@@ -57,7 +57,13 @@ def verify_catalog(assets, root, release):
         for file in source.rglob("*"):
             if file.is_file():
                 assert file.read_bytes() == (directory / file.relative_to(source)).read_bytes()
+    with zipfile.ZipFile(assets / "nearic-claude.zip") as archive:
+        assert archive.read(".claude-plugin/plugin.json")
+        assert b"login --json" in archive.read("skills/setup/SKILL.md")
+        assert archive.getinfo("bin/nearic").external_attr >> 16 & 0o111
     with zipfile.ZipFile(assets / "nearic-codex.zip") as archive:
+        manifest = json.loads(archive.read(".codex-plugin/plugin.json"))
+        assert b"nearic_login" in archive.read(manifest["onboardingSkill"].removeprefix("./"))
         for file in plugins[0][0].rglob("*"):
             if file.is_file():
                 assert archive.read(file.relative_to(plugins[0][0]).as_posix()) == file.read_bytes()

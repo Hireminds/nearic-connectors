@@ -31,6 +31,8 @@ func TestRuntimeUsesOnlyHostConversationAndChannelOperations(t *testing.T) {
 		{sessionStatus, meta, "{}", "status", "", "", "status"},
 		{listSessions, meta, "{}", "sessions", "", "", "sessions"},
 		{disconnect, meta, "{}", "disconnect", "", "", "disconnected"},
+		{"nearic_login", meta, "{}", "login", "", "", "authorized"},
+		{"nearic_account", meta, "{}", "account", "", "", "account"},
 		{logout, meta, "{}", "logout", "", "", "logged_out"},
 		{logout, "{}", "{}", "", "", "", "context_unverified"},
 		{use, "{}", `{"session":"design"}`, "", "", "", "context_unverified"},

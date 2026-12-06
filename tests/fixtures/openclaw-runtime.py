@@ -19,7 +19,7 @@ def exercise(root, service):
     assert manifest["id"] == "nearic"
     assert set(manifest["contracts"]["tools"]) == {
         "nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
-        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout",
+        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout", "nearic_login", "nearic_account",
     }
     assert (root / "package/skills/nearic/SKILL.md").is_file()
     # Supply just the public session reader normally resolved by the Gateway

@@ -76,11 +76,11 @@ CREATE INDEX IF NOT EXISTS runtime_route ON runtime_actions(route);
 func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) RuntimeResult {
 	dir, err := privateRouteDirectory()
 	if err != nil {
-		return outcome("installation_unavailable")
+		return RuntimeResult{"outcome": "installation_unavailable", "stage": "directory", "message": "Проверьте доступ приложения к личной папке Nearic и права владельца."}
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return outcome("installation_unavailable")
+		return RuntimeResult{"outcome": "installation_unavailable", "stage": "lock", "message": "Проверьте права на файл блокировки Nearic."}
 	}
 	defer lock.Close()
 	for {
@@ -94,12 +94,12 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	}
 	db, err := OpenRoutes(ctx)
 	if err != nil {
-		return outcome("installation_unavailable")
+		return RuntimeResult{"outcome": "installation_unavailable", "stage": "database", "message": "Проверьте доступ к базе Nearic и свободное место. Сохраните базу для диагностики."}
 	}
 	defer db.Close()
 	s := runtimeSession{Runtime: r, db: db}
 	if err = s.load(ctx); err != nil {
-		return outcome("installation_unavailable")
+		return RuntimeResult{"outcome": "installation_unavailable", "stage": "profile", "message": "Не удалось прочитать профиль Nearic. Сохраните его для диагностики."}
 	}
 	if req.Platform == "terminal" && !s.registerShell(req.Conversation, req.ShellPID) {
 		return outcome("context_unverified")
@@ -107,7 +107,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	if req.Action == "logout" {
 		result, err := s.clearAccess("logged_out")
 		if err != nil {
-			return outcome("installation_unavailable")
+			return RuntimeResult{"outcome": "installation_unavailable", "stage": "logout", "message": "Не удалось сохранить выход. Проверьте доступ на запись."}
 		}
 		return result
 	}
@@ -117,7 +117,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 			reason = "check_owner_access"
 		}
 		if _, err = s.clearAccess(reason); err != nil {
-			return outcome("installation_unavailable")
+			return RuntimeResult{"outcome": "installation_unavailable", "stage": "expiry", "message": "Не удалось обновить профиль. Проверьте доступ на запись."}
 		}
 		if pending.ExchangeUncertain {
 			return s.ownerNotice()
@@ -131,7 +131,9 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 		return s.ownerNotice()
 	}
 	var result RuntimeResult
-	if login {
+	if req.Action == "account" {
+		result, err = s.account(ctx)
+	} else if login || req.Action == "login" {
 		// Explicit login must discover revocation even while the cached token is young.
 		s.p.Expires = time.Time{}
 		result, err = s.authorize(ctx)
@@ -150,7 +152,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 func (r *Runtime) Login(ctx context.Context) RuntimeResult { return r.run(ctx, RuntimeRequest{}, true) }
 
 func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
-	if (q.Action == "sessions" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
+	if (q.Action == "sessions" || q.Action == "logout" || q.Action == "account" || q.Action == "login") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
 		if q.Session != "" || q.Transfer != "" || q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
 		}
@@ -171,7 +173,7 @@ func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 		return outcome("invalid_request")
 	}
 	switch q.Action {
-	case "status", "sessions", "disconnect", "logout":
+	case "status", "sessions", "disconnect", "logout", "login", "account":
 		if q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
 		}
