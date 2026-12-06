@@ -74,10 +74,10 @@ nearic_install() (
         *) echo 'Поддерживаются macOS и Linux на ARM64 и x86-64.' >&2; exit 1 ;;
     esac
     case "$target" in
-        linux-amd64) expected=e5fc2feea0406ec9535bc88f7810e9ed242d816f1bc6e00e2db93f5a66b65f51 ;;
-        linux-arm64) expected=d9eda8256f4f4e3a82b9e5626ca6955d8666dbe6017d7b384858631116c6f369 ;;
-        darwin-amd64) expected=f8c219bfe12b184a420dbb7ee5308964a40c1ffe378b77d8945ec18d621b96f1 ;;
-        darwin-arm64) expected=1b3b1162d7b5a4616d50aefd2d67d8567ddcfebb6ea569da461e971a8ac65422 ;;
+        linux-amd64) expected=07f027db60ca6c00449c6c0d3b6bd7fa1fbebe8305ef107e6362fd45237937d1 ;;
+        linux-arm64) expected=f45b48b1844c9a2e5137acb7630a824ec1cdd7b4bbb7b14cb4284d0e4df8b3de ;;
+        darwin-amd64) expected=fc82e04a0315a5512401061fdde85bf3de48ed2c8d1cd88576bc0526c9eccfca ;;
+        darwin-arm64) expected=aa64c372133a4b84823fa71603ff094207669bb84026b1f53da4df578ef2e9ff ;;
     esac
     base="$HOME/.local/share/nearic/runtime"
     mkdir -p "$bin" "$base"
@@ -89,7 +89,7 @@ nearic_install() (
     trap 'rm -rf "$stage"; if [ -n "$pending" ]; then rm -rf "$pending"; fi' EXIT
     directory="$pending"
     binary="$directory/nearic"
-    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.0-preview.gaaaebec0b89d/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
+    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.1-preview.g526295cc6d17/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
     if ! uv=$(command -v uv); then
         fetch "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$uv_target.tar.gz" "$stage/uv.tar.gz" "$uv_sha"
         tar -xzf "$stage/uv.tar.gz" -C "$stage" "uv-$uv_target/uv"
@@ -141,7 +141,7 @@ NEARIC_SHELL
             printf '%s\n' "$line" >> "$file"
         fi
     done
-    if "$binary" doctor >/dev/null; then
+    if "$binary" doctor --repair-permissions >/dev/null; then
         echo 'Nearic установлен. В новом терминале выполните nearic connect или nearic operator login.'
     else
         echo 'Nearic установлен. Для входа владельца проверьте профиль командой nearic doctor. Операторский вход доступен через nearic operator login.'
