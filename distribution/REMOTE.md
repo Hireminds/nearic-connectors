@@ -14,10 +14,10 @@
 
 Поддержка требует проверки входа и разных назначений в двух разговорах. Успешный вход сам по себе подтверждает только доступ к аккаунту.
 
-- **ChatGPT.** При [импорте из GitHub](https://learn.chatgpt.com/docs/enterprise/plugin-management) проверьте доступность в вебе. Метка Desktop only ограничивает запуск. Для проверки самого сервера OpenAI предлагает [подключение по URL](https://developers.openai.com/plugins/deploy/connect-chatgpt) с OAuth.
-- **Claude.** [Облачный коннектор](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp) поддерживает автоматическую регистрацию OAuth (DCR). Подключение по URL не устанавливает обработчик Claude Code. Адресация в Chat и Cowork не подтверждена. В облачном Code отдельно проверьте выполнение хука и вход.
+- **ChatGPT.** В разделе **Плагины → Добавить → Загрузить архив плагина** выберите [nearic-openai.zip](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.0-preview.geba9638374e8/nearic-openai.zip) целиком. Проверьте импорт, предложение войти и доступ в вебе. При [импорте из GitHub](https://learn.chatgpt.com/docs/enterprise/plugin-management) проверьте доступность в вебе. Метка Desktop only ограничивает запуск. Для проверки самого сервера OpenAI предлагает [подключение по URL](https://developers.openai.com/plugins/deploy/connect-chatgpt) с OAuth.
+- **Claude.** В **Customize → Plugins** установите Nearic из того же каталога. Проверьте, предлагает ли плагин подключение. [Claude запускает хуки в Cowork и Code](https://support.claude.com/en/articles/13837440-use-plugins-in-claude). В Chat хуки отключены. [Облачный коннектор](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp) поддерживает автоматическую регистрацию OAuth (DCR). Подключение по URL не устанавливает обработчик Claude Code. Адресация в Chat и Cowork не подтверждена. В облачном Code отдельно проверьте выполнение хука и вход.
 
-Адрес сервиса для проверки — `https://nearic.ru/connector/mcp`. При `context_unverified` клиенту не удалось передать пригодный адрес. Подставлять ID вручную нельзя.
+Для отдельной проверки OAuth адрес сервиса — `https://nearic.ru/connector/mcp`. При `context_unverified` клиенту не удалось передать пригодный адрес. Подставлять ID вручную нельзя.
 
 ## Что проверяют отдельно
 
