@@ -39,7 +39,7 @@ On `installation_unavailable`, explain that the local profile could not be acces
 
 ## Host and recovery
 
-Use CLI commands only on the execution host with an isolated context shared by this conversation's calls. In Claude Code use the supplied launcher. If the operator package owns the command name, use `nearic-runtime`. Check CLI help if unclear. Older signed shell installations use `nearic init` to connect and may lack session management. If the CLI is missing, offer installation on the execution host.
+Use CLI commands only on the execution host with an isolated context shared by this conversation's calls. In Claude Code use the supplied launcher. Use `nearic` with `--json` for owner actions. Operator credentials are separate and never needed for a conversation. If the CLI is missing, offer installation on the execution host.
 
 - Codex and Claude supply the native address. OpenClaw requires its Gateway tools in an authorized private conversation. Never substitute a shell address for missing, conflicting or restricted native context.
 - Other hosts can supply both `NEARIC_CONTEXT_PROFILE` and a distinct `NEARIC_CONTEXT_ID` automatically on every invocation. With a stable host address and retained profile, resume in the same conversation. Never invent or copy a host address, infer it from a project or use chat memory or files to store the route.

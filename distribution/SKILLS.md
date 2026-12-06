@@ -5,7 +5,7 @@
 ## Установите скилл
 
 1. [Установите Nearic CLI](CLI.md#quick-start) на машине, где работает агент.
-2. Скачайте [SKILL.md](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.5-preview.g8c44a4bd3094/SKILL.md) и сохраните файл относительно корня проекта.
+2. Скачайте [SKILL.md](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.0-preview.gaaaebec0b89d/SKILL.md) и сохраните файл относительно корня проекта.
 
 | Агент | Путь |
 | --- | --- |

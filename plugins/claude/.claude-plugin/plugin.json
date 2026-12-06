@@ -1,6 +1,6 @@
 {
   "name": "nearic",
-  "version": "0.3.5-preview.g8c44a4bd3094",
+  "version": "0.4.0-preview.gaaaebec0b89d",
   "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
   "author": {
     "name": "Nearic"

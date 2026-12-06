@@ -1,62 +1,6 @@
-# Source this release asset in Bash or Zsh to update the current PATH.
+#!/bin/sh
+# Source in Bash or Zsh for immediate activation, or open a new terminal after sh.
 if ZDOTDIR="${ZDOTDIR:-$HOME}" sh -s -- "${1:-install}" <<'NEARIC_INSTALL'
-# Both the plugin launcher and standalone installer pin the release bytes.
-nearic_binary() (
-    set -eu
-    umask 077
-    case "$(uname -s)" in
-        Linux) os=linux ;;
-        Darwin) os=darwin ;;
-        *) echo 'Nearic requires Linux or macOS.' >&2; exit 1 ;;
-    esac
-    case "$(uname -m)" in
-        x86_64|amd64) arch=amd64 ;;
-        aarch64|arm64) arch=arm64 ;;
-        *) echo 'Nearic requires x86-64 or ARM64.' >&2; exit 1 ;;
-    esac
-    target="$os-$arch"
-    case "$target" in
-        linux-amd64) expected=d29189fe7f45c272ae34b42c33ce222b3de188e4d219213ea0cb67180b622508 ;;
-        linux-arm64) expected=1637058e7a3de16668240ab1901fff8ad920254578673622ca3ac8fdf34dd0ba ;;
-        darwin-amd64) expected=2af7d621e941e6f1d0fc3b9df6eeb1061db6db3dad3580cc3056f5db2f5658f0 ;;
-        darwin-arm64) expected=f4f415d9e70ea9d1b4ee328df9f30bbc447778416bb9570a45ebe0be67154231 ;;
-    esac
-    verified() {
-        [ -f "$1" ] && [ -x "$1" ] || return 1
-        if command -v sha256sum >/dev/null 2>&1; then
-            result=$(sha256sum < "$1") || return 1
-        else
-            result=$(shasum -a 256 < "$1") || return 1
-        fi
-        [ "${result%% *}" = "$expected" ]
-    }
-
-    if [ "$1" = plugin ]; then
-        for name in nearic nearic-runtime; do
-            installed=$(command -v "$name" || true)
-            case "$installed" in
-                /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
-            esac
-        done
-    fi
-    directory="$HOME/.local/share/nearic/runtime/$expected"
-    binary="$directory/nearic"
-    if ! verified "$binary"; then
-        mkdir -p "$directory"
-        temporary=$(mktemp "$directory/.download.XXXXXXXX")
-        trap 'rm -f "$temporary"' EXIT
-        trap 'exit 1' HUP INT TERM
-        curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.5-preview.g8c44a4bd3094/nearic-'"$target"
-        chmod 700 "$temporary"
-        if ! verified "$temporary"; then
-            echo 'Nearic download failed SHA-256 verification.' >&2
-            exit 1
-        fi
-        mv -f "$temporary" "$binary"
-    fi
-    printf '%s\n' "$binary"
-)
 
 nearic_install() (
     set -eu
@@ -86,15 +30,6 @@ nearic_install() (
             *) return 1 ;;
         esac
     }
-    available() {
-        current=$(command -v "$1" || true)
-        if [ -n "$current" ] && [ "$current" != "$bin/$1" ]; then
-            return 1
-        fi
-        if [ -e "$bin/$1" ] || [ -L "$bin/$1" ]; then
-            owned "$bin/$1"
-        fi
-    }
     case "$1" in
         install) ;;
         --uninstall)
@@ -109,22 +44,69 @@ nearic_install() (
             ;;
         *) echo 'Expected install or --uninstall.' >&2; exit 2 ;;
     esac
-    if available nearic && ! owned "$bin/nearic-runtime"; then
-        name=nearic
-    elif available nearic-runtime; then
-        name=nearic-runtime
-    else
-        echo 'Both nearic and nearic-runtime are in use. Free one name before installing.' >&2
+    fetch() {
+        curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --output "$2" "$1"
+        if command -v sha256sum >/dev/null 2>&1; then
+            sum=$(sha256sum < "$2")
+        else
+            sum=$(shasum -a 256 < "$2")
+        fi
+        [ "${sum%% *}" = "$3" ] || { echo 'Ошибка контрольной суммы загрузки Nearic.' >&2; exit 1; }
+    }
+    previous_operator() {
+        old=$(readlink "$1" || true)
+        case "$old" in /*/nearic/bin/nearic) ;; *) return 1 ;; esac
+        [ -f "${old%/bin/nearic}/uv-receipt.toml" ] &&
+            grep -Fq 'from nearic_cli.cli import main' "$old"
+    }
+    link="$bin/nearic"
+    current=$(command -v nearic || true)
+    if { [ -n "$current" ] && [ "$current" != "$link" ]; } ||
+       { { [ -e "$link" ] || [ -L "$link" ]; } && ! owned "$link" && ! previous_operator "$link"; }; then
+        echo "Имя nearic занято другой программой (${current:-$link}). Освободите его и повторите установку." >&2
         exit 1
     fi
-    link="$bin/$name"
-    binary=$(nearic_binary install)
-    mkdir -p "$bin"
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) target=darwin-arm64; uv_target=aarch64-apple-darwin; uv_sha=5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca ;;
+        Darwin-x86_64) target=darwin-amd64; uv_target=x86_64-apple-darwin; uv_sha=617a3211261b0fc739562f0071aa34e9739797c510208ede8e2977c30903d041 ;;
+        Linux-aarch64|Linux-arm64) target=linux-arm64; uv_target=aarch64-unknown-linux-gnu; uv_sha=0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d ;;
+        Linux-x86_64) target=linux-amd64; uv_target=x86_64-unknown-linux-gnu; uv_sha=a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5 ;;
+        *) echo 'Поддерживаются macOS и Linux на ARM64 и x86-64.' >&2; exit 1 ;;
+    esac
+    case "$target" in
+        linux-amd64) expected=e5fc2feea0406ec9535bc88f7810e9ed242d816f1bc6e00e2db93f5a66b65f51 ;;
+        linux-arm64) expected=d9eda8256f4f4e3a82b9e5626ca6955d8666dbe6017d7b384858631116c6f369 ;;
+        darwin-amd64) expected=f8c219bfe12b184a420dbb7ee5308964a40c1ffe378b77d8945ec18d621b96f1 ;;
+        darwin-arm64) expected=1b3b1162d7b5a4616d50aefd2d67d8567ddcfebb6ea569da461e971a8ac65422 ;;
+    esac
+    base="$HOME/.local/share/nearic/runtime"
+    mkdir -p "$bin" "$base"
     stage=$(mktemp -d "$bin/.nearic.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
+    # Build privately. A failed download or dependency install leaves the old CLI usable.
+    pending=$(mktemp -d "$base/cli.XXXXXXXX")
+    trap 'rm -rf "$stage"; if [ -n "$pending" ]; then rm -rf "$pending"; fi' EXIT
+    directory="$pending"
+    binary="$directory/nearic"
+    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.0-preview.gaaaebec0b89d/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
+    if ! uv=$(command -v uv); then
+        fetch "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$uv_target.tar.gz" "$stage/uv.tar.gz" "$uv_sha"
+        tar -xzf "$stage/uv.tar.gz" -C "$stage" "uv-$uv_target/uv"
+        uv="$stage/uv-$uv_target/uv"
+    fi
+    tar -xzf "$stage/cli.tar.gz" -C "$directory" --strip-components=1
+    "$uv" venv --quiet --python 3.12 "$directory/usb"
+    python="$directory/usb/bin/python"
+    "$uv" pip install --quiet --python "$python" -r "$directory/nearic_cli/station/scripts/station-requirements.txt" "truststore==0.10.5; sys_platform == 'darwin'"
+    site=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    ln -sfn "$directory/nearic_cli" "$site/nearic_cli"
+    "$binary" operator login --help >/dev/null
+    "$binary" --version
     ln -s "$binary" "$stage/nearic"
+    pending=
     mv -f "$stage/nearic" "$link"
+    if owned "$bin/nearic-runtime"; then rm "$bin/nearic-runtime"; fi
 
     # The PID tracks liveness only. A fresh interactive shell replaces any
     # inherited UUID, while re-sourcing a profile or updating keeps its own.
@@ -159,14 +141,19 @@ NEARIC_SHELL
             printf '%s\n' "$line" >> "$file"
         fi
     done
-    "$link" --version
-    printf 'Sign in with %s login\n' "$name"
+    if "$binary" doctor >/dev/null; then
+        echo 'Nearic установлен. В новом терминале выполните nearic connect или nearic operator login.'
+    else
+        echo 'Nearic установлен. Для входа владельца проверьте профиль командой nearic doctor. Операторский вход доступен через nearic operator login.'
+    fi
 )
 
 nearic_install "$1"
 NEARIC_INSTALL
 then
-    if [ "${1:-install}" = install ]; then
+    if [ -z "${BASH_VERSION:-}${ZSH_VERSION:-}" ]; then
+        :
+    elif [ "${1:-install}" = install ]; then
         _nearic_install_now=i
         . "$HOME/.local/share/nearic/shell.sh"
         unset _nearic_install_now

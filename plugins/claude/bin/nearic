@@ -16,10 +16,10 @@ nearic_binary() (
     esac
     target="$os-$arch"
     case "$target" in
-        linux-amd64) expected=d29189fe7f45c272ae34b42c33ce222b3de188e4d219213ea0cb67180b622508 ;;
-        linux-arm64) expected=1637058e7a3de16668240ab1901fff8ad920254578673622ca3ac8fdf34dd0ba ;;
-        darwin-amd64) expected=2af7d621e941e6f1d0fc3b9df6eeb1061db6db3dad3580cc3056f5db2f5658f0 ;;
-        darwin-arm64) expected=f4f415d9e70ea9d1b4ee328df9f30bbc447778416bb9570a45ebe0be67154231 ;;
+        linux-amd64) expected=343f8651937f07ea093ff1db57df611ae96513749c521d84909d297944b38222 ;;
+        linux-arm64) expected=ef457ec35ed3473e7106dc889077708e9753f5fbfe6e7a29cb02184dfe028806 ;;
+        darwin-amd64) expected=62665284fecf279ba4d78afbbb99f4925fe67c5abbfa6d15350de84545bd1c87 ;;
+        darwin-arm64) expected=2e5cb4f743c199940258af3e88006103ba6b1ab3b4e293c4bac59bcc0a470ae7 ;;
     esac
     verified() {
         [ -f "$1" ] && [ -x "$1" ] || return 1
@@ -31,14 +31,10 @@ nearic_binary() (
         [ "${result%% *}" = "$expected" ]
     }
 
-    if [ "$1" = plugin ]; then
-        for name in nearic nearic-runtime; do
-            installed=$(command -v "$name" || true)
-            case "$installed" in
-                /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
-            esac
-        done
-    fi
+    installed=$(command -v nearic || true)
+    case "$installed" in
+        /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
+    esac
     directory="$HOME/.local/share/nearic/runtime/$expected"
     binary="$directory/nearic"
     if ! verified "$binary"; then
@@ -47,7 +43,7 @@ nearic_binary() (
         trap 'rm -f "$temporary"' EXIT
         trap 'exit 1' HUP INT TERM
         curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.5-preview.g8c44a4bd3094/nearic-'"$target"
+            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.4.0-preview.gaaaebec0b89d/nearic-'"$target"
         chmod 700 "$temporary"
         if ! verified "$temporary"; then
             echo 'Nearic download failed SHA-256 verification.' >&2

@@ -5,7 +5,7 @@
 
 # Nearic Connectors
 
-Подключите свою Nearic BOX к разговору в Codex, Claude Code или OpenClaw.
+Управляйте Nearic BOX из терминала или подключите разговор в Codex, Claude Code и OpenClaw. Один пакет `nearic` включает команды владельца и подготовку BOX по USB.
 
 ## Quick Start
 
@@ -27,7 +27,7 @@
 
 [Подготовить BOX по USB, напечатать этикетку или сбросить устройство](distribution/OPERATOR.md)
 
-[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.3.5-preview.g8c44a4bd3094)
+[Скачать файлы выпуска](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.4.0-preview.gaaaebec0b89d)
 
 ## Разработка
 

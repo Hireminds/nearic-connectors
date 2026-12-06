@@ -1,11 +1,11 @@
 # Подготовка BOX для оператора
 
-Для подготовки новой BOX нужны Mac с macOS 14 или новее, USB-кабель с передачей данных и [служебный токен оператора](https://nearic.ru/settings/tokens).
+Для подготовки новой BOX нужны Mac с macOS 14 или новее либо компьютер с Linux, разблокированное системное хранилище ключей, USB-кабель с передачей данных и [служебный токен оператора](https://nearic.ru/settings/tokens).
 
-1. Установите утилиту.
+1. Если Nearic CLI уже установлен, переходите к шагу 2. Для установки выполните команду в терминале.
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/Hireminds/nearic-connectors/main/install.sh | sh
+   curl -fsSL https://nearic.ru/install.sh | sh
    ```
 
 2. Откройте новый терминал и выполните `nearic operator login`. Вставьте токен по запросу.
