@@ -33,7 +33,7 @@ class Messages(BaseHTTPRequestHandler):
         part = {"type": "text", "text": "done"}
         if use_tool:
             part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": "Bash",
-                    "input": {"command": '"$NEARIC_CLAUDE_BIN" ' + self.server.action}}
+                    "input": {"command": '"$NEARIC_CLAUDE_BIN" ' + self.server.action + " --json"}}
         result = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant",
                   "model": request.get("model", "claude-sonnet-4-6"), "content": [part],
                   "stop_reason": "tool_use" if use_tool else "end_turn", "stop_sequence": None,

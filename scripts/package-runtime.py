@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import zipfile
 
+from package_cli_wheel import fetch_station
 from package_common import GO_VERSION, output, write_archive
 
 
@@ -74,12 +75,30 @@ def stage_plugin(source, directory, client, version, launcher):
             write_json(manifest, data)
 
 
+def build_cli(source, root, destination):
+    bundle = root / "nearic-cli"
+    package = bundle / "nearic_cli"
+    fetch_station(source, package / "station")
+    for name in ("__init__.py", "operator_cli.py", "station_entry.py"):
+        shutil.copyfile(source / "nearic_cli" / name, package / name)
+    shutil.copyfile(source / "LICENSE", bundle / "LICENSE")
+    cases = []
+    for target in TARGETS:
+        shutil.copy2(destination / ("nearic-" + target), bundle / "nearic")
+        archive = destination / f"nearic-cli-{target}.tar.gz"
+        write_archive(archive, bundle)
+        cases.append(f"        {target}) expected={digest(archive)} ;;")
+    return "\n".join(cases)
+
+
 def build_catalog(source, root, destination, revision, version, checksums):
     templates = source / "distribution/runtime"
     cases = "\n".join(f"        {target}) expected={value} ;;" for target, value in checksums.items())
     fetch = (templates / "fetch.sh.in").read_text().replace("@CHECKSUMS@", cases).replace("@VERSION@", version)
     launcher = '#!/bin/sh\nset -eu\n' + fetch + '\nbinary=$(nearic_binary plugin)\nexec "$binary" "$@"\n'
-    installer = (templates / "install.sh.in").read_text().replace("@FETCH@", fetch)
+    packages = build_cli(source, root, destination)
+    installer = (templates / "install.sh.in").read_text().replace("@PACKAGES@", packages).replace("@VERSION@", version)
+    (destination / "install.sh").write_text(installer, encoding="utf-8")
     (destination / "install-runtime.sh").write_text(installer, encoding="utf-8")
 
     catalog = root / "nearic-catalog"
@@ -101,6 +120,7 @@ def build_catalog(source, root, destination, revision, version, checksums):
     write_json(catalog / "VERSION.json", {"revision": revision, "version": version,
                                          "go": GO_VERSION, "binaries": checksums})
     shutil.copyfile(destination / "install-runtime.sh", catalog / "install-runtime.sh")
+    shutil.copyfile(destination / "install.sh", catalog / "install.sh")
     write_archive(destination / "nearic-catalog.tar.gz", catalog)
     write_zip(destination / "nearic-codex.zip", catalog / "plugins/codex")
     write_archive(destination / "nearic-claude.tar.gz", catalog / "plugins/claude")
@@ -123,7 +143,7 @@ def main():
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     revision = output("git", "rev-parse", "--verify", "--end-of-options", args.revision + "^{commit}", cwd=repo)
-    version = args.version or "0.3.5-preview.g" + revision[:12]
+    version = args.version or "0.4.0-preview.g" + revision[:12]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
         parser.error("expected a release version such as 0.2.0 or 0.2.0-rc.1")
     if output("go", "env", "GOVERSION", env=dict(os.environ, GOTOOLCHAIN="local")) != GO_VERSION:

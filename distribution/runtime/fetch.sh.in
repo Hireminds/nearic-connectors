@@ -26,14 +26,10 @@ nearic_binary() (
         [ "${result%% *}" = "$expected" ]
     }
 
-    if [ "$1" = plugin ]; then
-        for name in nearic nearic-runtime; do
-            installed=$(command -v "$name" || true)
-            case "$installed" in
-                /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
-            esac
-        done
-    fi
+    installed=$(command -v nearic || true)
+    case "$installed" in
+        /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
+    esac
     directory="$HOME/.local/share/nearic/runtime/$expected"
     binary="$directory/nearic"
     if ! verified "$binary"; then

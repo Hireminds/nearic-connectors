@@ -308,7 +308,9 @@ jobs:
           path: ${{ runner.temp }}/runtime
 
       - name: Exercise the release outside the checkout
-        run: python3 tests/fixtures/runtime-package.py "$RUNNER_TEMP/runtime"
+        run: |
+          python3 -m pip install 'uv==0.13.9'
+          python3 tests/fixtures/runtime-package.py "$RUNNER_TEMP/runtime"
 
       - name: Check portable session recovery and concurrent transfers
         run: python3 -B tests/fixtures/runtime-sessions.py "$RUNNER_TEMP/runtime"

@@ -164,7 +164,7 @@ def exercise(codex, root, catalog, model, service, use_git):
         binary = root / ("fixture-binary" if use_git else "bin/nearic")
         shell_env = dict(env, CODEX_THREAD_ID=second, NEARIC_ORIGIN=service.origin,
                          NEARIC_CA_FILE=str(service.cert))
-        cli_status = subprocess.check_output([binary, "status"], cwd=root, env=shell_env, timeout=30)
+        cli_status = subprocess.check_output([binary, "status", "--json"], cwd=root, env=shell_env, timeout=30)
         assert json.loads(cli_status) == status
         sessions = call(server, second, "nearic_sessions", "sessions")["sessions"]
         assert [s["session"] for s in sessions if s["active"]] == ["design"]

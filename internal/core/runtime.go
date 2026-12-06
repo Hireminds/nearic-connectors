@@ -76,11 +76,11 @@ CREATE INDEX IF NOT EXISTS runtime_route ON runtime_actions(route);
 func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) RuntimeResult {
 	dir, err := privateRouteDirectory()
 	if err != nil {
-		return outcome("installation_unavailable")
+		return profileFailure("directory", err)
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return outcome("installation_unavailable")
+		return profileFailure("lock", err)
 	}
 	defer lock.Close()
 	for {
@@ -94,12 +94,12 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	}
 	db, err := OpenRoutes(ctx)
 	if err != nil {
-		return outcome("installation_unavailable")
+		return profileFailure("database", err)
 	}
 	defer db.Close()
 	s := runtimeSession{Runtime: r, db: db}
 	if err = s.load(ctx); err != nil {
-		return outcome("installation_unavailable")
+		return profileFailure("load_or_migrate", err)
 	}
 	if req.Platform == "terminal" && !s.registerShell(req.Conversation, req.ShellPID) {
 		return outcome("context_unverified")
@@ -107,7 +107,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 	if req.Action == "logout" {
 		result, err := s.clearAccess("logged_out")
 		if err != nil {
-			return outcome("installation_unavailable")
+			return profileFailure("logout", err)
 		}
 		return result
 	}
@@ -117,7 +117,7 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 			reason = "check_owner_access"
 		}
 		if _, err = s.clearAccess(reason); err != nil {
-			return outcome("installation_unavailable")
+			return profileFailure("expired_authorization", err)
 		}
 		if pending.ExchangeUncertain {
 			return s.ownerNotice()
