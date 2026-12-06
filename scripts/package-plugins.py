@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Build candidates for native marketplaces and portable OpenAI import."""
+
+import argparse
+from pathlib import Path
+import shutil
+import tempfile
+
+from package_common import prepare_release, write_archive, write_checksums, write_json, write_zip
+
+
+URL = "https://nearic.ru/connector/mcp"
+SCOPE = "nearic:sessions"
+SCHEMAS = "https://agent-plugins.org/schemas/1.0.0/"
+DESCRIPTION = "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity."
+
+
+def contents(source, plugin):
+    target = plugin / "skills/nearic"
+    target.mkdir(parents=True)
+    shutil.copyfile(source / "distribution/remote/skills/nearic/SKILL.md", target / "SKILL.md")
+    shutil.copyfile(source / "LICENSE", plugin / "LICENSE")
+
+
+def build(source, root, destination, revision, version):
+    metadata = {"revision": revision, "version": version, "endpoint": URL, "scope": SCOPE}
+    manifest = {"name": "nearic", "version": version, "description": DESCRIPTION}
+    server = {"type": "streamable-http", "url": URL}
+
+    # Codex reads marketplace policy before it starts the plugin. Ask the host
+    # for native OAuth at install when available. Keep the server name stable.
+    catalog = root / "nearic-catalog"
+    plugin = catalog / "plugins/codex"
+    contents(source, plugin)
+    write_json(plugin / ".codex-plugin/plugin.json", {
+        **manifest, "author": {"name": "Nearic"}, "license": "MIT",
+        "homepage": "https://nearic.ru", "skills": "./skills/", "mcpServers": "./.mcp.json",
+    })
+    write_json(plugin / ".mcp.json", {"mcpServers": {"nearic": {**server, "scopes": [SCOPE]}}})
+    write_json(catalog / ".agents/plugins/marketplace.json", {
+        "name": "nearic", "plugins": [{
+            "name": "nearic", "source": {"source": "local", "path": "./plugins/codex"},
+            "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+            "category": "Productivity",
+        }],
+    })
+    write_json(catalog / "VERSION.json", metadata)
+    write_archive(destination / "nearic-catalog.tar.gz", catalog)
+
+    # The Agent Plugins importer uses root manifests and OpenAI extensions.
+    portable = root / "openai"
+    contents(source, portable)
+    write_json(portable / "plugin.json", {"$schema": SCHEMAS + "plugin.schema.json", **manifest})
+    auth = {"type": "oauth", "client": {"mode": "dcr"}, "baseScopes": [SCOPE]}
+    write_json(portable / "mcp.json", {
+        "$schema": SCHEMAS + "mcp.schema.json",
+        "mcpServers": {"nearic": {**server, "extensions": {"com.openai": {"auth": auth}}}},
+    })
+    write_zip(destination / "nearic-openai.zip", portable)
+    write_checksums(destination, metadata)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="nearic-plugins-") as temporary:
+        root = Path(temporary)
+        parser = argparse.ArgumentParser(description=__doc__)
+        _, revision, version, source, destination = prepare_release(parser, root)
+        build(source, root, destination, revision, version)
+
+
+if __name__ == "__main__":
+    main()
