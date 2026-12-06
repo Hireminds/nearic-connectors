@@ -19,13 +19,13 @@ install_nearic() {
     trap 'exit 1' HUP INT TERM
     archive="$work/nearic-openclaw.tgz"
     curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-        --output "$archive" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.4-preview.gb7c131d90705/nearic-openclaw.tgz'
+        --output "$archive" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.3.5-preview.g8c44a4bd3094/nearic-openclaw.tgz'
     if command -v sha256sum >/dev/null 2>&1; then
         digest=$(sha256sum < "$archive")
     else
         digest=$(shasum -a 256 < "$archive")
     fi
-    if [ "${digest%% *}" != '3b37b90277167d97f1f802c18f2717220c1864a89bbf5d4914ba735af4a35f09' ]; then
+    if [ "${digest%% *}" != 'f64b77f73ef8ddcbddb5a0b62d7eadaae42985ff8961dbb2f3a300a1320f1e23' ]; then
         echo 'Nearic archive failed SHA-256 verification.' >&2
         exit 1
     fi
