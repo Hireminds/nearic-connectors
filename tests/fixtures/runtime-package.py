@@ -26,6 +26,14 @@ def extract(assets, root, name):
         archive.extractall(root, filter="data")
 
 
+def plugin_launcher(plugin):
+    if plugin.name == "claude":
+        # Claude Code loads bin/, but Desktop rejects the entire plugin at sync.
+        assert not (plugin / "bin").exists(), "Claude Desktop rejects top-level bin/"
+        return plugin / "scripts/nearic"
+    return plugin / "bin/nearic"
+
+
 def verify_catalog(assets, root, release):
     extract(assets, root, "nearic-catalog.tar.gz")
     catalog = root / "nearic-catalog"
@@ -47,12 +55,13 @@ def verify_catalog(assets, root, release):
     for plugin, manifest in plugins:
         assert json.loads((plugin / manifest).read_text())["version"] == release["version"]
         assert (plugin / "skills/nearic/SKILL.md").read_bytes() == skill
-        assert os.access(plugin / "bin/nearic", os.X_OK)
+        assert os.access(plugin_launcher(plugin), os.X_OK)
     assert (catalog / "skills/nearic/SKILL.md").read_bytes() == skill
     extract(assets, root, "nearic-skill.tar.gz")
     assert (root / "nearic/SKILL.md").read_bytes() == skill
     extract(assets, root, "nearic-openclaw.tgz")
     extract(assets, root, "nearic-claude.tar.gz")
+    assert os.access(plugin_launcher(root / "claude"), os.X_OK)
     for directory, source in ((root / "package", plugins[2][0]), (root / "claude", plugins[1][0])):
         for file in source.rglob("*"):
             if file.is_file():
@@ -227,7 +236,7 @@ cp "$PAYLOAD" "$2"
     shutil.copyfile(binary, tools / "nearic")
     (tools / "nearic").chmod(0o755)
     for client in ("codex", "claude", "openclaw"):
-        command = catalog / "plugins" / client / "bin/nearic"
+        command = plugin_launcher(catalog / "plugins" / client)
         assert run(command, "--version", PAYLOAD=str(bad)) == version
     assert (home / "downloads").read_text().splitlines() == ["fetch", "fetch"]
     print(shell, target, version, "verified install, update, removal, reuse, foreign command and tamper rejection")
