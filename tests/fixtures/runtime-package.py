@@ -79,17 +79,22 @@ def verify_install(assets, root, release, catalog, shell, operator):
     proxy.write_text("""#!/bin/sh
 set -eu
 while [ "$1" != --output ]; do shift; done
+if [ "$3" = "$CLI_URL" ]; then cp "$CLI_ARCHIVE" "$2"; exit; fi
 test "$3" = "$EXPECTED_URL"
 printf 'fetch\\n' >> "$HOME/downloads"
 cp "$PAYLOAD" "$2"
 """)
     proxy.chmod(0o755)
-    env = {"HOME": str(home), "PATH": str(tools) + ":/usr/bin:/bin", "SHELL": shell,
+    (tools / "uv").symlink_to(shutil.which("uv"))
+    (tools / "python3.12").symlink_to(shutil.which("python3.12"))
+    archive = "nearic-cli-" + target + ".tar.gz"
+    env = {"CLI_URL": url.rsplit("/", 1)[0] + "/" + archive, "CLI_ARCHIVE": str(assets / archive),
+           "UV_CACHE_DIR": str(root / "uv-cache"), "HOME": str(home), "PATH": str(tools) + ":/usr/bin:/bin", "SHELL": shell,
            "EXPECTED_URL": url, "PAYLOAD": str(binary), "INSTALLER": str(catalog / "install-runtime.sh")}
 
     def run(*command, fail=False, **extra):
         result = subprocess.run(command, cwd=root, env={**env, **extra}, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         assert bool(result.returncode) == fail, (command, result.stdout, result.stderr)
         return result.stdout.strip()
 
@@ -110,6 +115,8 @@ cp "$PAYLOAD" "$2"
     startup = home / (".zshrc" if shell.endswith("zsh") else ".bashrc")
     startup.write_text("# user settings\n")
     install = 'source "$INSTALLER" install && test -n "$NEARIC_SHELL_ID" && cd "$HOME" && nearic --version'
+    run(shell, "-c", install, fail=True, CLI_ARCHIVE=str(bad))
+    assert not (home / ".local/bin/nearic").exists()
     assert run(shell, "-c", install).splitlines()[-1] == version
     link = home / ".local/bin/nearic"
     assert digest(link) == digest(binary)
@@ -141,61 +148,66 @@ cp "$PAYLOAD" "$2"
     assert run(launcher, "--version") == version
     assert run(shell, "-c", install).splitlines()[-1] == version
     link.unlink()
-    if operator:
-        link.symlink_to(operator)
-    else:
-        link.write_text("another distribution")
-    original = digest(link)
+    link.write_text("another distribution")
+    run(shell, "-c", install, fail=True)
+    assert link.read_text() == "another distribution"
+    link.unlink()
     alternate = link.with_name("nearic-runtime")
-    install_alternate = 'source "$INSTALLER" install && nearic-runtime --version'
-    output = run(shell, "-c", install_alternate)
-    assert "nearic-runtime login" in output and output.splitlines()[-1] == version
-    assert digest(link) == original
-    assert run(shell, "-c", install_alternate).splitlines()[-1] == version
-    installed_path = str(link.parent) + ":" + env["PATH"]
+    alternate.symlink_to(old / "nearic")
     if operator:
-        run("nearic", "operator", "login", "--help", PATH=installed_path)
+        link.symlink_to(operator.resolve())
+    else:
+        link.symlink_to(old / "nearic")
+    assert run(shell, "-c", install).splitlines()[-1] == version
+    assert digest(link) == digest(binary) and not alternate.exists()
+    installed_path = str(link.parent) + ":" + env["PATH"]
+    for action in ("login", "prepare", "label", "reset"):
+        run("nearic", "operator", action, "--help", PATH=installed_path)
     with fixture(home) as service:
         service.approved = True
         settings = {"PATH": installed_path, "NEARIC_ORIGIN": service.origin,
                     "NEARIC_CA_FILE": str(service.cert)}
-        login = run("nearic-runtime", "login", **settings)
+        login = run("nearic", "login", **settings)
         assert service.origin + "/oauth/device" in login and "private-fixture-device-code" not in login
-        run("nearic-runtime", "login", **settings)
-        denial = json.loads(run("nearic-runtime", "connect", **settings))
+        run("nearic", "login", **settings)
+        denial = json.loads(run("nearic", "connect", "--json", **settings))
         assert denial["outcome"] == "context_unverified" and "NEARIC_CONTEXT_ID" in denial["message"]
         assert service.starts == service.exchanges == service.refreshes == 1 and not service.channels and not service.pings
 
         # Each command starts a new process. Nested shells inherit the parent
         # environment, yet must get distinct contexts, even in the same cwd.
         responses = run(shell, "-ic", """
-            nearic-runtime connect --session design
-            "$SHELL" -ic 'nearic-runtime connect --session docs
-                nearic-runtime connect --session design
-                nearic-runtime status'
+            nearic connect --session design --json
+            "$SHELL" -ic 'nearic connect --session docs --json
+                nearic connect --session design --json
+                nearic status --json'
             cd "$HOME"
-            nearic-runtime status
+            nearic status --json
         """, **settings)
         first, second, conflict, inner, outer = map(json.loads, responses.splitlines())
         assert first["channelId"] != second["channelId"]
         assert conflict["outcome"] == "transfer_required"
         assert inner["session"] == "docs" and outer["session"] == "design"
-        resumed = json.loads(run(shell, "-ic", "nearic-runtime connect --session design", **settings))
+        resumed = json.loads(run(shell, "-ic", "nearic connect --session design --json", **settings))
         assert resumed["channelId"] == first["channelId"]
+        assert "Fixture BOX" in run(shell, "-ic", "nearic connect --session design && nearic status", **settings)
         assert service.starts == 1 and not service.pings
         portable = dict(settings, NEARIC_CONTEXT_PROFILE="example", NEARIC_CONTEXT_ID="thread-a")
-        connected = json.loads(run("nearic-runtime", "connect", "--session", "design", **portable))
+        connected = json.loads(run("nearic", "connect", "--session", "design", "--json", **portable))
         assert connected["channelId"] not in (first["channelId"], second["channelId"])
-        assert json.loads(run("nearic-runtime", "status", **portable))["session"] == "design"
-        assert json.loads(run("nearic-runtime", "disconnect", **portable))["outcome"] == "disconnected"
+        assert json.loads(run("nearic", "status", "--json", **portable))["session"] == "design"
+        assert json.loads(run("nearic", "disconnect", "--json", **portable))["outcome"] == "disconnected"
+        # The plugin shares the owner grant while resolving its own conversation.
+        request = {"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                   "params":{"name":"nearic_session_status","arguments":{},
+                             "_meta":{"threadId":"00000000-0000-4000-8000-000000000001"}}}
+        reply = subprocess.run([launcher, "mcp"], input=json.dumps(request)+"\n", text=True,
+                               env={**env, **settings}, capture_output=True, check=True, timeout=30)
+        status = json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])
+        assert status["signedIn"] and not status.get("session"), status
+        assert service.starts == 1
     run(shell, "-c", 'source "$INSTALLER" --uninstall')
-    assert not alternate.is_symlink() and digest(link) == original
-    if operator:
-        run("nearic", "operator", "prepare", "--help", PATH=installed_path)
-        print("Installed operator wheel retained alongside nearic-runtime login, refresh and context rejection")
-    alternate.write_text("occupied")
-    run(shell, "-c", install_alternate, fail=True)
-    assert alternate.read_text() == "occupied" and digest(link) == original
+    assert not alternate.is_symlink() and not link.exists()
 
     # An identical CLI on PATH lets every plugin work even with an empty cache.
     shutil.rmtree(home / ".local/share/nearic/runtime")
@@ -211,7 +223,7 @@ cp "$PAYLOAD" "$2"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
-    parser.add_argument("--operator", type=Path, help="also check coexistence with the installed operator wheel")
+    parser.add_argument("--operator", type=Path, help="check upgrade from the installed operator wheel")
     args = parser.parse_args()
     assets = args.assets.resolve()
     release = json.loads((assets / "release.json").read_text())

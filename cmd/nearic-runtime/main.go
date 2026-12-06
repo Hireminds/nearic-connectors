@@ -30,8 +30,21 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("nearic login | connect [--session NAME] [--transfer TOKEN] | status | sessions | ping | continue | cancel | disconnect | logout | mcp | --version\nUse --device ID or --request-id ID for an operation. Append --json for a single noninteractive step.")
+		fmt.Println(help)
 		return nil
+	}
+	if args[0] == "operator" {
+		return operator(args[1:])
+	}
+	if args[0] == "doctor" {
+		if len(args) > 2 || len(args) == 2 && args[1] != "--repair-permissions" {
+			return fmt.Errorf("nearic doctor [--repair-permissions]")
+		}
+		message, err := core.CheckProfileDirectory(len(args) == 2)
+		if err == nil {
+			fmt.Println(message)
+		}
+		return err
 	}
 	if args[0] == "--version" {
 		fmt.Println(version)
@@ -99,7 +112,11 @@ func run(ctx context.Context, args []string) error {
 		if result["outcome"] == "context_unverified" {
 			result["message"] = "Check the current client conversation. In a terminal, source the Nearic installer or open an initialized interactive Bash or Zsh. For another agent, provide stable NEARIC_CONTEXT_PROFILE and per-conversation NEARIC_CONTEXT_ID on every call."
 		}
-		return json.NewEncoder(os.Stdout).Encode(guidance.CLI(q, result))
+		result = guidance.CLI(q, result)
+		if single {
+			return json.NewEncoder(os.Stdout).Encode(result)
+		}
+		return display(result)
 	}
 	return json.NewEncoder(os.Stdout).Encode(guidance.Native(q, runtime.Handle(ctx, q)))
 }
@@ -110,7 +127,7 @@ func login(ctx context.Context, r *core.Runtime) error {
 		result := r.Login(ctx)
 		switch result["outcome"] {
 		case "authorized":
-			fmt.Println("Nearic connected.")
+			fmt.Println("Вход в Nearic выполнен. Для подключения BOX выполните nearic connect.")
 			return nil
 		case "authorization_pending":
 			if !shown {
@@ -125,7 +142,7 @@ func login(ctx context.Context, r *core.Runtime) error {
 		case "check_owner_access":
 			return fmt.Errorf("%s", result["message"])
 		default:
-			return fmt.Errorf("Nearic login: %s", result["outcome"])
+			return display(result)
 		}
 	}
 }

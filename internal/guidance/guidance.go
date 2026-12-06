@@ -12,7 +12,7 @@ func CLI(q core.RuntimeRequest, r core.RuntimeResult) core.RuntimeResult {
 }
 
 func describe(q core.RuntimeRequest, r core.RuntimeResult, connect, resume string) core.RuntimeResult {
-	if r["outcome"] == "installation_unavailable" {
+	if r["outcome"] == "installation_unavailable" && r["message"] == nil {
 		r["message"] = "Nearic could not access the local installation profile. Sign-in state is unknown. Check profile access on the execution host."
 	}
 	// A resumed operation may already have reached the BOX.

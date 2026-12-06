@@ -21,7 +21,7 @@ def exercise(binary, root, service):
 
     def run(chat, *args, cwd=root, profile="host"):
         result = subprocess.run(
-            [binary, *args], cwd=cwd, check=True, timeout=35, capture_output=True,
+            [binary, *args, "--json"], cwd=cwd, check=True, timeout=35, capture_output=True,
             env=dict(env, NEARIC_CONTEXT_ID=chat, NEARIC_CONTEXT_PROFILE=profile))
         return json.loads(result.stdout)
 
@@ -30,7 +30,7 @@ def exercise(binary, root, service):
         assert reply["outcome"] == expected, (args[0], expected, reply["outcome"])
         return reply
 
-    missing = expect("one", "authentication_required", "ping", "--json")
+    missing = expect("one", "authentication_required", "ping")
     assert "connect --json" in missing["message"] and "continue --request-id" in missing["message"]
     assert service.starts == service.pings == 0
     first = expect("one", "authorization_pending", "connect", "--session", "design")
@@ -38,7 +38,7 @@ def exercise(binary, root, service):
     time.sleep(first["retryAfterMs"] / 1000 + .1)
     original = expect("one", "connected", "continue")["channelId"]
     assert run("one", "status", cwd=other)["session"] == "design"
-    unlinked = expect("two", "connect_required", "ping", "--json")
+    unlinked = expect("two", "connect_required", "ping")
     assert "connect --json" in unlinked["message"] and "verificationUri" not in unlinked["message"]
     separate = expect("two", "connected", "connect", "--session", "docs")["channelId"]
     assert separate != original

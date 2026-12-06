@@ -27,7 +27,7 @@ nearic_binary() (
     }
 
     if [ "$1" = plugin ]; then
-        for name in nearic nearic-runtime; do
+        for name in nearic; do
             installed=$(command -v "$name" || true)
             case "$installed" in
                 /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;

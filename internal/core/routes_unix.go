@@ -80,6 +80,9 @@ func privateRouteDirectory() (string, error) {
 		return "", err
 	}
 	info, err := os.Lstat(dir)
+	if err == nil && info.IsDir() && privateRoutePath(info, info.Mode().Perm()) && info.Mode().Perm() != 0700 {
+		return "", errProfileMode
+	}
 	if err != nil || !info.IsDir() || !privateRoutePath(info, 0700) {
 		return "", errUnsafeRoutes
 	}
