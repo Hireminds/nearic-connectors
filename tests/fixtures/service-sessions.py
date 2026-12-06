@@ -160,9 +160,12 @@ def run(binary, service, previous):
             self.invoke("one", "request_not_found", "continue", "--request-id", requests[0])
 
         def test_choice_and_cancel(self):
-            self.database_sql(f"UPDATE nearic.device SET owner_id='{pilot.ACCOUNT_A}' WHERE id='{pilot.DEVICE_B}'")
+            self.database_sql(f"UPDATE nearic.device SET owner_id='{pilot.ACCOUNT_B}'")
             self.approve(self.invoke(None, "authorization_pending", "login"))
             self.invoke(None, "authorized", "login")
+            missing = self.invoke("chat", "no_devices", "connect")
+            self.assertEqual(missing["bindingUrl"], pilot.ORIGIN + "/box")
+            self.database_sql(f"UPDATE nearic.device SET owner_id='{pilot.ACCOUNT_A}'")
             first = self.invoke("chat", "selection_required", "ping")
             second = self.invoke("chat", "selection_required", "connect")
             self.assertEqual(len(first["devices"]), 2)
