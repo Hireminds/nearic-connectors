@@ -1,6 +1,7 @@
 """Measure Remote MCP metadata in a native isolated OpenClaw Gateway."""
 
 import argparse
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -14,9 +15,10 @@ import tempfile
 import tarfile
 import time
 import uuid
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from remote_probe import MCP, plugin, serve, write
+from remote_probe import MCP, serve, write
 
 
 class Model(BaseHTTPRequestHandler):
@@ -31,8 +33,8 @@ class Model(BaseHTTPRequestHandler):
         if last.get("role") == "tool":
             self.server.replies.put(last["content"])
         elif not self.server.actions.empty():
-            self.server.actions.get_nowait()
-            action, = [tool for tool in tools if tool.endswith("nearic_use")]
+            requested = self.server.actions.get_nowait()
+            action, = [tool for tool in tools if tool.endswith("__" + requested)]
 
         delta = {"role": "assistant", "content": "done"}
         if action:
@@ -50,22 +52,26 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-def exercise(root, assets, client, service, model):
+@contextmanager
+def gateway(root, assets, client, url, model, cert=None):
+    assert urlsplit(url).hostname in {"127.0.0.1", "localhost"}
+    client = Path(client)
+    model.actions = queue.Queue()
     # Resolve the public SDK from the same installation as the Gateway.
     (root / "node_modules").mkdir()
     (root / "node_modules/openclaw").symlink_to(client.resolve().parent)
     owner = shutil.copy2(Path(__file__).with_name("openclaw-owner.mjs"), root)
     package = root / "package"
-    manifest = plugin(assets, package)
-    write(package / "package.json", {
-        **manifest, "type": "module", "openclaw": {"extensions": ["./index.mjs"]},
-    })
-    write(package / "openclaw.plugin.json", {
-        "id": "nearic", "name": "Nearic", "skills": ["./skills"],
-        "configSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-        "mcpServers": {"nearic": {"url": service.url, "transport": "streamable-http"}},
-    })
-    (package / "index.mjs").write_text('export default { id: "nearic", name: "Nearic", register() {} };')
+    with tarfile.open(Path(assets) / "nearic-openclaw.tgz") as bundle:
+        bundle.extractall(root, filter="data")
+    manifest = package / "openclaw.plugin.json"
+    spec = json.loads(manifest.read_text())
+    config = spec["mcpServers"]["nearic"]
+    assert config["auth"] == "oauth" and config["oauth"]["scope"] == "nearic:sessions"
+    config["url"] = url
+    if cert is None:  # Local addressing probe only. The OAuth fixture keeps all native auth settings.
+        del config["auth"], config["oauth"]
+    write(manifest, spec)
     archive = root / "nearic-probe.tgz"
     with tarfile.open(archive, "w:gz") as bundle:
         bundle.add(package, arcname="package")
@@ -74,6 +80,9 @@ def exercise(root, assets, client, service, model):
         "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:1",
         "HTTPS_PROXY": "http://127.0.0.1:1",
     }
+
+    if cert is not None:
+        env["NODE_EXTRA_CA_CERTS"] = str(cert)
 
     def run(*command):
         subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=180, check=True)
@@ -96,12 +105,15 @@ def exercise(root, assets, client, service, model):
     settings["tools"] = {"toolSearch": False}
     config.write_text(json.dumps(settings))
 
-    def turn(key):
-        model.actions.put("nearic_use")
+    def turn(key, *, owner_call=True):
+        model.actions.put(model.tool)
         params = json.dumps({"sessionKey": "agent:main:" + key, "message": "probe",
                              "idempotencyKey": uuid.uuid4().hex})
-        run("node", owner, params)
-        assert "context_unverified" in model.replies.get(timeout=65)
+        if owner_call:
+            run("node", owner, params)
+        else:
+            run(client, "gateway", "call", "chat.send", "--params", params)
+        return model.replies.get(timeout=120)
 
     log = root / "gateway.log"
     with log.open("w") as output:
@@ -121,13 +133,7 @@ def exercise(root, assets, client, service, model):
                 time.sleep(1)
             else:
                 raise AssertionError("Gateway startup timeout")
-            for key in ("owner-a", "owner-b", "owner-a"):
-                turn(key)
-            assert len(service.calls) == 3
-            for meta, headers in service.calls:
-                assert not set(meta) - {"progressToken"}, "review new Gateway metadata"
-                assert not headers, "review new Gateway context headers"
-            print("Gateway A/B/A sent no verified conversation address. Keep the remote package disabled.")
+            yield env, turn
         finally:
             process.terminate()
             try:
@@ -144,9 +150,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nearic-gateway-host-") as tmp:
         root = Path(tmp)
         with serve(MCP) as service, serve(Model) as model:
-            model.actions = queue.Queue()
-            model.replies = queue.Queue()
-            exercise(root, args.assets.resolve(), Path(shutil.which("openclaw")), service, model)
+            with gateway(root, args.assets, shutil.which("openclaw"), service.url, model) as (_, turn):
+                for key in ("owner-a", "owner-b", "owner-a"):
+                    assert "context_unverified" in turn(key)
+                addresses = [address for address, _, _ in service.calls]
+                first, second, resumed = addresses
+                assert first == resumed and first["sessionId"] != second["sessionId"]
+                for key, address in zip(("owner-a", "owner-b"), addresses):
+                    assert address == {"source": "openclaw", "agentId": "main", "sessionKey": "agent:main:" + key,
+                                       "sessionId": address["sessionId"]}
+                assert "context_unverified" in turn("restricted", owner_call=False)
+                assert len(service.calls) == 3, "restricted caller reached the MCP server"
+                print("Gateway A/B/A and rejection before dispatch verified")
 
 
 if __name__ == "__main__":

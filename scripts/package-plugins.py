@@ -56,6 +56,24 @@ def build(source, root, destination, revision, version):
     write_json(catalog / "VERSION.json", metadata)
     write_archive(destination / "nearic-catalog.tar.gz", catalog)
 
+    gateway = root / "package"
+    shutil.copytree(source / "distribution/remote/openclaw", gateway)
+    contents(source, gateway)
+    write_json(gateway / "package.json", {
+        **manifest, "name": "@nearic/openclaw", "license": "MIT", "type": "module",
+        "openclaw": {"extensions": ["./index.mjs"], "compat": {"pluginApi": ">=2026.12.3"}},
+    })
+    write_json(gateway / "openclaw.plugin.json", {
+        "id": "nearic", "name": "Nearic", "description": DESCRIPTION, "skills": ["./skills"],
+        "activation": {"onStartup": True},
+        "contracts": {"tools": ["nearic__nearic_use"]},
+        "configSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "mcpServers": {"nearic": {
+            "url": URL, "transport": "streamable-http", "auth": "oauth", "oauth": {"scope": SCOPE},
+        }},
+    })
+    write_archive(destination / "nearic-openclaw.tgz", gateway)
+
     # The Agent Plugins importer uses root manifests and OpenAI extensions.
     portable = root / "openai"
     contents(source, portable)

@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import uuid
 
-from remote_probe import MCP, plugin, serve, write
+from remote_probe import MCP, serve, write
 
 
 class Messages(BaseHTTPRequestHandler):
@@ -24,11 +25,19 @@ class Messages(BaseHTTPRequestHandler):
             self.wfile.write(b'{"input_tokens":12}')
             return
         messages = request.get("messages", [])
-        use_tool = any(t["name"] == "mcp__plugin_nearic_nearic__nearic_use" for t in request.get("tools", [])) and (
+        tool = "mcp__plugin_nearic_nearic__" + self.server.tool
+        if messages and isinstance(messages[-1].get("content"), list):
+            for item in messages[-1]["content"]:
+                if item.get("type") == "tool_result":
+                    content = item["content"]
+                    if isinstance(content, list):
+                        content = "\n".join(block.get("text", "") for block in content)
+                    self.server.replies.put(content)
+        use_tool = any(t["name"] == tool for t in request.get("tools", [])) and (
             messages and "tool_result" not in json.dumps(messages[-1]))
         part = {"type": "text", "text": "done"}
         if use_tool:
-            part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": "mcp__plugin_nearic_nearic__nearic_use",
+            part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": tool,
                     "input": {}}
         result = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant",
                   "model": request.get("model", "claude-sonnet-4-6"), "content": [part],
@@ -95,13 +104,9 @@ def exercise(claude, catalog, root, server, mode, service):
         run(*flags, option, chat, "--allowedTools", "mcp__plugin_nearic_nearic__nearic_use",
             "--max-turns", "3", "-p", "probe")
     assert len(service.calls) == 3, "expected three native plugin calls"
-    ids = set()
-    for meta, headers in service.calls:
-        assert not set(meta) - {"claudecode/toolUseId", "progressToken"}, "review new Claude metadata"
-        assert not headers, "review new Claude context headers"
-        ids.add(meta["claudecode/toolUseId"])
-    assert len(ids) == 3, "check whether Claude supplied a stable address"
-    print(f"Claude Code {mode} A/B/A sent three distinct invocation IDs. Addressing remains unavailable.")
+    expected = [{"source": "claude-code", "sessionId": chat} for chat in (first, second, first)]
+    assert [address for address, _, _ in service.calls] == expected
+    print(f"Claude Code {mode} hook attached the correct address for A/B/A.")
 
 
 def main():
@@ -111,15 +116,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nearic-claude-") as tmp, serve(Messages) as model, serve(MCP) as service:
         root = Path(tmp).resolve()
-        catalog = root / "catalog"
-        directory = catalog / "plugins/claude"
-        manifest = plugin(args.assets, directory)
-        write(directory / ".claude-plugin/plugin.json", manifest)
-        write(directory / ".mcp.json", {"mcpServers": {"nearic": {"type": "http", "url": service.url}}})
-        write(catalog / ".claude-plugin/marketplace.json", {
-            "name": "nearic", "owner": {"name": "Nearic"},
-            "plugins": [{**manifest, "source": "./plugins/claude"}],
-        })
+        with tarfile.open(args.assets / "nearic-catalog.tar.gz") as archive:
+            archive.extractall(root, filter="data")
+        catalog = root / "nearic-catalog"
+        path = catalog / "plugins/claude/.mcp.json"
+        config = json.loads(path.read_text())
+        config["mcpServers"]["nearic"]["url"] = service.url
+        write(path, config)
         for mode in ("user", "project", "folder"):
             exercise(args.claude.resolve(), catalog, root / mode, model, mode, service)
 

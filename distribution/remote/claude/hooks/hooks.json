@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -S \"$CLAUDE_PLUGIN_ROOT/scripts/context.py\" || { echo 'Nearic could not identify this conversation. Check that this client can run the bundled Python 3 hook.' >&2; exit 2; }"
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/context.sh\" || exit 2"
           }
         ]
       }

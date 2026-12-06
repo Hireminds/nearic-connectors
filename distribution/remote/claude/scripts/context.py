@@ -13,7 +13,7 @@ def context(event):
             or not isinstance(session, str) or not session or len(session) > 256
             or not session.isprintable() or session.strip() != session or not isinstance(arguments, dict)):
         return {"permissionDecision": "deny", "permissionDecisionReason":
-                "Nearic could not verify the current Claude Code conversation. No action was sent."}
+                "context_unverified. Nearic could not verify this conversation. No action was sent."}
     address = {"source": "claude-code", "sessionId": session}
     return {"updatedInput": {**arguments, "nearicContext": address}}
 
