@@ -22,8 +22,10 @@ def contents(source, plugin):
     shutil.copyfile(source / "LICENSE", plugin / "LICENSE")
 
 
-def build(source, root, destination, revision, version):
-    metadata = {"revision": revision, "version": version, "endpoint": URL, "scope": SCOPE}
+def build(source, root, destination, revision, version, *, pilot):
+    marketplace = "nearic-pilot" if pilot else "nearic"
+    repository = "nearic-pilot" if pilot else "nearic-connectors"
+    metadata = {"revision": revision, "version": version, "endpoint": URL, "scope": SCOPE, "marketplace": marketplace}
     manifest = {"name": "nearic", "version": version, "description": DESCRIPTION}
     server = {"type": "streamable-http", "url": URL}
 
@@ -38,7 +40,7 @@ def build(source, root, destination, revision, version):
     })
     write_json(plugin / ".mcp.json", {"mcpServers": {"nearic": {**server, "scopes": [SCOPE]}}})
     write_json(catalog / ".agents/plugins/marketplace.json", {
-        "name": "nearic", "plugins": [{
+        "name": marketplace, "plugins": [{
             "name": "nearic", "source": {"source": "local", "path": "./plugins/codex"},
             "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
             "category": "Productivity",
@@ -50,7 +52,7 @@ def build(source, root, destination, revision, version):
     write_json(claude / ".claude-plugin/plugin.json", {**manifest, "license": "MIT"})
     write_json(claude / ".mcp.json", {"mcpServers": {"nearic": {"type": "http", "url": URL}}})
     write_json(catalog / ".claude-plugin/marketplace.json", {
-        "name": "nearic", "owner": {"name": "Nearic"},
+        "name": marketplace, "owner": {"name": "Nearic"},
         "plugins": [{**manifest, "source": "./plugins/claude"}],
     })
     write_json(catalog / "VERSION.json", metadata)
@@ -76,7 +78,7 @@ def build(source, root, destination, revision, version):
     write_archive(archive, gateway)
     installer = (source / "distribution/runtime/install-openclaw.sh.in").read_text()
     (destination / "install-openclaw.sh").write_text(
-        installer.replace("@VERSION@", version).replace("@SHA256@", digest(archive))
+        installer.replace("@REPOSITORY@", repository).replace("@VERSION@", version).replace("@SHA256@", digest(archive))
     )
 
     # The Agent Plugins importer uses root manifests and OpenAI extensions.
@@ -96,8 +98,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nearic-plugins-") as temporary:
         root = Path(temporary)
         parser = argparse.ArgumentParser(description=__doc__)
-        _, revision, version, source, destination = prepare_release(parser, root)
-        build(source, root, destination, revision, version)
+        parser.add_argument("--pilot", action="store_true", help="Build the separate Hireminds/nearic-pilot catalog")
+        args, revision, version, source, destination = prepare_release(parser, root)
+        build(source, root, destination, revision, version, pilot=args.pilot)
 
 
 if __name__ == "__main__":

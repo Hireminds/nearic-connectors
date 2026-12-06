@@ -96,11 +96,13 @@ def run(codex, assets, url, cert, consent, exercise, *, use_git=False):
         worker = threading.Thread(target=model.serve_forever, daemon=True)
         worker.start()
         try:
-            host.install_marketplace(codex, env, workspace, model, source, "nearic")
+            marketplace = json.loads((catalog / ".agents/plugins/marketplace.json").read_text())["name"]
+            plugin_id = "nearic@" + marketplace
+            host.install_marketplace(codex, env, workspace, model, source, marketplace)
             assert "mcp_servers" not in tomllib.loads(config_path.read_text())
             threads = {}
             with host.app_server(*launch, show_log=False) as server:
-                assert any(item.get("pluginId") == "nearic@nearic" for item in skills(server, workspace))
+                assert any(item.get("pluginId") == plugin_id for item in skills(server, workspace))
                 for chat in ("A", "B"):
                     thread = server.rpc("thread/start", {"cwd": str(workspace)})["thread"]["id"]
                     server.turn(thread)
@@ -112,7 +114,7 @@ def run(codex, assets, url, cert, consent, exercise, *, use_git=False):
                     plugin.write_text(candidate)
                     commit_fixture(env, catalog)
                     base = f'chatgpt_base_url="http://127.0.0.1:{model.server_port}/backend-api/"'
-                    for step in (["marketplace", "upgrade", "nearic"], ["add", "nearic@nearic"]):
+                    for step in (["marketplace", "upgrade", marketplace], ["add", plugin_id]):
                         subprocess.run([codex, "plugin", "--disable", "remote_plugin", "-c", base, *step],
                                        cwd=workspace, env=env, check=True, timeout=30)
                 with host.app_server(*launch, show_log=False) as server:

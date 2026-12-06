@@ -72,10 +72,14 @@ def verify(assets, root):
         "VERSION.json", ".agents/plugins/marketplace.json", "plugins/codex/.codex-plugin/plugin.json",
         "plugins/codex/.mcp.json", "plugins/codex/skills/nearic/SKILL.md", "plugins/codex/LICENSE",
     }
-    assert read(catalog / "VERSION.json") == {key: release[key] for key in ("revision", "version", "endpoint", "scope")}
+    assert read(catalog / "VERSION.json") == {key: release[key] for key in ("revision", "version", "endpoint", "scope", "marketplace")}
     marketplace = read(catalog / ".agents/plugins/marketplace.json")
     entry, = marketplace["plugins"]
-    assert entry["name"] == marketplace["name"] == "nearic"
+    assert entry["name"] == "nearic"
+    assert marketplace["name"] == release["marketplace"] == read(catalog / ".claude-plugin/marketplace.json")["name"]
+    repo_name = {"nearic": "nearic-connectors", "nearic-pilot": "nearic-pilot"}[marketplace["name"]]
+    assert f"/Hireminds/{repo_name}/releases/download/runtime-v{release['version']}/nearic-openclaw.tgz" in (
+        assets / "install-openclaw.sh").read_text()
     assert entry["policy"] == {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
     assert entry["source"] == {"source": "local", "path": "./plugins/codex"}
     plugin = catalog / entry["source"]["path"]

@@ -277,6 +277,10 @@ jobs:
           python3 -B scripts/package-plugins.py --out "$RUNNER_TEMP/rebuild"
           diff -r "$RUNNER_TEMP/plugins" "$RUNNER_TEMP/rebuild"
           python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/plugins"
+          python3 -B scripts/package-plugins.py --pilot --out "$RUNNER_TEMP/pilot"
+          python3 -B tests/fixtures/remote-package.py "$RUNNER_TEMP/pilot"
+          test "$(jq -r .marketplace "$RUNNER_TEMP/pilot/release.json")" = nearic-pilot
+          test "$(jq -r .marketplace "$RUNNER_TEMP/plugins/release.json")" = nearic
           cd "$RUNNER_TEMP/plugins"
           sha256sum --check SHA256SUMS
           test "$(jq -r .revision release.json)" = "${{ github.event.pull_request.head.sha }}"
