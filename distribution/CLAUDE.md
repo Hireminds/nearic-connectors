@@ -2,7 +2,13 @@
 
 Понадобятся [BOX в вашем аккаунте](https://nearic.ru/devices) и macOS или Linux на ARM64 или x86-64. Плагин сам загрузит Nearic CLI.
 
-## Установите плагин
+## Claude Desktop
+
+1. Откройте локальную вкладку **Code** и перейдите в **Customize → Plugins**.
+2. В **Add marketplace** укажите `Hireminds/nearic-connectors` и нажмите **Sync**.
+3. Установите **Nearic** и откройте новый разговор во вкладке **Code**.
+
+## Claude Code в терминале
 
 ```sh
 claude plugin install nearic --marketplace Hireminds/nearic-connectors

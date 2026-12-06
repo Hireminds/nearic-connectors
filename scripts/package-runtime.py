@@ -60,7 +60,8 @@ def stage_plugin(source, directory, client, version, launcher):
     shutil.copytree(source / "distribution/runtime" / client, directory)
     shutil.copytree(source / "skills/nearic", directory / "skills/nearic")
     shutil.copyfile(source / "LICENSE", directory / "LICENSE")
-    binary = directory / "bin/nearic"
+    # Claude Desktop rejects a top-level bin directory during marketplace sync.
+    binary = directory / ("scripts" if client == "claude" else "bin") / "nearic"
     binary.parent.mkdir(exist_ok=True)
     binary.write_text(launcher, encoding="utf-8")
     binary.chmod(0o755)
