@@ -45,10 +45,12 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 		case "transfer_required":
 			token, _ := r["transfer"].(string)
 			name, _ := r["session"].(string)
-			if token == "" || name == "" {
+			device, _ := r["deviceId"].(string)
+			label, _ := r["deviceName"].(string)
+			if token == "" || name == "" || device == "" || label == "" || r["effect"] != "move_session" {
 				return r, nil
 			}
-			fmt.Fprintf(out, "Перенести сессию %q из другого разговора? [да/Нет] ", name)
+			fmt.Fprintf(out, "Сессия %q, BOX %q (%s). Прежний разговор отключится. Здесь сессия заменит текущий выбор. Перенести? [да/Нет] ", name, label, device)
 			answer, err := readAnswer(ctx, lines)
 			if err != nil {
 				return nil, err
@@ -57,7 +59,9 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 				if q.RequestID != "" {
 					cancel := q
 					cancel.Action, cancel.Session, cancel.Transfer, cancel.DeviceID = "cancel", "", "", ""
-					handle(ctx, cancel)
+					if stopped := handle(ctx, cancel); stopped["outcome"] != "cancelled" {
+						return stopped, nil
+					}
 				}
 				q.Action, q.Session, q.Transfer, q.DeviceID, q.RequestID = "status", "", "", "", ""
 				current := handle(ctx, q)
@@ -68,7 +72,7 @@ func interact(ctx context.Context, q core.RuntimeRequest, handle func(context.Co
 				return declined, nil
 			}
 			// The challenge completes the original operation. Approval starts a new one.
-			q.Action, q.Session, q.Transfer, q.RequestID = "connect", name, token, ""
+			q.Action, q.Session, q.Transfer, q.RequestID, q.DeviceID = "connect", name, token, "", device
 			continue
 		case "selection_required":
 			devices, ok := r["devices"].([]core.ChannelDevice)

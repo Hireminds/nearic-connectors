@@ -224,3 +224,175 @@ func TestInvalidContextAndName(t *testing.T) {
 		t.Fatal("started login without valid context")
 	}
 }
+
+func TestUncorrelatedReplyKeepsRecoveryHandle(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "")
+	x.f.reply = func(q map[string]any) (int, any) {
+		resp := x.f.connected(q)
+		resp["selectionKey"] = NewOperationID()
+		return 200, resp
+	}
+	a.Session = "design"
+	lost := x.call(a, "connect", "temporarily_unavailable")
+	id, ok := lost["requestId"].(string)
+	if !ok || id != x.f.received[1]["requestId"] {
+		t.Fatal("lost recovery handle")
+	}
+	a.Session = ""
+	a.RequestID = id
+	x.f.reply = func(q map[string]any) (int, any) {
+		return 200, RuntimeResult{"outcome": "cancelled", "requestId": NewOperationID()}
+	}
+	x.call(a, "continue", "temporarily_unavailable")
+	x.f.reply = nil
+	x.call(a, "continue", "result_unknown")
+	if x.f.uses != 2 {
+		t.Fatal("duplicated a connection attempt")
+	}
+}
+
+func TestUncertainLegacyChoiceNeedsExplicitID(t *testing.T) {
+	x, a, _ := scenario(t)
+	oldProfile(x)
+	x.call(a, "status", "upgrade_required")
+	x.sql("CREATE TABLE runtime_actions(id TEXT,route TEXT,data BLOB,finished INTEGER)")
+	for range 2 {
+		data, _ := json.Marshal(RuntimeResult{"Action": "ping", "Grant": x.f.grant, "Sent": true})
+		x.sql("INSERT INTO runtime_actions SELECT ?,channel_key,?,0 FROM conversations", NewOperationID(), data)
+	}
+	x.call(a, "cancel", "operation_required")
+	x.call(a, "continue", "operation_required")
+	x.call(a, "connect", "migration_action_required")
+	if x.f.starts != 0 || len(x.f.received) != 0 {
+		t.Fatal("ambiguous action was executed")
+	}
+}
+
+func TestStatusCannotSupplyDestinationWithoutContext(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "")
+	x.f.reply = func(map[string]any) (int, any) {
+		return 200, RuntimeResult{"outcome": "status", "signedIn": true, "sessionId": NewOperationID()}
+	}
+	x.call(RuntimeRequest{}, "status", "temporarily_unavailable")
+}
+
+func TestCancelLastWaiterAndLogoutInvalidatePending(t *testing.T) {
+	x, a, _ := scenario(t)
+	first := x.call(a, "connect", "authorization_pending")
+	x.call(a, "cancel", "cancelled")
+	if x.f.cancels != 1 {
+		t.Fatal("pending device code left alive")
+	}
+	next := x.call(a, "connect", "authorization_pending")
+	if next["requestId"] == first["requestId"] {
+		t.Fatal("reused cancelled request")
+	}
+	x.call(a, "logout", "logged_out")
+	a.RequestID = next["requestId"].(string)
+	x.call(a, "continue", "request_not_found")
+	if x.f.exchanges != 0 || len(x.f.received) != 0 {
+		t.Fatal("logged-out operation resumed")
+	}
+}
+
+func TestUpgradeExcludesOtherGrantAndKeepsItsHistory(t *testing.T) {
+	x, a, _ := scenario(t)
+	oldProfile(x)
+	x.call(a, "status", "upgrade_required")
+	other := NewOperationID()
+	x.sql("INSERT INTO conversations SELECT origin,installation,fingerprint,namespace,'other',? FROM conversations", other)
+	x.sql("CREATE TABLE runtime_actions(id TEXT,route TEXT,data BLOB,finished INTEGER)")
+	x.sql("INSERT INTO runtime_actions VALUES(?,?,?,1)", NewOperationID(), other, `{"Grant":"other","Action":"connect"}`)
+	x.call(a, "connect", "authorization_pending")
+	allowPoll(t, x.r)
+	x.f.reply = func(q map[string]any) (int, any) {
+		if q["action"] == "import" {
+			return 200, RuntimeResult{"outcome": "imported", "requestId": q["requestId"], "snapshotVersion": 1}
+		}
+		return 200, x.f.connected(q)
+	}
+	x.call(a, "continue", "connected")
+	raw, _ := json.Marshal(x.f.received[0])
+	if strings.Contains(string(raw), other) {
+		t.Fatal("import included address from unrelated grant")
+	}
+	db, err := OpenRoutes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err = db.QueryRow("SELECT count(*) FROM runtime_actions WHERE route=?", other).Scan(&count); err != nil || count != 1 {
+		t.Fatal("unrelated history erased", err)
+	}
+}
+
+func TestLostMoveChecksOriginalDeviceAndReturnsExactChoice(t *testing.T) {
+	x, a, b := scenario(t)
+	x.enroll(a, "desk")
+	b.Session, b.DeviceID = "desk", x.f.device
+	x.f.reply = func(map[string]any) (int, any) { return 503, outcome("lost") }
+	id := x.call(b, "connect", "temporarily_unavailable")["requestId"].(string)
+	transfer := NewOperationID()
+	previous := x.f.received[0]["contextKey"]
+	offered := NewOperationID()
+	x.f.reply = func(q map[string]any) (int, any) {
+		return 200, RuntimeResult{"outcome": "transfer_required", "requestId": q["requestId"],
+			"sessionId": NewOperationID(), "selectionKey": x.f.received[0]["selectionKey"],
+			"previousContextKey": previous, "deviceId": offered, "deviceName": "Kitchen", "device": ChannelDevice{ID: offered, Name: "Kitchen"},
+			"transfer": transfer, "effect": "move_session"}
+	}
+	b.RequestID = id
+	b.DeviceID, b.Session = "", ""
+	x.call(b, "continue", "temporarily_unavailable")
+	offered = x.f.device
+	result := x.call(b, "continue", "transfer_required")
+	if result["deviceId"] != offered || result["deviceName"] != "Kitchen" || result["session"] != "desk" || result["effect"] != "move_session" || result["transfer"] != transfer || result["previousContextKey"] != nil {
+		t.Fatal("move was ambiguous or exposed another address")
+	}
+	if x.f.uses != 2 {
+		t.Fatal("moved without approval")
+	}
+}
+
+func TestUnknownReplyDoesNotHideAnotherPendingMove(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "")
+	a.Session = "desk"
+	x.f.reply = func(map[string]any) (int, any) { return 503, outcome("lost") }
+	first := x.call(a, "connect", "temporarily_unavailable")["requestId"].(string)
+	other := NewOperationID()
+	x.f.reply = func(q map[string]any) (int, any) {
+		if q["action"] != "continue" || q["deviceId"] != nil || q["requestId"] != nil {
+			return 400, outcome("invalid_request")
+		}
+		return 200, RuntimeResult{"outcome": "operation_required", "operations": []pendingView{{first, "connect", "transfer_required"}, {other, "connect", "transfer_required"}}}
+	}
+	a.Session = ""
+	for _, action := range []string{"continue", "cancel"} {
+		result := x.call(a, action, "operation_required")
+		choices := result["operations"].([]pendingView)
+		if len(choices) != 2 || choices[0].RequestID != first || choices[1].RequestID != other {
+			t.Fatal("hid a pending move")
+		}
+	}
+}
+
+func TestTransferRequiresConsistentDeviceAndEffect(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "")
+	for _, field := range []string{"device", "deviceName", "deviceId", "effect"} {
+		x.f.reply = func(q map[string]any) (int, any) {
+			reply := RuntimeResult{"outcome": "transfer_required", "sessionId": NewOperationID(), "selectionKey": q["selectionKey"], "requestId": q["requestId"], "transfer": NewOperationID(), "deviceId": x.f.device, "deviceName": "BOX", "device": ChannelDevice{ID: x.f.device, Name: "BOX"}, "effect": "move_session"}
+			delete(reply, field)
+			return 200, reply
+		}
+		a.Session = "desk-" + field
+		result := x.call(a, "connect", "temporarily_unavailable")
+		if result["transfer"] != nil || result["requestId"] == nil {
+			t.Fatal("offered a move without complete details")
+		}
+	}
+}

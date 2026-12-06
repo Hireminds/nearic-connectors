@@ -50,7 +50,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		fields                    []string
 	}
 	operations := []operation{
-		{use, "connect", "Connect this chat to a BOX. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. Only after explicit consent to move it from another context, repeat with that session and its returned transfer challenge.", []string{"deviceId", "session", "transfer"}},
+		{use, "connect", "Connect this chat to a BOX. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. For a transfer show the session, BOX name and deviceId. Moving disconnects the previous conversation and replaces the current choice. Only with consent repeat with that session, deviceId and its exact transfer challenge.", []string{"deviceId", "session", "transfer"}},
 		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result. If a fresh ping returns authentication_required or connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", []string{"deviceId", "requestId"}},
 		{continueOperation, "continue", "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", []string{"deviceId", "requestId"}},
 		{cancelOperation, "cancel", "Cancel this chat's waiting operation when the user requests cancellation.", []string{"requestId"}},

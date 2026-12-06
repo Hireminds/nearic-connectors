@@ -81,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                 transfer = str(uuid4())
                 service.challenges[transfer] = (key, address, prior)
                 return self.reply(outcome="transfer_required", requestId=request, transfer=transfer,
-                                  previousContextKey=prior[1], **target)
+                                  previousContextKey=prior[1], device=device, effect="move_session", **target)
             service.active[address] = key
             return self.reply(outcome="connected", requestId=request, device=device, **target)
         assert action == "ping"

@@ -36,13 +36,13 @@ const help = `Nearic CLI
 
 func display(r core.RuntimeResult) error {
 	var view struct {
-		Outcome, Message, Stage, Account, RequestID, Session, DeviceName, FirmwareVersion, BindingURL string
-		UptimeMs                                                                                      uint64
-		MayHaveStarted                                                                                bool
-		Operations                                                                                    []struct{ RequestID, Action string }
-		SignedIn                                                                                      bool
-		Device                                                                                        struct{ Name string }
-		Sessions                                                                                      []struct {
+		Outcome, Message, Stage, Account, RequestID, Session, DeviceID, DeviceName, FirmwareVersion, BindingURL string
+		UptimeMs                                                                                                uint64
+		MayHaveStarted                                                                                          bool
+		Operations                                                                                              []struct{ RequestID, Action string }
+		SignedIn                                                                                                bool
+		Device                                                                                                  struct{ Name string }
+		Sessions                                                                                                []struct {
 			Session, DeviceName string
 			Active              bool
 		}
@@ -102,15 +102,21 @@ func display(r core.RuntimeResult) error {
 		} else {
 			fmt.Println("Операция отменена.")
 		}
+	case "transfer_required":
+		return fmt.Errorf("перенос сессии %q на BOX %q (%s) отключит прежний разговор и заменит текущий выбор. Для подтверждения выполните nearic continue --request-id %s в этом интерактивном терминале", view.Session, view.DeviceName, view.DeviceID, view.RequestID)
 	case "operation_required":
 		for _, op := range view.Operations {
 			fmt.Printf("%s  %s\n", op.Action, op.RequestID)
 		}
-		return fmt.Errorf("выберите запрос через nearic continue --request-id ID или nearic cancel --request-id ID")
+		return fmt.Errorf("выберите запрос через nearic continue --request-id ID или nearic cancel --request-id ID. Чтобы сравнить ожидающие переносы, посмотрите имя и ID каждой BOX через nearic continue --request-id ID --json")
 	case "authentication_required":
 		return fmt.Errorf("сначала войдите и подключите BOX командой nearic connect")
 	case "connect_required":
 		return fmt.Errorf("подключите BOX командой nearic connect")
+	case "request_not_found":
+		return fmt.Errorf("такой запрос или сессия здесь недоступны. Для выбора сессии выполните nearic sessions. Недавние запросы этого разговора доступны через nearic status --json")
+	case "request_conflict":
+		return fmt.Errorf("запрос больше не соответствует текущему выбору. Проверьте nearic status перед новым действием")
 	case "context_unverified":
 		return fmt.Errorf("не удалось определить разговор. Для работы в терминале откройте новое окно Bash или Zsh после установки Nearic")
 	case "no_devices":

@@ -97,6 +97,7 @@ func (s *runtimeSession) legacyWait(ctx context.Context, q RuntimeRequest, route
 			return nil, err
 		}
 		result["outcome"] = string(checked.Outcome)
+		result["channelId"] = a.Channel
 		switch checked.Outcome {
 		case StatusPending:
 			result["retryAfterMs"] = checked.RetryAfterMS
@@ -109,9 +110,15 @@ func (s *runtimeSession) legacyWait(ctx context.Context, q RuntimeRequest, route
 			result["firmwareVersion"], result["uptimeMs"] = checked.FirmwareVersion, checked.UptimeMS
 		}
 	} else if a.Sent {
+		result["mayHaveStarted"] = true
 		result["message"] = "Ожидание прекращено. BOX могла выполнить команду."
 	}
-	_, err = s.db.Exec("UPDATE runtime_actions SET finished=1 WHERE id=? AND route=?", id, route)
+	// Until consent, an older CLI can still reopen this operation.
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.Exec("UPDATE runtime_actions SET finished=1,data=json_set(data,'$.Result',json(?)) WHERE id=? AND route=?", string(encoded), id, route)
 	return result, err
 }
 
@@ -122,7 +129,8 @@ func (s *runtimeSession) legacyPending() (bool, error) {
 	}
 	// An expired pre-dispatch chooser can no longer send anything. Sent
 	// diagnostics and uncertain cancellations still require reconciliation.
-	if _, err = s.db.Exec(`UPDATE runtime_actions SET finished=1 WHERE finished=0
+	if _, err = s.db.Exec(`UPDATE runtime_actions SET finished=1,
+ data=json_set(data,'$.Result',json_object('outcome','expired')) WHERE finished=0
  AND route IN (SELECT channel_key FROM conversations WHERE origin=? AND installation=? AND fingerprint=?)
  AND coalesce(json_extract(data,'$.Grant'),'') IN ('',?)
  AND json_extract(data,'$.Sent')=0 AND json_extract(data,'$.Cancelling')=0
@@ -138,7 +146,29 @@ func (s *runtimeSession) legacyPending() (bool, error) {
 }
 
 func (s *runtimeSession) originalContexts() (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT channel_key,namespace FROM conversations WHERE origin=? AND installation=? AND fingerprint=?`, s.origin, s.p.ID, s.fingerprint)
+	// The address book spans grants. Never export an address known only to
+	// another grant. An address without history can denote a deliberate
+	// disconnect in old clients, so preserve it as detached.
+	history := `SELECT channel_key,grant_id FROM channels`
+	actions, err := s.hasTable("runtime_actions")
+	if err != nil {
+		return nil, err
+	}
+	if actions {
+		history += ` UNION ALL SELECT route,json_extract(data,'$.Grant') FROM runtime_actions
+ WHERE coalesce(json_extract(data,'$.Grant'),'')<>''`
+	}
+	named, err := s.hasTable("local_sessions")
+	if err != nil {
+		return nil, err
+	}
+	if named {
+		history += ` UNION ALL SELECT owner,grant_id FROM local_sessions WHERE owner IS NOT NULL`
+	}
+	rows, err := s.db.Query(`WITH history(route,grant_id) AS (`+history+`)
+ SELECT c.channel_key,c.namespace FROM conversations c WHERE origin=? AND installation=? AND fingerprint=?
+ AND (NOT EXISTS (SELECT 1 FROM history h WHERE h.route=c.channel_key)
+ OR EXISTS (SELECT 1 FROM history h WHERE h.route=c.channel_key AND h.grant_id=?))`, s.origin, s.p.ID, s.fingerprint, s.p.Token.GrantID)
 	if err != nil {
 		return nil, err
 	}

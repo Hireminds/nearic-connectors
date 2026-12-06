@@ -110,7 +110,7 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 		for _, a := range candidates {
 			choices = append(choices, pendingView{a.ID, a.Action, "unfinished"})
 		}
-		return RuntimeResult{"outcome": "operation_required", "operations": choices}, nil
+		return chooseOperation(choices), nil
 	}
 	if len(candidates) == 1 {
 		a := candidates[0]
@@ -133,6 +133,13 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 				a.Device = q.DeviceID
 			}
 			return s.start(ctx, ns, a)
+		}
+		if !fresh && q.RequestID == "" {
+			// The local journal knows only about lost replies. The service can
+			// also have other accepted choices. Never silently pick or cancel one.
+			if choice, err := s.recoveryChoice(ctx, ns, route, a); err != nil || choice != nil {
+				return choice, err
+			}
 		}
 		// A lost response may hide a successful dispatch. Read the exact original
 		// operation even when the active destination has since changed.
@@ -162,12 +169,63 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	}
 	action := "continue"
 	switch q.Action {
+	case "connect":
+		// Selection is mutable. Only an explicit continuation may choose a BOX
+		// for an accepted operation whose original action is known to the service.
+		if q.DeviceID != "" || q.Session != "" || q.Transfer != "" {
+			return outcome("request_conflict"), nil
+		}
 	case "cancel":
 		action = "cancel"
 	case "ping":
 		action = "readPing"
 	}
 	return s.send(ctx, ns, route, sessionRequest{Action: action, RequestID: q.RequestID, DeviceID: q.DeviceID}, nil)
+}
+
+// An unqualified continue is a read on the service. Only use it for discovery
+// after an interrupted send. A completed operation can be missing from that
+// list, so always include the original local recovery handle.
+func (s *runtimeSession) recoveryChoice(ctx context.Context, ns, route string, a attempt) (RuntimeResult, error) {
+	remote, err := s.send(ctx, ns, route, sessionRequest{Action: "continue"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var choices []pendingView
+	switch remote["outcome"] {
+	case "operation_required":
+		choices, _ = remote["operations"].([]pendingView)
+	case "request_not_found":
+		return nil, nil
+	default:
+		id, _ := remote["requestId"].(string)
+		if id == "" {
+			return remote, nil
+		}
+		if id == a.ID {
+			return nil, nil
+		}
+		action := "continue"
+		if remote["outcome"] == "transfer_required" {
+			action = "connect"
+		}
+		if remote["outcome"] == "pending" {
+			action = "ping"
+		}
+		choices = []pendingView{{id, action, remote["outcome"].(string)}}
+	}
+	for _, op := range choices {
+		if op.RequestID == a.ID {
+			return remote, nil
+		}
+	}
+	choices = append(choices, pendingView{a.ID, a.Action, "unconfirmed"})
+	return chooseOperation(choices), nil
+}
+
+func chooseOperation(choices []pendingView) RuntimeResult {
+	return RuntimeResult{"outcome": "operation_required", "operations": choices,
+		"message": "Choose one requestId. For pending transfers, read each candidate by requestId to compare the session and destination BOX before asking for consent."}
 }
 
 func upgradeNotice() RuntimeResult {
@@ -225,10 +283,7 @@ func (s *runtimeSession) send(ctx context.Context, ns, route string, q sessionRe
 	}
 	v, err := s.postSessions(ctx, body)
 	if err != nil {
-		if q.RequestID != "" {
-			return RuntimeResult{"outcome": "temporarily_unavailable", "requestId": q.RequestID, "message": "Не удалось получить ответ. Продолжите исходный запрос через nearic continue --request-id " + q.RequestID + ". Повторно отправлять команду не нужно."}, nil
-		}
-		return nil, err
+		return unresolved(q.RequestID), nil
 	}
 	if a != nil && v.Outcome == "request_not_found" && (q.Action == "continue" || q.Action == "cancel") {
 		// A missing receipt does not prove that a timed-out send never ran.
@@ -237,20 +292,45 @@ func (s *runtimeSession) send(ctx context.Context, ns, route string, q sessionRe
 		}
 		return RuntimeResult{"outcome": "result_unknown", "requestId": a.ID, "message": "Итог запроса неизвестен. Повторной отправки не было. Чтобы прекратить ожидание, выполните nearic cancel --request-id " + a.ID + "."}, nil
 	}
+	// Recovery reads use only an operation ID. Also check the original intent
+	// before offering (or automatically accepting for a closed shell) a move.
+	if v.Outcome == "transfer_required" && a != nil {
+		expected := sessionRequest{}
+		if err = s.selectSession(ns, a.Name, &expected); err != nil {
+			return nil, err
+		}
+		if !matchesSelection(expected, v) || (a.Device != "" && a.Device != v.DeviceID) {
+			return unresolved(a.ID), nil
+		}
+	}
 	result, err := s.present(ns, q, v)
+	if errors.Is(err, errSessionResponse) {
+		return unresolved(q.RequestID), nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	if a != nil {
 		if err = s.forget(a.ID); err != nil {
-			return nil, err
+			return unresolved(a.ID), nil
 		}
 		if v.Outcome == "transfer_required" && a.Action == "connect" && a.Transfer == "" && a.Name != "" && s.closedShell(ns, v.PreviousContextKey) {
 			// The server rechecks the versions bound into this particular challenge.
-			return s.start(ctx, ns, attempt{ID: NewOperationID(), Route: route, Action: "connect", Name: a.Name, Transfer: v.Transfer, Device: a.Device})
+			return s.start(ctx, ns, attempt{ID: NewOperationID(), Route: route, Action: "connect", Name: a.Name, Transfer: v.Transfer, Device: v.DeviceID})
 		}
 	}
 	return result, nil
+}
+
+// Preserve the recovery handle even when the transport succeeded but the
+// response could not be correlated to this operation.
+func unresolved(id string) RuntimeResult {
+	r := outcome("temporarily_unavailable")
+	if id != "" {
+		r["requestId"] = id
+		r["message"] = "Не удалось подтвердить ответ. Продолжите исходный запрос через nearic continue --request-id " + id + ". Повторно отправлять команду не нужно."
+	}
+	return r
 }
 
 func (s *runtimeSession) expireAndRecover(ctx context.Context) (RuntimeResult, error) {

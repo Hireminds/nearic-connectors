@@ -45,15 +45,15 @@ type pendingView struct {
 type sessionReply struct {
 	MayHaveStarted bool
 	sessionView
-	Outcome, RequestID, Account, Transfer, PreviousContextKey, FirmwareVersion string
-	SignedIn                                                                   bool
-	SnapshotVersion                                                            int
-	RetryAfterMs                                                               uint64
-	UptimeMs                                                                   *uint64
-	Device                                                                     *ChannelDevice
-	Devices                                                                    []ChannelDevice
-	Sessions                                                                   []sessionView
-	Operations                                                                 []pendingView
+	Outcome, RequestID, Account, Effect, Transfer, PreviousContextKey, FirmwareVersion string
+	SignedIn                                                                           bool
+	SnapshotVersion                                                                    int
+	RetryAfterMs                                                                       uint64
+	UptimeMs                                                                           *uint64
+	Device                                                                             *ChannelDevice
+	Devices                                                                            []ChannelDevice
+	Sessions                                                                           []sessionView
+	Operations                                                                         []pendingView
 }
 
 func (s *runtimeSession) signed(ctx context.Context, path string, body []byte) (*http.Request, error) {
@@ -101,6 +101,12 @@ func (s *runtimeSession) sessionInfo(ns string, v sessionView) (RuntimeResult, e
 		return nil, err
 	}
 	result := RuntimeResult{"session": name, "sessionId": v.SessionID}
+	if v.ChannelID != "" {
+		if !channelUUID.MatchString(v.ChannelID) {
+			return nil, errSessionResponse
+		}
+		result["channelId"] = v.ChannelID
+	}
 	if v.DeviceID != "" {
 		if !channelUUID.MatchString(v.DeviceID) || strings.TrimSpace(v.DeviceName) == "" {
 			return nil, errSessionResponse
@@ -118,6 +124,8 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 		}
 		result["requestId"] = v.RequestID
 	}
+	resuming := q.Action == "continue" || q.Action == "cancel"
+	diagnostic := q.Action == "ping" || q.Action == "readPing" || resuming
 	switch v.Outcome {
 	case "access_revoked", "authorization_required":
 		return s.clearAccess("access_revoked")
@@ -148,15 +156,26 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 			result["sessions"] = list
 		}
 	case "connected":
+		if (!resuming && q.Action != "connect") || !matchesSelection(q, v) {
+			return nil, errSessionResponse
+		}
 		if v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || !channelUUID.MatchString(v.SessionID) || v.Device == nil || !v.Device.valid() || q.DeviceID != "" && v.Device.ID != q.DeviceID {
 			return nil, errSessionResponse
 		}
 		result["device"], result["channelId"] = v.Device, v.ChannelID
 	case "transfer_required":
+		if (!resuming && q.Action != "connect") || !matchesSelection(q, v) || v.RequestID == "" {
+			return nil, errSessionResponse
+		}
 		if !channelUUID.MatchString(v.Transfer) || v.SessionID == "" {
 			return nil, errSessionResponse
 		}
-		result["transfer"] = v.Transfer
+		if v.Effect != "move_session" || v.Device == nil || !v.Device.valid() ||
+			v.DeviceID != v.Device.ID || v.DeviceName != v.Device.Name || (q.DeviceID != "" && q.DeviceID != v.DeviceID) {
+			return nil, errSessionResponse
+		}
+		result["transfer"], result["device"], result["effect"] = v.Transfer, v.Device, v.Effect
+		result["message"] = "Show this session, BOX name and deviceId. Moving it disconnects the previous conversation and replaces this conversation's assignment. Confirm this exact choice with the owner before using its transfer value."
 	case "selection_required":
 		if v.RequestID == "" || len(v.Devices) == 0 {
 			return nil, errSessionResponse
@@ -173,26 +192,23 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 		if len(v.Operations) == 0 {
 			return nil, errSessionResponse
 		}
-
 	case "no_devices":
 		result["bindingUrl"] = s.origin + "/box"
 	case "pending":
-		if v.RequestID == "" || v.RetryAfterMs == 0 || v.RetryAfterMs > 600000 {
+		if !diagnostic || v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || v.RetryAfterMs == 0 || v.RetryAfterMs > 600000 {
 			return nil, errSessionResponse
 		}
 		result["retryAfterMs"] = v.RetryAfterMs
-		if v.ChannelID != "" {
-			result["channelId"] = v.ChannelID
-		}
+		result["channelId"] = v.ChannelID
 	case "ok":
-		if (q.Action != "ping" && q.Action != "readPing" && q.Action != "continue") || v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || strings.TrimSpace(v.FirmwareVersion) == "" || v.UptimeMs == nil {
+		if !diagnostic || v.RequestID == "" || !channelUUID.MatchString(v.ChannelID) || strings.TrimSpace(v.FirmwareVersion) == "" || v.UptimeMs == nil {
 			return nil, errSessionResponse
 		}
 		result["channelId"], result["firmwareVersion"], result["uptimeMs"] = v.ChannelID, v.FirmwareVersion, *v.UptimeMs
 	case "cancelled":
 		result["mayHaveStarted"] = v.MayHaveStarted
 	case "disconnected", "device_unavailable", "device_busy", "no_fresh_response", "expired", "confirmation_expired", "confirmation_cancelled", "already_sent":
-	case "connect_required", "channel_required", "access_denied", "context_unverified", "request_not_found", "request_conflict", "invalid_request", "import_required", "authentication_required":
+	case "binding_required", "binding_conflict", "connect_required", "channel_required", "access_denied", "context_unverified", "request_not_found", "request_conflict", "invalid_request", "import_required", "authentication_required":
 		return outcome(v.Outcome), nil
 	default:
 		return nil, errSessionResponse
@@ -206,6 +222,9 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 				return nil, errSessionResponse
 			}
 		}
+		if v.Outcome == "operation_required" {
+			return chooseOperation(v.Operations), nil
+		}
 		result["operations"] = v.Operations
 	}
 	if v.SessionID != "" {
@@ -218,6 +237,11 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 		}
 	}
 	return result, nil
+}
+
+func matchesSelection(q sessionRequest, v sessionReply) bool {
+	return (q.Session == "" || q.Session == v.SessionID) &&
+		(q.SelectionKey == "" || q.SelectionKey == v.SelectionKey)
 }
 
 func addStatus(result RuntimeResult, ns string) {

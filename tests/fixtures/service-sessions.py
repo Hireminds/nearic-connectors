@@ -81,6 +81,25 @@ def run(binary, service, previous):
             self.approve(prompt)
             return self.invoke("one", "connected", "continue", "--request-id", prompt["requestId"])
 
+        def test_contract_examples(self):
+            # Replay the service-owned cases through the public CLI. The host
+            # receives only local addresses. CLI generates all wire IDs itself.
+            self.approve(self.invoke(None, "authorization_pending", "login"))
+            self.invoke(None, "authorized", "login")
+            samples = service / "specs/001-box-service/contracts/session-v1.examples.json"
+            sessions = {}
+            for case in json.loads(samples.read_text()):
+                q = case["request"]
+                result = self.invoke(q.get("contextKey"), case["outcome"], q["action"],
+                                     profile=q.get("sourceKey", "host"))
+                for key in case.get("absent", []):
+                    self.assertNotIn(key, result)
+                if "save" in case:
+                    self.assertNotIn(result["sessionId"], sessions.values())
+                    sessions[case["save"]] = result["sessionId"]
+                if "session" in case:
+                    self.assertEqual(result["sessionId"], sessions[case["session"]])
+
         def test_sessions(self):
             another = self.personal_owner(pilot.ACCOUNT_B)
             self.invoke("one", "authentication_required", "ping")
@@ -89,6 +108,15 @@ def run(binary, service, previous):
             self.assertNotEqual(a["channelId"], b["channelId"])
             self.assertNotEqual(a["sessionId"], b["sessionId"])
             self.assertEqual(self.invoke("one", "status", "status")["session"], "first")
+            # No network means no fallback to a stale local assignment.
+            proxy = self.env["HTTPS_PROXY"]
+            self.env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+            try:
+                offline = self.invoke("one", "temporarily_unavailable", "status")
+                self.assertNotIn("session", offline)
+                self.assertNotIn("signedIn", offline)
+            finally:
+                self.env["HTTPS_PROXY"] = proxy
             self.assertFalse(self.invoke("one", "sessions", "sessions", profile="other")["sessions"])
             self.assertEqual(self.invoke("two", "status", "status")["session"], "second")
             profile = self.invoke(None, "status", "status")
@@ -108,6 +136,7 @@ def run(binary, service, previous):
                 self.assertEqual((reply["channelId"], reply["uptimeMs"]), (channel["channelId"], 100 + i))
             self.assertIn(requests[0], [op["requestId"] for op in self.invoke("one", "status", "status")["operations"]])
             self.invoke("one", "ok", "ping", "--request-id", requests[0])
+            self.invoke("one", "ok", "cancel", "--request-id", requests[0])
             self.invoke("one", "request_not_found", "ping", "--request-id", a["requestId"])
             self.assertEqual(self.database_sql("SELECT count(*) FROM nearic.status_operation"), "2")
 
@@ -118,6 +147,7 @@ def run(binary, service, previous):
             self.assertEqual(moved["channelId"], a["channelId"])
             self.invoke("three", "request_conflict", "connect", "--session", "first", "--transfer", stale)
             self.invoke("one", "connect_required", "ping")
+            self.invoke("one", "request_conflict", "continue", "--request-id", a["requestId"])
             self.invoke("two", "disconnected", "disconnect")
             self.assertNotIn("session", self.invoke("two", "status", "status"))
             self.invoke("one", "connected", "connect", "--session", a["sessionId"])
@@ -145,6 +175,39 @@ def run(binary, service, previous):
             stopped = self.invoke("chat", "cancelled", "cancel", "--request-id", first["requestId"])
             self.assertTrue(stopped["mayHaveStarted"])
             self.assertTrue(self.invoke("chat", "cancelled", "continue", "--request-id", first["requestId"])["mayHaveStarted"])
+            # The same named session can have two outstanding moves with
+            # different destinations. Recover both entirely from new processes.
+            selected = self.invoke("chat", "connected", "connect", "--session", "desk", "--device", pilot.DEVICE_A)
+            local_db = next(self.credential_directory.rglob("routes.sqlite3"), None)
+            if local_db:
+                # Interrupt receipt cleanup after the first move reaches the
+                # service. Only that move remains in the local recovery journal.
+                with sqlite3.connect(local_db) as local:
+                    local.execute("""CREATE TRIGGER lose_move BEFORE DELETE ON session_attempts
+                                     BEGIN SELECT RAISE(ABORT,'lost move'); END""")
+            self.invoke("next", "temporarily_unavailable" if local_db else "transfer_required",
+                        "connect", "--session", "desk", "--device", pilot.DEVICE_A)
+            if local_db:
+                with sqlite3.connect(local_db) as local:
+                    local.execute("DROP TRIGGER lose_move")
+            self.invoke("next", "transfer_required", "connect", "--session", "desk", "--device", pilot.DEVICE_B)
+            pending = self.invoke("next", "operation_required", "continue")
+            moves = {}
+            for op in pending["operations"]:
+                move = self.invoke("next", "transfer_required", "continue", "--request-id", op["requestId"])
+                self.assertEqual(move["effect"], "move_session")
+                self.assertEqual(move["device"], {"deviceId": move["deviceId"], "name": move["deviceName"]})
+                self.assertEqual(move["sessionId"], selected["sessionId"])
+                self.assertNotIn("previousContextKey", move)
+                moves[move["deviceId"]] = move["transfer"]
+            self.assertEqual(set(moves), {pilot.DEVICE_A, pilot.DEVICE_B})
+            self.invoke("next", "request_conflict", "connect", "--session", "desk",
+                        "--device", pilot.DEVICE_B, "--transfer", moves[pilot.DEVICE_A])
+            self.assertEqual(self.invoke("chat", "status", "status")["deviceId"], pilot.DEVICE_A)
+            self.invoke("next", "connected", "connect", "--session", "desk",
+                        "--device", pilot.DEVICE_B, "--transfer", moves[pilot.DEVICE_B])
+            self.assertEqual(self.invoke("next", "status", "status")["deviceId"], pilot.DEVICE_B)
+            self.assertNotIn("session", self.invoke("chat", "status", "status"))
             self.database_sql("UPDATE nearic.connector_grant SET revoked_at=clock_timestamp()")
             self.invoke("chat", "access_revoked", "status")
             self.assertFalse(self.invoke("chat", "status", "status")["signedIn"])
@@ -166,9 +229,29 @@ def run(binary, service, previous):
             self.invoke("one", "upgrade_required", "status")
             prompt = self.invoke("one", "authorization_pending", "connect")
             self.approve(prompt)
+            db, = self.credential_directory.rglob("routes.sqlite3")
+            # Interrupt the local commit after the real service has accepted
+            # the snapshot. The same receipt must finish the migration on retry.
+            with sqlite3.connect(db) as local:
+                local.execute("""CREATE TRIGGER lose_ack BEFORE UPDATE OF snapshot ON session_imports
+                                 WHEN NEW.snapshot IS NULL BEGIN SELECT RAISE(ABORT,'lost ack'); END""")
+            self.invoke("one", "temporarily_unavailable", "continue", "--request-id", prompt["requestId"])
+            self.assertEqual(self.database_sql("SELECT count(*) FROM nearic.connector_session"), "2")
+            with sqlite3.connect(db) as local:
+                self.assertEqual(local.execute("SELECT count(*) FROM local_sessions").fetchone(), (2,))
+                payload, = local.execute("SELECT snapshot FROM session_imports").fetchone()
+                snapshot = json.loads(payload)
+                self.assertEqual(len(snapshot["assignments"]), 2)
+                self.assertEqual(len(snapshot["detached"]), 1)
+                for item in snapshot["assignments"]:
+                    self.assertIn("generationKey", item)
+                    self.assertIn("selectionKey", item)
+                for private in (b'"first"', b'"second"', b'"host"', b'"one"', b'"two"'):
+                    self.assertNotIn(private, payload)
+                local.execute("DROP TRIGGER lose_ack")
             restored = self.invoke("one", "connected", "continue", "--request-id", prompt["requestId"])
             self.assertEqual((restored["channelId"], restored["session"]), (a["channelId"], "first"))
-            db, = self.credential_directory.rglob("routes.sqlite3")
+            self.assertEqual(self.database_sql("SELECT count(*) FROM nearic.connector_session"), "2")
             with sqlite3.connect(db) as local:
                 self.assertEqual(local.execute("SELECT snapshot FROM session_imports").fetchall(), [(None,)])
                 self.assertEqual(local.execute("SELECT count(*) FROM local_sessions").fetchone(), (0,))
