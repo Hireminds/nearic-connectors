@@ -117,7 +117,11 @@ cp "$PAYLOAD" "$2"
     install = 'source "$INSTALLER" install && test -n "$NEARIC_SHELL_ID" && cd "$HOME" && nearic --version'
     run(shell, "-c", install, fail=True, CLI_ARCHIVE=str(bad))
     assert not (home / ".local/bin/nearic").exists()
+    state = home / ("Library/Application Support/Nearic" if platform.system() == "Darwin" else ".local/state/nearic")
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o755)
     assert run(shell, "-c", install).splitlines()[-1] == version
+    assert state.stat().st_mode & 0o777 == 0o700
     link = home / ".local/bin/nearic"
     assert digest(link) == digest(binary)
     assert "login" in run(link, "--help")
