@@ -2,17 +2,44 @@
 """Build the Nearic marketplace, Gateway package and OpenAI import archive."""
 
 import argparse
+import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
 from package_common import digest, prepare_release, write_archive, write_checksums, write_json, write_zip
 
 
-URL = "https://nearic.ru/connector/mcp"
+ORIGIN = "https://nearic.ru"
+URL = ORIGIN + "/connector/mcp"
 SCOPE = "nearic:sessions"
 SCHEMAS = "https://agent-plugins.org/schemas/1.0.0/"
 DESCRIPTION = "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity."
+APP_ID_PATTERN = re.compile(r"^asdk_app_[A-Za-z0-9_-]{8,128}$")
+
+INTERFACE = {
+    "displayName": "Nearic",
+    "shortDescription": "Connect conversations to your Nearic BOX, manage sessions, and verify live device status.",
+    "longDescription": (
+        "Connect each conversation to your Nearic BOX through Nearic Service, "
+        "switch or transfer named sessions across chats, and run live device connectivity checks."
+    ),
+    "developerName": "Nearic",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": ORIGIN,
+    "privacyPolicyURL": ORIGIN + "/privacy",
+    "termsOfServiceURL": ORIGIN + "/terms",
+    "defaultPrompt": [
+        "Connect my Nearic BOX to this conversation",
+        "Show my active Nearic session and available sessions",
+        "Ping my Nearic BOX and report firmware and uptime",
+    ],
+    "brandColor": "#070809",
+    "composerIcon": "./assets/nearic-icon.svg",
+    "logo": "./assets/nearic-icon.svg",
+}
 
 
 def contents(source, plugin):
@@ -22,9 +49,36 @@ def contents(source, plugin):
     shutil.copyfile(source / "LICENSE", plugin / "LICENSE")
 
 
-def build(source, root, destination, revision, version):
+def copy_codex_assets(source, plugin):
+    assets = plugin / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source / "distribution/remote/codex/assets/nearic-icon.svg", assets / "nearic-icon.svg")
+
+
+def resolve_openai_app_id(source, cli_app_id):
+    app_id = cli_app_id
+    if app_id is None:
+        config_path = source / "distribution/remote/codex/openai-app.json"
+        if config_path.exists():
+            app_id = json.loads(config_path.read_text(encoding="utf-8")).get("id")
+    if app_id is None:
+        return None
+    if not isinstance(app_id, str) or not APP_ID_PATTERN.fullmatch(app_id):
+        raise ValueError(f"invalid OpenAI ChatGPT App ID: {app_id!r}")
+    return app_id
+
+
+def build(source, root, destination, revision, version, openai_app_id=None):
     marketplace = "nearic"
-    metadata = {"revision": revision, "version": version, "endpoint": URL, "scope": SCOPE, "marketplace": marketplace}
+    app_id = resolve_openai_app_id(source, openai_app_id)
+    metadata = {
+        "revision": revision,
+        "version": version,
+        "endpoint": URL,
+        "scope": SCOPE,
+        "marketplace": marketplace,
+        **({"openaiAppId": app_id} if app_id else {}),
+    }
     manifest = {"name": "nearic", "version": version, "description": DESCRIPTION}
     server = {"type": "streamable-http", "url": URL}
 
@@ -33,11 +87,22 @@ def build(source, root, destination, revision, version):
     catalog = root / "nearic-catalog"
     plugin = catalog / "plugins/codex"
     contents(source, plugin)
-    write_json(plugin / ".codex-plugin/plugin.json", {
-        **manifest, "author": {"name": "Nearic"}, "license": "MIT",
-        "homepage": "https://nearic.ru", "skills": "./skills/", "mcpServers": "./.mcp.json",
-    })
+    copy_codex_assets(source, plugin)
+    codex_manifest = {
+        **manifest,
+        "author": {"name": "Nearic", "url": ORIGIN},
+        "license": "MIT",
+        "homepage": ORIGIN,
+        "repository": "https://github.com/Hireminds/nearic-connectors",
+        "skills": "./skills/",
+        "mcpServers": "./.mcp.json",
+        **({"apps": "./.app.json"} if app_id else {}),
+        "interface": INTERFACE,
+    }
+    write_json(plugin / ".codex-plugin/plugin.json", codex_manifest)
     write_json(plugin / ".mcp.json", {"mcpServers": {"nearic": {**server, "scopes": [SCOPE]}}})
+    if app_id:
+        write_json(plugin / ".app.json", {"apps": {"nearic": {"id": app_id}}})
     write_json(catalog / ".agents/plugins/marketplace.json", {
         "name": marketplace, "plugins": [{
             "name": "nearic", "source": {"source": "local", "path": "./plugins/codex"},
@@ -83,8 +148,20 @@ def build(source, root, destination, revision, version):
     # The Agent Plugins importer uses root manifests and OpenAI extensions.
     portable = root / "openai"
     contents(source, portable)
-    write_json(portable / "plugin.json", {"$schema": SCHEMAS + "plugin.schema.json", **manifest})
-    auth = {"type": "oauth", "client": {"mode": "dcr"}, "baseScopes": [SCOPE]}
+    copy_codex_assets(source, portable)
+    write_json(portable / "plugin.json", {
+        "$schema": SCHEMAS + "plugin.schema.json",
+        **manifest,
+        "extensions": {"com.openai": {"interface": INTERFACE}},
+    })
+    auth = {
+        "type": "oauth",
+        "authorizationUrl": ORIGIN + "/oauth/mcp/authorize",
+        "tokenUrl": ORIGIN + "/oauth/mcp/token",
+        "registrationUrl": ORIGIN + "/oauth/mcp/register",
+        "client": {"mode": "dcr"},
+        "baseScopes": [SCOPE],
+    }
     write_json(portable / "mcp.json", {
         "$schema": SCHEMAS + "mcp.schema.json",
         "mcpServers": {"nearic": {**server, "extensions": {"com.openai": {"auth": auth}}}},
@@ -97,8 +174,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nearic-plugins-") as temporary:
         root = Path(temporary)
         parser = argparse.ArgumentParser(description=__doc__)
-        _, revision, version, source, destination = prepare_release(parser, root)
-        build(source, root, destination, revision, version)
+        parser.add_argument("--openai-app-id", help="optional ChatGPT App ID (asdk_app_...) to bind via .app.json")
+        args, revision, version, source, destination = prepare_release(parser, root)
+        build(source, root, destination, revision, version, openai_app_id=args.openai_app_id)
 
 
 if __name__ == "__main__":

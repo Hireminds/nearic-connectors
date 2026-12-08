@@ -59,7 +59,9 @@ def discover(server, thread):
     nearic, = [entry for entry in result["data"] if entry["name"] == host.SERVER]
     assert set(nearic["tools"]) == TOOLS, "unexpected tool list after consent"
     for tool in nearic["tools"].values():
-        assert set(tool["inputSchema"].get("properties", {})) <= {"session", "transfer", "deviceId", "requestId"}
+        assert set(tool["inputSchema"].get("properties", {})) <= {
+            "session", "transfer", "deviceId", "requestId", "chatKey",
+        }
 
 
 def run(codex, assets, url, cert, consent, exercise, *, use_git=False):
