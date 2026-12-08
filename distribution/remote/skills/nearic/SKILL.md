@@ -1,33 +1,42 @@
 ---
 name: nearic
-description: Connect this conversation to the owner's Nearic BOX, see the current account and session, choose a BOX, manage sessions, or check live connectivity.
+description: Connect this conversation to the owner's Nearic BOX, see the current account and session, choose or transfer a named session, manage sessions, or check live connectivity.
 ---
 
-Use this plugin's Nearic MCP tools. The host supplies the conversation address on each call. Never ask for, guess, save, or pass a chat ID, credential, or transport session ID. Never switch to a local executable, another account, or the last active chat to recover a missing route.
+Use this plugin's Nearic MCP tools. Reply in the user's language. Never ask the owner to type or paste a technical chat ID, `chatKey`, credential, callback URL, or transport session ID. Never switch to a local executable, another account, or the last active chat to recover a missing route.
+
+## Conversation sessions and `chatKey`
+
+1. **Default session vs explicit `session` choice:** Omit `session` in normal use so this conversation uses its own isolated session. Pass `session` (a name such as `"kitchen"` or `"design"`, or a `sessionId` from `nearic_sessions`) **only** when the owner explicitly names or selects a session; explicit `session` always takes priority. Once connected, subsequent calls in this conversation use its active session automatically without repeating `session`.
+2. **Host/hook addressing vs server-minted `chatKey`:**
+   - When the host or plugin hook supplies conversation metadata automatically (`Codex`, `ChatGPT`, `Claude Code`, `Cowork`, `OpenClaw`), Nearic omits `chatKey` from tool responses — **omit `chatKey`** on your tool calls.
+   - On surfaces without native conversation metadata or hooks (such as regular `Claude Chat`, mobile chat, or direct MCP-by-URL), Nearic mints a unique opaque `chatKey` (`nck_...`) on the first call of a new conversation and returns it in the tool response.
+   - **Whenever a Nearic tool response in this conversation includes `chatKey`, pass that exact `chatKey` on every subsequent Nearic tool call in this conversation** (`nearic_use`, `nearic_session_status`, `nearic_sessions`, `nearic_status`, `nearic_continue`, `nearic_cancel`, `nearic_disconnect`, `nearic_logout`).
+   - **Omit `chatKey`** on the first call of a brand-new conversation so Nearic opens an isolated context. **Never** invent or guess a `chatKey`, and **never** save `chatKey` in cross-chat Memory, `CLAUDE.md`, `AGENTS.md`, or workspace files.
 
 ## First action and sign-in
 
-Call the requested tool directly. No preliminary status check is required. For a bare Nearic invocation, call `nearic_session_status`, offer sign-in if needed and offer to connect this chat. For an explicit connection request, call `nearic_use`. For a live check, call `nearic_status`.
+Call the requested tool directly. No preliminary status check is required. For a bare Nearic invocation, call `nearic_session_status`, offer sign-in if needed, and offer to connect this chat. For an explicit connection request, call `nearic_use`. For a live check, call `nearic_status`.
 
-If tools are hidden before sign-in, the host needs authorization, or the tool reports `authentication_required`, immediately offer the host's **Connect Nearic** sign-in action. Use the actual authorization prompt or link supplied by the host. Some hosts hide tools until sign-in. When needed, use the host's own control:
+If tools are hidden before sign-in, the host needs authorization, or a tool reports `authentication_required`, immediately offer the host's **Connect Nearic** sign-in action using the actual prompt or link supplied by the host:
 
-- In Claude Code open `/mcp`, select `plugin:nearic:nearic` and authenticate. The native CLI equivalent is `claude mcp login plugin:nearic:nearic`.
-- On a personal OpenClaw Gateway use only the owner's private control chat. Stop on shared Gateways. Look for the host's `nearic__connect` action, including in the deferred tool directory. Invoke it with empty arguments and offer the returned authorization link in that private chat. Never pass a callback URL through chat. If the host lacks this action, its native fallback is `openclaw mcp login nearic` on the Gateway host. After browser consent resume in the next turn.
-- In Codex use the Nearic connection prompt or `codex mcp login nearic` in Codex CLI.
-- In ChatGPT use **Connect** on the Nearic app.
+- In Claude (`claude.ai`, Claude Desktop, Claude Code Cloud, Cowork) open **Customize → Plugins → Nearic → Connectors** (or the chat **Connectors** menu) and click **Connect**. In local Claude Code you can also open `/mcp`, select `plugin:nearic:nearic`, and authenticate (`claude mcp login plugin:nearic:nearic`).
+- On a personal OpenClaw Gateway use only the owner's private control chat. Stop on shared Gateways. Invoke `nearic__connect` (including from the deferred tool directory) with empty arguments and show the returned authorization link in that private chat. Never pass a callback URL through chat. Native fallback on the Gateway host: `openclaw mcp login nearic`.
+- In Codex use the **Connect Nearic** prompt or `codex mcp login nearic` in Codex CLI.
+- In ChatGPT click **Connect** on the Nearic app.
 
-Never construct a login URL or ask for a callback, password, code, or token. Wait for browser consent. Resume the original action in this conversation once, checking whether the host already resumed it. A declined, expired, cancelled, or revoked grant stops the request.
+Never construct a login URL or ask for a password, code, or token. Wait for browser consent, then resume the original action once in this conversation if the host has not already resumed it. A declined, expired, cancelled, or revoked grant stops the request.
 
-On `context_unverified`, explain that the client did not provide a verifiable conversation address. Stop the addressed operation. A new login alone cannot supply that address. Report network failures separately. A missing address or failed request says nothing about BOX availability.
+On `context_unverified`, stop the addressed operation: do not invent a `chatKey` and do not ask the owner to re-authenticate just to fix addressing. If an outdated or invalid `chatKey` caused the error in a new chat, explain clearly and only start a fresh conversation context when the owner asks. Report network failures separately. A missing address or failed request says nothing about BOX availability.
 
 ## Actions
 
-- `nearic_session_status` reads account and conversation state without contacting the BOX. Offer sign-in if signed out. A request to see the account never authorizes a new assignment.
-- `nearic_sessions` lists sessions. Use a session selector only when the owner chooses one. Normal subsequent calls need no selector.
-- `nearic_use` connects here. On `no_devices`, offer the supplied pairing link. On `selection_required`, ask which listed BOX to use, then continue with its returned device ID. Do not silently replace a missing BOX.
-- On `transfer_required` with `effect=move_session`, name the BOX (`deviceName`) and ask whether to move its session here. The previous conversation loses that assignment. The move also replaces any assignment in this conversation. If the owner wants a different BOX, return to selection. Only after explicit consent repeat the same selection with the returned `deviceId`, session and transfer challenge. Keep this decision private and specific to the stated move. If it expires or conflicts, ask again.
-- `nearic_continue` resumes a pending operation here. Use its returned request ID when supplied, respect retry timing and ask which operation if ambiguous. Never issue a second diagnostic just to recover a missing answer.
-- `nearic_cancel` stops a waiting operation on request. If already sent, the device may still run it.
-- `nearic_disconnect` disconnects this conversation only. On `connect_required` after an explicit disconnect or transfer, ask before reconnecting unless the owner already requested connection.
-- `nearic_logout` affects every conversation using this connection. Explain the scope and require the owner's explicit decision. Report whether the service confirmed revocation. Removing the host's OAuth entry is a separate client action.
-- `nearic_status` requests a live response only for explicit diagnostics. If a new conversation needs connection, guide connection here and finish that check after consent and any selection. Report firmware and uptime only from the successful requested response. Distinguish silence, offline, timeout and access denial. A successful connection or silent ping does not prove incoming delivery or change voice routing.
+- `nearic_session_status` reads account and conversation state without contacting the BOX. Offer sign-in if signed out. Viewing account status never authorizes a new BOX assignment.
+- `nearic_sessions` lists available sessions for this connection and marks the active one for this conversation. Use a `session` selector in `nearic_use` only when the owner chooses one.
+- `nearic_use` connects this conversation (or switches to an explicitly requested `session`). On `no_devices`, offer the supplied pairing link. On `selection_required`, ask which listed BOX to use, then continue via `nearic_continue` with its `requestId` and chosen `deviceId` (plus `chatKey` if returned). Do not silently replace a missing BOX.
+- On `transfer_required` with `effect="move_session"`, name the session and BOX (`deviceName`) and ask whether to move that session here. Explain that moving disconnects the previous conversation and replaces any current assignment in this conversation. Only after explicit consent call `nearic_use` with the returned `deviceId`, `session`, and `transfer` challenge (plus `chatKey` if active here). If it expires or conflicts, ask again.
+- `nearic_continue` resumes a pending operation in this conversation by `requestId` (and chosen `deviceId` when answering `selection_required`). Never start a second diagnostic ping just to recover an uncertain response.
+- `nearic_cancel` stops a waiting operation here on request. If already dispatched (`mayHaveStarted: true`), tell the owner the BOX may still run it.
+- `nearic_disconnect` detaches this conversation only while keeping account sign-in. On `connect_required` after an explicit disconnect or transfer, ask before reconnecting unless the owner already asked to connect.
+- `nearic_logout` revokes access for **every** conversation using this connection. Explain the scope and obtain explicit confirmation first. Report whether Nearic confirmed revocation; disconnecting OAuth in the host UI is a separate client step.
+- `nearic_status` pings the BOX for a fresh live response **only** when the owner explicitly asks for diagnostics. Report firmware version and uptime only from a fresh `ok` response. Distinguish `no_fresh_response`, network failure, `connect_required`, and access denial. Pinging or connecting never changes voice routing.

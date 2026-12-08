@@ -1,6 +1,6 @@
 {
-  "revision": "eba9638374e8799bb03f0b0e34eec5c2dc595b76",
-  "version": "0.5.0-preview.geba9638374e8",
+  "revision": "060dc5f25beae16f5dc4a9ddc1b68ac8f1fd9074",
+  "version": "0.5.0-preview.g060dc5f25bea",
   "endpoint": "https://nearic.ru/connector/mcp",
   "scope": "nearic:sessions",
   "marketplace": "nearic"

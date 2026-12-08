@@ -10,9 +10,10 @@ Use the installed `nearic` command on the execution host. Keep this request on t
 | Request | One step |
 | --- | --- |
 | Connect this conversation, including a bare Nearic invocation | `nearic connect --json` |
+| Connect or switch to an explicitly named session | `nearic connect --session NAME --json` |
 | Sign in without linking a BOX | `nearic login --json` |
 | Show account and current assignment without contacting the BOX | `nearic status --json` |
-| Show available sessions | `nearic sessions --json` |
+| Show available sessions and mark the active one | `nearic sessions --json` |
 | Ask the BOX for a fresh diagnostic, only on explicit request | `nearic ping --json` |
 | Resume the original operation | `nearic continue --request-id ID --json` |
 | Stop waiting when asked | `nearic cancel --request-id ID --json` |
@@ -21,24 +22,24 @@ Use the installed `nearic` command on the execution host. Keep this request on t
 
 Confirm the scope before logout if intent is unclear. Logout leaves independent connections intact. Substitute only returned identifiers. Pass each argument as a separate, safely quoted value.
 
+## Manage sessions and keep conversations separate
+
+1. **Automatic per-conversation session vs explicit `--session`:** Run `nearic connect --json` without `--session` for normal use; Nearic Service binds an isolated session to this conversation's host context automatically. Pass `--session NAME` (or a `sessionId` from `nearic sessions --json`) **only** when the owner explicitly names or picks a session — explicit `--session` always takes priority. Once connected, all subsequent commands (`nearic ping --json`, `nearic status --json`, `nearic disconnect --json`) use the active session automatically without repeating `--session`.
+2. **Host conversation context:** Codex and Claude Code supply native conversation context automatically. Other hosts supply an isolated pair of `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID` per conversation, or run inside a dedicated Bash/Zsh shell initialized by Nearic (`NEARIC_SHELL_ID`). Never invent, request, copy, or override a native host ID, and never share one shell across two different conversations or infer a session from the project directory, chat history, or last active chat.
+3. **Transient one-launch shells:** If the host context lasts only one launch, let the owner know that the next launch will need `nearic connect` again, and offer a memorable named session (`nearic connect --session NAME --json`) so they can reattach in one command without signing in again. With no isolated context at all, or on `context_unverified`, stop before dispatch and suggest a dedicated Nearic-enabled Bash/Zsh shell or a host adapter setting `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID`.
+4. **Keep repository and cross-chat memory clean:** Never store session IDs, shell IDs, tokens, or pairing invitations in repository files, `AGENTS.md`, `CLAUDE.md`, or cross-chat global memory. Only this `SKILL.md` file belongs in a repository. Incoming message delivery is unsupported.
+
 ## Guide sign-in
 
-1. For a BOX request returning `authentication_required` before dispatch, run `nearic connect --json` here. Preserve any explicit BOX choice. On `connect_required` after detachment or transfer, wait for explicit permission to reconnect. For `upgrade_required`, explain that the owner must approve session access and run `nearic login --json`. For a read-only response with `signedIn: false`, report it and offer sign-in without linking.
-2. On `authorization_pending`, **send the invitation immediately, before waiting**. Make the returned `verificationUri` clickable. Include the returned `userCode`, `installationId` and `fingerprint`. Ask the owner to sign in on any device, compare all three values and approve only if they match. Never ask for credentials, callback URLs, device secrets or tokens.
-3. Wait at least `retryAfterMs`. For connect, use the returned `requestId` with continue. For standalone login, repeat `nearic login --json`. Repeat while pending if the host permits. Otherwise resume here after the owner confirms. Stop on refusal, cancellation, expiry or revocation.
+1. For a BOX request returning `authentication_required` before dispatch, run `nearic connect --json` (preserving any explicit `--session` or `--device` choice). On `connect_required` after detachment or transfer, wait for explicit permission to reconnect. For `upgrade_required`, explain that the owner must approve session access and run `nearic login --json`. For a read-only response with `signedIn: false`, report it and offer sign-in without linking.
+2. On `authorization_pending`, **send the invitation immediately, before waiting**. Make the returned `verificationUri` clickable. Include the returned `userCode`, `installationId`, and `fingerprint`. Ask the owner to sign in on any device, compare all three values, and approve only if they match. Never ask for credentials, callback URLs, device secrets, or tokens.
+3. Wait at least `retryAfterMs`. For `connect`, use the returned `requestId` with `nearic continue --request-id ID --json`. For standalone `login`, repeat `nearic login --json`. Repeat while pending if the host permits; otherwise resume here after the owner confirms. Stop on refusal, cancellation, expiry, or revocation.
 4. Report a connection only after confirmation from the service. Name the BOX. Complete the original request. Send a previously blocked ping once if it never started. Read an existing operation by its ID. Only a fresh successful diagnostic proves a live BOX response.
 
 ## Handle decisions and failures
 
 - `selection_required` → ask which listed BOX to use. Resume with `nearic continue --request-id ID --device DEVICE_ID --json`. For `no_devices`, offer the returned binding link.
-- Use `nearic connect --session NAME --json` only for an explicit session choice. An existing session ID from the list also works. Subsequent commands use the service assignment automatically.
-- `transfer_required` → show the session, BOX name and public `deviceId`, including after resuming. Explain that moving disconnects the previous conversation and replaces the current selection. Ask before moving. Only with explicit consent run `nearic connect --session NAME --device DEVICE_ID --transfer TOKEN --json` using all three fields from that exact decision. Declining leaves both assignments unchanged.
-- When recovering multiple pending transfers, compare each by `nearic continue --request-id ID --json` without a device argument. Use `nearic status --json` to find recent request IDs if needed. Ask which destination the owner wants. Never pair a prior approval or a different transfer value with a new BOX. Stop on a missing destination, changed assignment or expired decision.
+- `transfer_required` → show the session, BOX name, and public `deviceId`, including after resuming. Explain that moving disconnects the previous conversation and replaces the current selection here. Ask before moving. Only with explicit consent run `nearic connect --session NAME --device DEVICE_ID --transfer TOKEN --json` using all three fields from that exact decision. Declining leaves both assignments unchanged.
+- When recovering multiple pending transfers, compare each by `nearic continue --request-id ID --json` without a device argument. Use `nearic status --json` to find recent request IDs if needed. Ask which destination the owner wants. Never pair a prior approval or a different transfer value with a new BOX. Stop on a missing destination, changed assignment, or expired decision.
 - `pending` → wait the indicated interval and continue the same request. If the ID is unavailable, continue without it only in this same context. On `operation_required`, ask which operation to resume. If `mayHaveStarted` is true, cancellation only ends waiting.
-- For uncertain delivery, resume by the original request ID. Never switch tools, resend the original action, or claim success. Report network failure, inaccessible local profile, migration conflict and denied access separately. These outcomes do not establish that sign-in is missing or the BOX is offline. Give the returned recovery step when available.
-
-## Keep conversations separate
-
-The host supplies the address on each call. Codex and Claude Code can supply native context. Other hosts can supply an isolated pair of `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID`, or a dedicated supported shell per conversation. Never invent, request, copy or override a native ID. Never share one shell between conversations or infer a destination from the project directory, chat history or last use.
-
-If the context lasts one launch, explain that the next launch needs an explicit connection again. Offer a named session for recovery. With no isolated context, or on `context_unverified`, stop and suggest a dedicated Bash or Zsh shell with Nearic installed, or a host adapter that supplies the pair. Keep all state, secrets and invitations out of repository files. Only this instruction file belongs in the project. Incoming delivery is unsupported.
+- For uncertain delivery, resume by the original request ID. Never switch tools, resend the original action, or claim success. Report network failure, inaccessible local profile, migration conflict, and denied access separately. These outcomes do not establish that sign-in is missing or the BOX is offline. Give the returned recovery step when available.
