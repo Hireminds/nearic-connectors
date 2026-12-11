@@ -24,6 +24,7 @@ type AccountSessionHint struct {
 type LocalConversationCandidate struct {
 	ConversationID string
 	ProjectDir     string
+	Platform       string
 }
 
 var trailingUUIDInFilename = regexp.MustCompile(`([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})`)
@@ -47,6 +48,10 @@ func MatchAccountSessionsToLocal(
 	if len(accountSessions) == 0 || len(candidates) == 0 {
 		return nil
 	}
+	normPlatform := normalizePlatformKey(platform)
+	if normPlatform == "auto" {
+		normPlatform = ""
+	}
 	var matched []BridgeSessionBinding
 	seenSession := make(map[string]bool, len(accountSessions))
 
@@ -58,6 +63,10 @@ func MatchAccountSessionsToLocal(
 			continue
 		}
 		for _, cand := range candidates {
+			candPlat := normalizePlatformKey(cand.Platform)
+			if normPlatform != "" && candPlat != "" && candPlat != normPlatform {
+				continue
+			}
 			rawID := strings.TrimSpace(cand.ConversationID)
 			lowerID := strings.ToLower(rawID)
 			if !channelUUID.MatchString(lowerID) {
@@ -68,13 +77,23 @@ func MatchAccountSessionsToLocal(
 				variants = append(variants, rawID)
 			}
 			hit := false
+			resolvedPlat := candPlat
 			for _, idVariant := range variants {
-				if mcpOpaqueKey("mcp-context-v1", hint.SourceKey, idVariant) == hint.ContextKey {
+				if (normPlatform == "" || normPlatform == "codex") && (candPlat == "" || candPlat == "codex") &&
+					mcpOpaqueKey("mcp-context-v1", hint.SourceKey, idVariant) == hint.ContextKey {
 					hit = true
+					if resolvedPlat == "" {
+						resolvedPlat = "codex"
+					}
 					break
 				}
-				if platform == "claude" && mcpOpaqueKey("mcp-context-v1", hint.SourceKey, "claude-code", idVariant) == hint.ContextKey {
+				if (normPlatform == "" || normPlatform == "claude") && (candPlat == "" || candPlat == "claude") &&
+					(mcpOpaqueKey("mcp-context-v1", hint.SourceKey, "claude-code", idVariant) == hint.ContextKey ||
+						mcpOpaqueKey("mcp-context-v1", hint.SourceKey, idVariant) == hint.ContextKey) {
 					hit = true
+					if resolvedPlat == "" {
+						resolvedPlat = "claude"
+					}
 					break
 				}
 			}
@@ -86,6 +105,7 @@ func MatchAccountSessionsToLocal(
 					ContextKey:       hint.ContextKey,
 					ConversationID:   lowerID,
 					ProjectDir:       cand.ProjectDir,
+					Platform:         resolvedPlat,
 					VoiceWakeCapable: true,
 				})
 				break
@@ -95,29 +115,49 @@ func MatchAccountSessionsToLocal(
 	return matched
 }
 
-// ScanLocalConversations discovers local Codex or Claude Code conversations on the host filesystem & environment.
+// DetectLocalConversationPlatform inspects local conversation logs to identify whether a UUID belongs to Codex or Claude Code.
+func DetectLocalConversationPlatform(conversationID string) string {
+	norm := strings.ToLower(strings.TrimSpace(conversationID))
+	if norm == "" {
+		return ""
+	}
+	for _, c := range ScanLocalConversations("") {
+		if c.ConversationID == norm && c.Platform != "" {
+			return c.Platform
+		}
+	}
+	return ""
+}
+
+// ScanLocalConversations discovers local Codex and/or Claude Code conversations on the host filesystem & environment.
+// Passing "" or "auto" scans both Codex and Claude Code simultaneously.
 func ScanLocalConversations(platform string) []LocalConversationCandidate {
-	byID := make(map[string]LocalConversationCandidate)
-	addCandidate := func(id, projectDir string) {
+	normPlatform := normalizePlatformKey(platform)
+	if normPlatform == "auto" {
+		normPlatform = ""
+	}
+	byKey := make(map[string]LocalConversationCandidate)
+	addCandidate := func(plat, id, projectDir string) {
 		norm := strings.ToLower(strings.TrimSpace(id))
 		if !channelUUID.MatchString(norm) {
 			return
 		}
-		existing, ok := byID[norm]
+		k := plat + ":" + norm
+		existing, ok := byKey[k]
 		if !ok || (existing.ProjectDir == "" && projectDir != "") {
-			byID[norm] = LocalConversationCandidate{
+			byKey[k] = LocalConversationCandidate{
 				ConversationID: norm,
 				ProjectDir:     projectDir,
+				Platform:       plat,
 			}
 		}
 	}
 
 	home, _ := os.UserHomeDir()
-	switch platform {
-	case "codex":
+	if normPlatform == "" || normPlatform == "codex" {
 		if envThread := os.Getenv("CODEX_THREAD_ID"); envThread != "" {
 			cwd, _ := os.Getwd()
-			addCandidate(envThread, cwd)
+			addCandidate("codex", envThread, cwd)
 		}
 		var roots []string
 		if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
@@ -134,16 +174,17 @@ func ScanLocalConversations(platform string) []LocalConversationCandidate {
 				matches := trailingUUIDInFilename.FindAllString(d.Name(), -1)
 				if len(matches) > 0 {
 					convID := matches[len(matches)-1]
-					addCandidate(convID, extractJSONLCwd(path))
+					addCandidate("codex", convID, extractJSONLCwd(path))
 				}
 				return nil
 			})
 		}
+	}
 
-	case "claude":
+	if normPlatform == "" || normPlatform == "claude" {
 		if envSession := os.Getenv("CLAUDE_CODE_SESSION_ID"); envSession != "" {
 			cwd, _ := os.Getwd()
-			addCandidate(envSession, cwd)
+			addCandidate("claude", envSession, cwd)
 		}
 		var roots []string
 		if cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
@@ -159,15 +200,15 @@ func ScanLocalConversations(platform string) []LocalConversationCandidate {
 				}
 				base := strings.TrimSuffix(d.Name(), ".jsonl")
 				if channelUUID.MatchString(strings.ToLower(base)) {
-					addCandidate(base, extractJSONLCwd(path))
+					addCandidate("claude", base, extractJSONLCwd(path))
 				}
 				return nil
 			})
 		}
 	}
 
-	out := make([]LocalConversationCandidate, 0, len(byID))
-	for _, c := range byID {
+	out := make([]LocalConversationCandidate, 0, len(byKey))
+	for _, c := range byKey {
 		out = append(out, c)
 	}
 	return out

@@ -34,8 +34,9 @@ const (
 )
 
 var (
-	ErrVoiceAuthRevoked  = errors.New("voice bridge access revoked")
-	ErrVoiceAuthRequired = errors.New("voice bridge sign-in required")
+	ErrVoiceAuthRevoked     = errors.New("voice bridge access revoked")
+	ErrVoiceAuthRequired    = errors.New("voice bridge sign-in required")
+	ErrVoiceNoBoundSessions = errors.New("voice bridge has no bound sessions")
 )
 
 type VoiceBridgeAuth struct {
@@ -49,12 +50,15 @@ type VoiceBridgeOptions struct {
 	TLSConfig               *tls.Config
 	AuthProvider            func(ctx context.Context) (VoiceBridgeAuth, error)
 	RefreshAuthProvider     func(ctx context.Context) (VoiceBridgeAuth, error)
+	ReloadLocalSessions     func(ctx context.Context) ([]BridgeSessionBinding, error)
 	DiscoverAccountSessions func(accountSessions []AccountSessionHint) []BridgeSessionBinding
 	Adapter                 VoiceRuntimeAdapter
 	InitialSessions         []BridgeSessionBinding
 	PendingCompletionTtlMs  int
 	ReconnectMinDelay       time.Duration
 	ReconnectMaxDelay       time.Duration
+	ExitWhenZeroSessions    bool
+	OnZeroSessions          func()
 	OnStateChange           func(BridgeConnectionState)
 }
 
@@ -77,6 +81,7 @@ type ConnectorVoiceBridge struct {
 	activeWs           *wsClientConn
 	seqByTurn          map[string]int
 	pending            []bufferedCompletion
+	shouldAutoExit     bool
 }
 
 func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, error) {
@@ -196,8 +201,18 @@ func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 		b.setState(BridgeConnecting)
 		wasReady := false
 		err := b.runSingleConnection(ctx, &wasReady)
+		if errors.Is(err, ErrVoiceNoBoundSessions) {
+			b.setState(BridgeDisconnected)
+			if b.opts.OnZeroSessions != nil {
+				b.opts.OnZeroSessions()
+			}
+			return nil
+		}
 		if errors.Is(err, ErrVoiceAuthRevoked) {
 			b.setState(BridgeAuthRevoked)
+			if b.opts.OnZeroSessions != nil {
+				b.opts.OnZeroSessions()
+			}
 			return ErrVoiceAuthRevoked
 		}
 		if ctx.Err() != nil {
@@ -225,6 +240,9 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 	if err != nil {
 		if errors.Is(err, ErrVoiceAuthRevoked) {
 			return ErrVoiceAuthRevoked
+		}
+		if errors.Is(err, ErrVoiceAuthRequired) && b.opts.ExitWhenZeroSessions {
+			return ErrVoiceNoBoundSessions
 		}
 		return err
 	}
@@ -285,6 +303,12 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 	for {
 		opcode, payload, err := ws.readMessage()
 		if err != nil {
+			b.mu.Lock()
+			autoExit := b.shouldAutoExit && len(b.inFlightCount) == 0 && len(b.bindings)+len(b.discoveredBindings) == 0
+			b.mu.Unlock()
+			if autoExit {
+				return ErrVoiceNoBoundSessions
+			}
 			return err
 		}
 		switch opcode {
@@ -303,6 +327,12 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 			if err := b.handleServerJSON(ctx, ws, payload, wasReady); err != nil {
 				if errors.Is(err, ErrVoiceAuthRevoked) {
 					return ErrVoiceAuthRevoked
+				}
+				if errors.Is(err, ErrVoiceNoBoundSessions) {
+					var closeBody [2]byte
+					binary.BigEndian.PutUint16(closeBody[:], 1000)
+					_ = ws.writeFrame(0x8, closeBody[:])
+					return ErrVoiceNoBoundSessions
 				}
 			}
 		}
@@ -351,14 +381,15 @@ func (b *ConnectorVoiceBridge) flushPendingCompletions(ws *wsClientConn) {
 
 func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClientConn, raw []byte, wasReady *bool) error {
 	var msg struct {
-		Type            string               `json:"type"`
-		Code            string               `json:"code"`
-		TurnID          string               `json:"turnId"`
-		SessionID       string               `json:"sessionId"`
-		Transcript      string               `json:"transcript"`
-		Policy          MidWorkPolicy        `json:"midWorkPolicy"`
-		AccountSessions []AccountSessionHint `json:"accountSessions"`
-		Interrupt       *struct {
+		Type             string                `json:"type"`
+		Code             string                `json:"code"`
+		TurnID           string                `json:"turnId"`
+		SessionID        string                `json:"sessionId"`
+		Transcript       string                `json:"transcript"`
+		Policy           MidWorkPolicy         `json:"midWorkPolicy"`
+		ActiveSessionIDs *[]string             `json:"activeSessionIds"`
+		AccountSessions  *[]AccountSessionHint `json:"accountSessions"`
+		Interrupt        *struct {
 			PreviousTurnID     string `json:"previousTurnId"`
 			PlayedMs           int    `json:"playedMs"`
 			SpokenPrefix       string `json:"spokenPrefix"`
@@ -370,13 +401,69 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 	}
 
 	switch msg.Type {
-	case "bridge.ready":
-		if wasReady != nil {
+	case "bridge.ready", "bridge.sessions.sync":
+		isReadyFrame := msg.Type == "bridge.ready"
+		if isReadyFrame && wasReady != nil {
 			*wasReady = true
 		}
 		needResendHello := false
-		if b.opts.DiscoverAccountSessions != nil && len(msg.AccountSessions) > 0 {
-			discovered := b.opts.DiscoverAccountSessions(msg.AccountSessions)
+
+		if !isReadyFrame && b.opts.ReloadLocalSessions != nil {
+			if latestLocal, lerr := b.opts.ReloadLocalSessions(ctx); lerr == nil {
+				nextLocal := make(map[string]BridgeSessionBinding, len(latestLocal))
+				for _, rawItem := range latestLocal {
+					if normItem, nerr := b.normalizeBinding(rawItem); nerr == nil {
+						nextLocal[normItem.SessionID] = normItem
+					}
+				}
+				b.mu.Lock()
+				if len(nextLocal) != len(b.bindings) {
+					needResendHello = true
+				} else {
+					for sid := range nextLocal {
+						if _, ok := b.bindings[sid]; !ok {
+							needResendHello = true
+							break
+						}
+					}
+				}
+				b.bindings = nextLocal
+				b.mu.Unlock()
+			}
+		}
+
+		var activeFilter map[string]bool
+		if msg.ActiveSessionIDs != nil {
+			activeFilter = make(map[string]bool, len(*msg.ActiveSessionIDs))
+			for _, id := range *msg.ActiveSessionIDs {
+				activeFilter[strings.ToLower(strings.TrimSpace(id))] = true
+			}
+		} else if msg.AccountSessions != nil {
+			activeFilter = make(map[string]bool, len(*msg.AccountSessions))
+			for _, s := range *msg.AccountSessions {
+				activeFilter[strings.ToLower(strings.TrimSpace(s.SessionID))] = true
+			}
+		}
+
+		if activeFilter != nil {
+			b.mu.Lock()
+			for sid := range b.bindings {
+				if !activeFilter[sid] {
+					delete(b.bindings, sid)
+					needResendHello = true
+				}
+			}
+			for sid := range b.discoveredBindings {
+				if !activeFilter[sid] {
+					delete(b.discoveredBindings, sid)
+					needResendHello = true
+				}
+			}
+			b.mu.Unlock()
+		}
+
+		if b.opts.DiscoverAccountSessions != nil && msg.AccountSessions != nil {
+			discovered := b.opts.DiscoverAccountSessions(*msg.AccountSessions)
 			nextDisc := make(map[string]BridgeSessionBinding, len(discovered))
 			for _, rawItem := range discovered {
 				if normItem, err := b.normalizeBinding(rawItem); err == nil {
@@ -401,11 +488,31 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			b.discoveredBindings = nextDisc
 			b.mu.Unlock()
 		}
-		b.setState(BridgeReady)
+
+		if isReadyFrame {
+			b.setState(BridgeReady)
+		}
+
+		b.mu.Lock()
+		totalLocal := len(b.bindings) + len(b.discoveredBindings)
+		inFlight := len(b.inFlightCount)
+		if b.opts.ExitWhenZeroSessions && activeFilter != nil && totalLocal == 0 {
+			if inFlight == 0 && len(b.pending) == 0 {
+				b.mu.Unlock()
+				return ErrVoiceNoBoundSessions
+			}
+			b.shouldAutoExit = true
+		} else if totalLocal > 0 {
+			b.shouldAutoExit = false
+		}
+		b.mu.Unlock()
+
 		if needResendHello {
 			_ = b.sendHello(ws)
 		}
-		b.flushPendingCompletions(ws)
+		if isReadyFrame {
+			b.flushPendingCompletions(ws)
+		}
 		return nil
 
 	case "bridge.error":
@@ -425,6 +532,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 					SessionID:      binding.SessionID,
 					ConversationID: binding.ConversationID,
 					ProjectDir:     binding.ProjectDir,
+					Platform:       binding.Platform,
 				})
 			}()
 		}
@@ -480,6 +588,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			SessionID:      pinnedSessionID,
 			ConversationID: binding.ConversationID,
 			ProjectDir:     binding.ProjectDir,
+			Platform:       binding.Platform,
 		}
 		go b.executeTurn(ctx, target, binding, turn)
 	}
@@ -493,6 +602,7 @@ func (b *ConnectorVoiceBridge) executeTurn(
 	turn InboundVoiceTurn,
 ) {
 	defer func() {
+		var closeWs *wsClientConn
 		b.mu.Lock()
 		if b.inFlightCount[target.SessionID] <= 1 {
 			delete(b.inFlightCount, target.SessionID)
@@ -500,7 +610,13 @@ func (b *ConnectorVoiceBridge) executeTurn(
 		} else {
 			b.inFlightCount[target.SessionID]--
 		}
+		if b.shouldAutoExit && len(b.inFlightCount) == 0 && len(b.bindings)+len(b.discoveredBindings) == 0 {
+			closeWs = b.activeWs
+		}
 		b.mu.Unlock()
+		if closeWs != nil {
+			_ = closeWs.Close()
+		}
 	}()
 
 	emit := func(kind OutboundEventKind, text string) {

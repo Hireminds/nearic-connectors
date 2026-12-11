@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -514,6 +515,221 @@ func TestBridgeRefreshesOn401ReassemblesFragmentsAndDiscoversOpaqueAccountSessio
 				t.Fatalf("expected turn_completed to omit duplicate text field, got %v", m)
 			}
 			break
+		}
+	}
+}
+
+func TestMultiAdapterAutoModeLiveSessionSyncAndZeroSessionSelfShutdown(t *testing.T) {
+	codexConv := "11111111-1111-4111-8111-111111111111"
+	claudeConv := "22222222-2222-4222-8222-222222222222"
+	codexSessionID := "aaaa1111-1111-4111-8111-111111111111"
+	claudeSessionID := "bbbb2222-2222-4222-8222-222222222222"
+
+	srcCodex := mcpOpaqueKey("mcp-source-v1", "grant-1", "codex")
+	ctxCodex := mcpOpaqueKey("mcp-context-v1", srcCodex, codexConv)
+
+	srcClaude := mcpOpaqueKey("mcp-source-v1", "grant-2", "claude")
+	ctxClaude := mcpOpaqueKey("mcp-context-v1", srcClaude, "claude-code", claudeConv)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	peers := make(chan *testWsPeer, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				sum := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + wsMagicGUID))
+				accept := base64.StdEncoding.EncodeToString(sum[:])
+				_, _ = c.Write([]byte(
+					"HTTP/1.1 101 Switching Protocols\r\n" +
+						"Upgrade: websocket\r\n" +
+						"Connection: Upgrade\r\n" +
+						"Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
+				))
+				peers <- &testWsPeer{conn: c, br: br, headers: req.Header}
+			}(conn)
+		}
+	}()
+
+	codexTurns := make(chan InboundVoiceTurn, 2)
+	claudeTurns := make(chan InboundVoiceTurn, 2)
+	multi := NewMultiVoiceAdapter(map[string]VoiceRuntimeAdapter{
+		"codex":  &stubVoiceAdapter{kind: AdapterCodex, deliveries: codexTurns},
+		"claude": &stubVoiceAdapter{kind: AdapterClaudeCode, deliveries: claudeTurns},
+	})
+	if multi.AdapterKind() != AdapterAuto || !IsSurfaceVoiceWakeCapable(multi.AdapterKind()) {
+		t.Fatalf("unexpected MultiVoiceAdapter kind/wakeCapable: %v", multi.AdapterKind())
+	}
+
+	candidates := []LocalConversationCandidate{
+		{ConversationID: codexConv, ProjectDir: "/tmp/codex-proj", Platform: "codex"},
+		{ConversationID: claudeConv, ProjectDir: "/tmp/claude-proj", Platform: "claude"},
+	}
+
+	zeroCalled := make(chan struct{}, 1)
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: "ws://" + ln.Addr().String() + ConnectorVoiceWSPath,
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "live-token"}, nil
+		},
+		DiscoverAccountSessions: func(accountSessions []AccountSessionHint) []BridgeSessionBinding {
+			return MatchAccountSessionsToLocal("auto", accountSessions, candidates)
+		},
+		Adapter:              multi,
+		ExitWhenZeroSessions: true,
+		OnZeroSessions: func() {
+			select {
+			case zeroCalled <- struct{}{}:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("new bridge: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- bridge.Run(ctx)
+	}()
+
+	peer := <-peers
+	hello1 := peer.readJSON(t)
+	if hello1["adapter"] != "auto" {
+		t.Fatalf("expected adapter=auto, got %v", hello1["adapter"])
+	}
+
+	// 1. bridge.ready initially binds only the Codex session on this host.
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.ready",
+		"acceptedSessions": []string{},
+		"activeSessionIds": []string{codexSessionID},
+		"accountSessions": []map[string]any{
+			{"sessionId": codexSessionID, "sourceKey": srcCodex, "contextKey": ctxCodex},
+		},
+	})
+	hello2 := peer.readJSON(t)
+	if len(hello2["sessions"].([]any)) != 1 {
+		t.Fatalf("expected 1 bound session after bridge.ready, got %v", hello2["sessions"])
+	}
+
+	// 2. Live bridge.sessions.sync adds a newly connected Claude Code conversation without restarting the daemon!
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.sessions.sync",
+		"activeSessionIds": []string{codexSessionID, claudeSessionID},
+		"accountSessions": []map[string]any{
+			{"sessionId": codexSessionID, "sourceKey": srcCodex, "contextKey": ctxCodex},
+			{"sessionId": claudeSessionID, "sourceKey": srcClaude, "contextKey": ctxClaude},
+		},
+	})
+	hello3 := peer.readJSON(t)
+	if len(hello3["sessions"].([]any)) != 2 {
+		t.Fatalf("expected 2 bound sessions after live bridge.sessions.sync, got %v", hello3["sessions"])
+	}
+
+	// Deliver one turn to Codex and one turn to Claude through the single unified MultiVoiceAdapter!
+	_ = peer.writeJSON(map[string]any{
+		"type":       "bridge.turn.deliver",
+		"turnId":     "33333333-3333-4333-8333-333333333333",
+		"sessionId":  codexSessionID,
+		"transcript": "Запусти тесты в Codex",
+	})
+	select {
+	case got := <-codexTurns:
+		if got.Transcript != "Запусти тесты в Codex" {
+			t.Fatalf("unexpected codex transcript: %s", got.Transcript)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Codex turn delivery")
+	}
+
+	_ = peer.writeJSON(map[string]any{
+		"type":       "bridge.turn.deliver",
+		"turnId":     "44444444-4444-4444-8444-444444444444",
+		"sessionId":  claudeSessionID,
+		"transcript": "Проверь логи в Claude",
+	})
+	select {
+	case got := <-claudeTurns:
+		if got.Transcript != "Проверь логи в Claude" {
+			t.Fatalf("unexpected claude transcript: %s", got.Transcript)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Claude turn delivery")
+	}
+
+	// Drain acks/completions before simulating remote app disconnect of all sessions.
+	deadline := time.Now().Add(2 * time.Second)
+	completedCount := 0
+	for completedCount < 2 && time.Now().Before(deadline) {
+		m := peer.readJSON(t)
+		if m["type"] == "bridge.agent.event" && m["kind"] == "turn_completed" {
+			completedCount++
+		}
+	}
+
+	// 3. Owner disconnects all sessions from the mobile/web app -> server pushes empty bridge.sessions.sync -> daemon self-exits 0!
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.sessions.sync",
+		"activeSessionIds": []string{},
+		"accountSessions":  []map[string]any{},
+	})
+
+	select {
+	case runErr := <-runDone:
+		if runErr != nil {
+			t.Fatalf("expected clean nil exit on 0 remaining sessions, got %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for bridge.Run to self-exit on 0 bound sessions")
+	}
+
+	select {
+	case <-zeroCalled:
+	default:
+		t.Fatal("expected OnZeroSessions hook to run on 0-session self-shutdown")
+	}
+}
+
+func TestVoiceBridgeAutostartInstallAndUninstall(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", tmpHome+"/.config")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("NEARIC_NO_OS_AUTOSTART", "")
+
+	InstallVoiceBridgeAutostart("/opt/nearic/bin/nearic")
+	unitPath := linuxSystemdUserUnitPath()
+	plistPath := macLaunchAgentPath()
+
+	if _, err := net.Listen("tcp", "127.0.0.1:0"); err == nil {
+		// Verify OS-appropriate autostart file was created and then cleanly removed.
+		_, linuxErr := os.Stat(unitPath)
+		_, macErr := os.Stat(plistPath)
+		if linuxErr != nil && macErr != nil {
+			t.Fatalf("expected autostart manifest to be written (linux=%v, mac=%v)", linuxErr, macErr)
+		}
+		UninstallVoiceBridgeAutostart()
+		if _, err := os.Stat(unitPath); !os.IsNotExist(err) {
+			t.Fatalf("expected linux systemd unit removed, got %v", err)
+		}
+		if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
+			t.Fatalf("expected mac LaunchAgent plist removed, got %v", err)
 		}
 	}
 }

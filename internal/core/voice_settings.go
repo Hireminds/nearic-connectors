@@ -114,9 +114,10 @@ func AcquireVoiceBridgeLock(platform string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	norm := normalizePlatformKey(platform)
 	name := "voice-bridge"
-	if platform != "" {
-		name += "-" + platform
+	if norm != "" && norm != "auto" {
+		name += "-" + norm
 	}
 	lockPath := filepath.Join(dir, name+".lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
@@ -200,11 +201,20 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		KeyID:       s.p.KeyID,
 	}
 
-	localCandidates := ScanLocalConversations(platform)
+	normPlatform := normalizePlatformKey(platform)
+	if normPlatform == "auto" {
+		normPlatform = ""
+	}
+	localCandidates := ScanLocalConversations(normPlatform)
 	projectDirByConv := make(map[string]string, len(localCandidates))
+	platformByConv := make(map[string]string, len(localCandidates))
 	for _, c := range localCandidates {
+		convKey := strings.ToLower(c.ConversationID)
 		if c.ProjectDir != "" {
-			projectDirByConv[strings.ToLower(c.ConversationID)] = c.ProjectDir
+			projectDirByConv[convKey] = c.ProjectDir
+		}
+		if c.Platform != "" {
+			platformByConv[convKey] = c.Platform
 		}
 	}
 
@@ -216,7 +226,7 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		return auth, nil, err
 	}
 	type localRoute struct {
-		ns, native, contextKey string
+		ns, native, contextKey, routePlatform string
 	}
 	var routes []localRoute
 	for rows.Next() {
@@ -227,7 +237,11 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		}
 		var pair []string
 		if json.Unmarshal([]byte(item.ns), &pair) == nil && len(pair) == 2 {
-			if platform != "" && pair[0] != platform {
+			item.routePlatform = normalizePlatformKey(pair[0])
+			if normPlatform != "" && item.routePlatform != normPlatform {
+				continue
+			}
+			if normPlatform == "" && item.routePlatform != "codex" && item.routePlatform != "claude" {
 				continue
 			}
 		}
@@ -257,13 +271,18 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 			continue
 		}
 		convNorm := strings.ToLower(strings.TrimSpace(rt.native))
+		resolvedPlat := rt.routePlatform
+		if resolvedPlat == "" {
+			resolvedPlat = platformByConv[convNorm]
+		}
 		bindings = append(bindings, BridgeSessionBinding{
 			SessionID:        reply.SessionID,
 			SourceKey:        srcKey,
 			ContextKey:       rt.contextKey,
 			ConversationID:   rt.native,
 			ProjectDir:       projectDirByConv[convNorm],
-			VoiceWakeCapable: true,
+			Platform:         resolvedPlat,
+			VoiceWakeCapable: resolvedPlat == "codex" || resolvedPlat == "claude",
 		})
 	}
 	return auth, bindings, nil

@@ -11,6 +11,7 @@ import (
 type AdapterKind string
 
 const (
+	AdapterAuto              AdapterKind = "auto"
 	AdapterCodex             AdapterKind = "codex"
 	AdapterClaudeCode        AdapterKind = "claude_code"
 	AdapterOpenClaw          AdapterKind = "openclaw"
@@ -69,7 +70,7 @@ var (
 
 func ValidAdapterKind(kind AdapterKind) bool {
 	switch kind {
-	case AdapterCodex, AdapterClaudeCode, AdapterOpenClaw, AdapterRemoteWebReadonly:
+	case AdapterAuto, AdapterCodex, AdapterClaudeCode, AdapterOpenClaw, AdapterRemoteWebReadonly:
 		return true
 	default:
 		return false
@@ -100,7 +101,7 @@ func ValidWakeWordID(id string) bool {
 
 func IsSurfaceVoiceWakeCapable(kind AdapterKind) bool {
 	switch kind {
-	case AdapterCodex, AdapterClaudeCode, AdapterOpenClaw:
+	case AdapterAuto, AdapterCodex, AdapterClaudeCode, AdapterOpenClaw:
 		return true
 	default:
 		return false
@@ -114,6 +115,7 @@ type BridgeSessionBinding struct {
 	ContextKey       string   `json:"contextKey"`
 	ConversationID   string   `json:"-"`
 	ProjectDir       string   `json:"-"`
+	Platform         string   `json:"-"`
 	VoiceWakeCapable bool     `json:"voiceWakeCapable"`
 	Capabilities     []string `json:"capabilities,omitempty"`
 }
@@ -234,4 +236,102 @@ type BindingTarget struct {
 	SessionID      string
 	ConversationID string
 	ProjectDir     string
+	Platform       string
+}
+
+// MultiVoiceAdapter multiplexes a single background daemon across multiple local runtimes (e.g. Codex + Claude Code).
+type MultiVoiceAdapter struct {
+	adapters map[string]VoiceRuntimeAdapter
+	closers  []func() error
+	caps     []string
+}
+
+func NewMultiVoiceAdapter(adapters map[string]VoiceRuntimeAdapter, closers ...func() error) *MultiVoiceAdapter {
+	seenCap := make(map[string]bool)
+	var caps []string
+	norm := make(map[string]VoiceRuntimeAdapter, len(adapters))
+	for k, a := range adapters {
+		if a == nil {
+			continue
+		}
+		key := normalizePlatformKey(k)
+		norm[key] = a
+		for _, c := range a.Capabilities() {
+			if !seenCap[c] {
+				seenCap[c] = true
+				caps = append(caps, c)
+			}
+		}
+	}
+	return &MultiVoiceAdapter{
+		adapters: norm,
+		closers:  closers,
+		caps:     caps,
+	}
+}
+
+func normalizePlatformKey(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "claude", "claude_code", "claude-code":
+		return "claude"
+	case "codex":
+		return "codex"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func (m *MultiVoiceAdapter) AdapterKind() AdapterKind {
+	return AdapterAuto
+}
+
+func (m *MultiVoiceAdapter) Capabilities() []string {
+	return append([]string(nil), m.caps...)
+}
+
+func (m *MultiVoiceAdapter) resolveAdapter(session BindingTarget) VoiceRuntimeAdapter {
+	key := normalizePlatformKey(session.Platform)
+	if key == "" && session.ConversationID != "" {
+		key = DetectLocalConversationPlatform(session.ConversationID)
+	}
+	if a, ok := m.adapters[key]; ok {
+		return a
+	}
+	if a, ok := m.adapters["codex"]; ok && key == "" {
+		return a
+	}
+	return nil
+}
+
+func (m *MultiVoiceAdapter) Prewarm(ctx context.Context, session BindingTarget) error {
+	a := m.resolveAdapter(session)
+	if a == nil {
+		return nil
+	}
+	return a.Prewarm(ctx, session)
+}
+
+func (m *MultiVoiceAdapter) DeliverTurn(
+	ctx context.Context,
+	session BindingTarget,
+	turn InboundVoiceTurn,
+	emit VoiceTurnEventSink,
+) (VoiceDeliveryStatus, error) {
+	a := m.resolveAdapter(session)
+	if a == nil {
+		return DeliveryRuntimeOffline, errors.New("no matching local runtime adapter for session")
+	}
+	return a.DeliverTurn(ctx, session, turn, emit)
+}
+
+func (m *MultiVoiceAdapter) Close() error {
+	var firstErr error
+	for _, fn := range m.closers {
+		if fn != nil {
+			if err := fn(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }

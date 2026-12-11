@@ -182,10 +182,15 @@ class DispatchTests(unittest.TestCase):
                 )
         with patch.object(cli.sys, "platform", "darwin"), patch.dict(os.environ, NEARIC_INSTALL="/private profile"):
             with patch.object(os, "execv") as run:
-                cli.main(["voice-bridge", "--adapter", "codex", "--daemon", "--json"])
+                cli.main(["voice-bridge", "--daemon", "--auto-exit", "--json"])
                 self.assertEqual(
                     run.call_args.args,
-                    (binary, [binary, "voice-bridge", "--adapter", "codex", "--daemon", "--json"]),
+                    (binary, [binary, "voice-bridge", "--daemon", "--auto-exit", "--json"]),
+                )
+                cli.main(["voice-bridge", "--ensure"])
+                self.assertEqual(
+                    run.call_args.args,
+                    (binary, [binary, "voice-bridge", "--ensure"]),
                 )
 
         repo = Path(__file__).resolve().parents[2]

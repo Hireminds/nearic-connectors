@@ -60,7 +60,11 @@ func run(ctx context.Context, args []string) error {
 			}
 			return codex.OwnerLogin(ctx, os.Stdout, args[1])
 		case "chat-init", "chat-ping", "mcp-agent", "claude-post-tool":
-			return codex.RunAgent(ctx, os.Stdin, os.Stdout, version, args)
+			err := codex.RunAgent(ctx, os.Stdin, os.Stdout, version, args)
+			if err == nil && args[0] == "chat-init" {
+				_ = core.StartVoiceBridgeBackground("")
+			}
+			return err
 		}
 		return codex.RunSSH(ctx, os.Stdin, os.Stdout, os.Stderr, version, args)
 	}
@@ -95,25 +99,65 @@ func classifyBridgeLoadOutcome(err error) string {
 	}
 }
 
+func buildConnectorBridgeAdapter(adapterName string) (core.VoiceRuntimeAdapter, string, func(), error) {
+	switch adapterName {
+	case "", "auto":
+		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
+			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
+		})
+		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, id, projectDir string) (claude.StreamProcess, error) {
+			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), id, projectDir)
+		})
+		multi := core.NewMultiVoiceAdapter(
+			map[string]core.VoiceRuntimeAdapter{
+				"codex":  ca,
+				"claude": cla,
+			},
+			ca.Close,
+			cla.Close,
+		)
+		return multi, "auto", func() { _ = multi.Close() }, nil
+	case "codex":
+		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
+			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
+		})
+		return ca, "codex", func() { _ = ca.Close() }, nil
+	case "claude", "claude_code":
+		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, id, projectDir string) (claude.StreamProcess, error) {
+			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), id, projectDir)
+		})
+		return cla, "claude", func() { _ = cla.Close() }, nil
+	default:
+		return nil, "", nil, fmt.Errorf("unsupported voice-bridge adapter %q", adapterName)
+	}
+}
+
 func runVoiceBridge(ctx context.Context, args []string) error {
-	adapterName := "codex"
+	adapterName := "auto"
 	checkOnly := false
+	ensureOnly := false
+	autoExit := false
 	jsonOut := false
+	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--check] [--json]"
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--daemon":
+		case "--auto-exit":
+			autoExit = true
+		case "--ensure":
+			ensureOnly = true
 		case "--check":
 			checkOnly = true
 		case "--json":
 			jsonOut = true
 		case "--adapter":
 			if i+1 >= len(args) {
-				return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
+				return errors.New(usage)
 			}
 			i++
 			adapterName = args[i]
 		default:
-			return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
+			return errors.New(usage)
 		}
 	}
 	origin := os.Getenv("NEARIC_ORIGIN")
@@ -128,30 +172,32 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var adapter core.VoiceRuntimeAdapter
-	var closeAdapter func()
-	platform := "codex"
-	switch adapterName {
-	case "codex":
-		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
-			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
-		})
-		adapter = ca
-		closeAdapter = func() { _ = ca.Close() }
-	case "claude", "claude_code":
-		platform = "claude"
-		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, id, projectDir string) (claude.StreamProcess, error) {
-			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), id, projectDir)
-		})
-		adapter = cla
-		closeAdapter = func() { _ = cla.Close() }
-	default:
-		return fmt.Errorf("unsupported voice-bridge adapter %q", adapterName)
+	if ensureOnly {
+		if core.IsVoiceBridgeDaemonRunning("auto") {
+			return nil
+		}
+		_, _, lerr := rt.LoadVoiceBridgeState(ctx, "auto")
+		if lerr != nil {
+			if errors.Is(lerr, core.ErrVoiceAuthRequired) || errors.Is(lerr, core.ErrVoiceAuthRevoked) {
+				core.StopVoiceBridgeDaemon()
+			}
+			return nil
+		}
+		return core.StartVoiceBridgeBackground("")
+	}
+
+	adapter, platform, closeAdapter, err := buildConnectorBridgeAdapter(adapterName)
+	if err != nil {
+		return err
 	}
 	defer closeAdapter()
 
 	_, bindings, err := rt.LoadVoiceBridgeState(ctx, platform)
 	if err != nil {
+		if autoExit && (errors.Is(err, core.ErrVoiceAuthRequired) || errors.Is(err, core.ErrVoiceAuthRevoked)) {
+			core.UninstallVoiceBridgeAutostart()
+			return nil
+		}
 		if jsonOut {
 			return json.NewEncoder(os.Stdout).Encode(map[string]any{
 				"outcome":          classifyBridgeLoadOutcome(err),
@@ -167,14 +213,20 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 			"adapter":          string(adapter.AdapterKind()),
 			"voiceWakeCapable": core.IsSurfaceVoiceWakeCapable(adapter.AdapterKind()),
 			"boundSessions":    len(bindings),
+			"daemonRunning":    core.IsVoiceBridgeDaemonRunning(platform),
 		})
 	}
 
 	lockFile, err := core.AcquireVoiceBridgeLock(platform)
 	if err != nil {
+		if autoExit {
+			return nil
+		}
 		return err
 	}
 	defer lockFile.Close()
+	core.WriteVoiceBridgePID()
+	defer core.ClearVoiceBridgePID()
 
 	endpoint := os.Getenv("NEARIC_VOICE_WS_URL")
 	if endpoint == "" {
@@ -198,16 +250,29 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 			}
 			return auth, lerr
 		},
+		ReloadLocalSessions: func(c context.Context) ([]core.BridgeSessionBinding, error) {
+			_, latest, lerr := rt.LoadVoiceBridgeState(c, platform)
+			return latest, lerr
+		},
 		DiscoverAccountSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
 			return core.MatchAccountSessionsToLocal(platform, accountSessions, core.ScanLocalConversations(platform))
 		},
-		Adapter:         adapter,
-		InitialSessions: bindings,
+		Adapter:              adapter,
+		InitialSessions:      bindings,
+		ExitWhenZeroSessions: autoExit,
+		OnZeroSessions: func() {
+			core.UninstallVoiceBridgeAutostart()
+			core.ClearVoiceBridgePID()
+		},
 	})
 	if err != nil {
 		return err
 	}
-	return bridge.Run(ctx)
+	runErr := bridge.Run(ctx)
+	if autoExit && errors.Is(runErr, core.ErrVoiceAuthRevoked) {
+		return nil
+	}
+	return runErr
 }
 
 func populateHostConversationAddress(q *core.RuntimeRequest) {

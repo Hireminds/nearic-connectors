@@ -59,8 +59,10 @@ def parser():
     voice.add_argument("--device", metavar="DEVICE_ID", help="идентификатор BOX")
     voice.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     vb = commands.add_parser("voice-bridge", help="запустить фоновый голосовой мост локальных сессий", allow_abbrev=False)
-    vb.add_argument("--adapter", choices=("codex", "claude_code"), default="codex", help="целевой локальный рантайм")
+    vb.add_argument("--adapter", choices=("auto", "codex", "claude_code"), default=None, help="целевой локальный рантайм (по умолчанию auto)")
     vb.add_argument("--daemon", action="store_true", help="держать постоянный голосовой мост")
+    vb.add_argument("--auto-exit", action="store_true", help="завершить демон при отсутствии активных сессий на машине")
+    vb.add_argument("--ensure", action="store_true", help="поднять фоновый мост под капотом при наличии сессий")
     vb.add_argument("--check", action="store_true", help="проверить готовность голосового моста")
     vb.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     return cli
@@ -138,9 +140,15 @@ def connector(args, cli, *, legacy_owner_login=False):
         if args.json:
             command.append("--json")
     elif args.command == "voice-bridge":
-        command = ["voice-bridge", "--adapter", args.adapter]
+        command = ["voice-bridge"]
+        if args.adapter:
+            command.extend(["--adapter", args.adapter])
         if args.daemon:
             command.append("--daemon")
+        if args.auto_exit:
+            command.append("--auto-exit")
+        if args.ensure:
+            command.append("--ensure")
         if args.check:
             command.append("--check")
         if args.json:

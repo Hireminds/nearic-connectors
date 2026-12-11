@@ -730,7 +730,29 @@ export function createOpenClawVoiceBridge(hostControl, options) {
             state = "ready";
             currentDelayMs = reconnectDelayMs;
             retried401 = false;
+            if (Array.isArray(msg.activeSessionIds)) {
+              const activeSet = new Set(msg.activeSessionIds.map(s => String(s).toLowerCase()));
+              for (const sid of [...bindings.keys()]) {
+                if (!activeSet.has(sid)) bindings.delete(sid);
+              }
+            }
             flushPendingCompletions();
+          } else if (msg.type === "bridge.sessions.sync") {
+            if (Array.isArray(msg.activeSessionIds)) {
+              const activeSet = new Set(msg.activeSessionIds.map(s => String(s).toLowerCase()));
+              let changed = false;
+              for (const sid of [...bindings.keys()]) {
+                if (!activeSet.has(sid)) {
+                  bindings.delete(sid);
+                  changed = true;
+                }
+              }
+              if (changed) sendHello();
+              if (bindings.size === 0 && options.autoDisconnectOnEmpty) {
+                stopped = true;
+                sock.close();
+              }
+            }
           } else if (msg.type === "bridge.error") {
             if (msg.code === "access_revoked" || msg.code === "auth_revoked") {
               state = "auth_revoked";
@@ -778,12 +800,21 @@ export function createOpenClawVoiceBridge(hostControl, options) {
         ...binding,
         nearicSessionId: String(binding.nearicSessionId).toLowerCase(),
       });
+      if (stopped && state !== "auth_revoked") {
+        stopped = false;
+        void connectLoop(false);
+        return;
+      }
       sendHello();
     },
     unbindSession(nearicSessionId) {
       const key = String(nearicSessionId).toLowerCase();
       bindings.delete(key);
       sendHello();
+      if (bindings.size === 0 && options.autoDisconnectOnEmpty) {
+        stopped = true;
+        ws?.close();
+      }
     },
     handleGatewayAgentEvent,
     start() { void connectLoop(false); },
@@ -817,7 +848,7 @@ function resolveHostVoiceBridge(api) {
       : null;
   if (gwControl?.sendOwnerMessage && typeof getAccessToken === "function") {
     const wsUrl = api.voiceBridgeWsUrl ?? "wss://nearic.ru/connector/v1/voice/bridge";
-    return createOpenClawVoiceBridge(gwControl, { wsUrl, getAccessToken });
+    return createOpenClawVoiceBridge(gwControl, { wsUrl, getAccessToken, autoDisconnectOnEmpty: true });
   }
   return null;
 }
