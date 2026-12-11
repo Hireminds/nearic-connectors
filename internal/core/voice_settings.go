@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 type SessionVoiceView struct {
@@ -104,8 +108,59 @@ func (r *Runtime) VoiceBridgeEndpoint() string {
 	return r.origin + ConnectorVoiceWSPath
 }
 
+// AcquireVoiceBridgeLock ensures at most one persistent voice-bridge daemon runs per platform on a profile.
+func AcquireVoiceBridgeLock(platform string) (*os.File, error) {
+	dir, err := privateRouteDirectory()
+	if err != nil {
+		return nil, err
+	}
+	name := "voice-bridge"
+	if platform != "" {
+		name += "-" + platform
+	}
+	lockPath := filepath.Join(dir, name+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, errors.New("nearic voice-bridge is already running for this profile")
+	}
+	return f, nil
+}
+
 // LoadVoiceBridgeState authenticates using the local installation profile and enumerates bound sessions for the target platform.
 func (r *Runtime) LoadVoiceBridgeState(ctx context.Context, platform string) (VoiceBridgeAuth, []BridgeSessionBinding, error) {
+	return r.LoadVoiceBridgeStateWithOptions(ctx, platform, false)
+}
+
+// LoadVoiceBridgeStateWithOptions acquires runtime.lock to prevent single-use OAuth refresh token races,
+// optionally forces an access-token refresh, and enumerates bound local sessions for the target platform.
+func (r *Runtime) LoadVoiceBridgeStateWithOptions(
+	ctx context.Context,
+	platform string,
+	forceRefresh bool,
+) (VoiceBridgeAuth, []BridgeSessionBinding, error) {
+	dir, err := privateRouteDirectory()
+	if err != nil {
+		return VoiceBridgeAuth{}, nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return VoiceBridgeAuth{}, nil, err
+	}
+	defer lock.Close()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || waitForPoll(ctx, 25*time.Millisecond) != nil {
+			return VoiceBridgeAuth{}, nil, errors.New("profile lock temporarily unavailable")
+		}
+	}
+
 	db, err := OpenRoutes(ctx)
 	if err != nil {
 		return VoiceBridgeAuth{}, nil, err
@@ -116,10 +171,16 @@ func (r *Runtime) LoadVoiceBridgeState(ctx context.Context, platform string) (Vo
 	if err := s.load(ctx); err != nil {
 		return VoiceBridgeAuth{}, nil, err
 	}
-	if s.p.Token.GrantID == "" {
-		return VoiceBridgeAuth{}, nil, ErrVoiceAuthRevoked
+	if s.p.Token.GrantID == "" || s.p.Pending != nil || s.p.Token.Scope != runtimeScope {
+		return VoiceBridgeAuth{}, nil, ErrVoiceAuthRequired
 	}
-	authRes, err := s.ensureAccess(ctx)
+	if _, err := s.expireAndRecover(ctx); err != nil {
+		return VoiceBridgeAuth{}, nil, err
+	}
+	if forceRefresh {
+		s.p.Expires = time.Time{}
+	}
+	authRes, err := s.refresh(ctx)
 	if err != nil {
 		return VoiceBridgeAuth{}, nil, err
 	}
@@ -127,13 +188,24 @@ func (r *Runtime) LoadVoiceBridgeState(ctx context.Context, platform string) (Vo
 		if authRes["outcome"] == "access_revoked" {
 			return VoiceBridgeAuth{}, nil, ErrVoiceAuthRevoked
 		}
-		return VoiceBridgeAuth{}, nil, errors.New("profile authorization required before starting voice-bridge")
+		return VoiceBridgeAuth{}, nil, ErrVoiceAuthRequired
+	}
+	if _, err := s.completeImport(ctx); err != nil {
+		return VoiceBridgeAuth{}, nil, err
 	}
 
 	auth := VoiceBridgeAuth{
 		BearerToken: s.p.Token.AccessToken,
 		PrivateKey:  s.p.Key,
 		KeyID:       s.p.KeyID,
+	}
+
+	localCandidates := ScanLocalConversations(platform)
+	projectDirByConv := make(map[string]string, len(localCandidates))
+	for _, c := range localCandidates {
+		if c.ProjectDir != "" {
+			projectDirByConv[strings.ToLower(c.ConversationID)] = c.ProjectDir
+		}
 	}
 
 	rows, err := db.QueryContext(ctx,
@@ -174,14 +246,23 @@ func (r *Runtime) LoadVoiceBridgeState(ctx context.Context, platform string) (Vo
 			Action:         "status",
 		})
 		reply, err := s.postSessions(ctx, body)
-		if err != nil || reply.Outcome != "status" || reply.SessionID == "" {
+		if err != nil {
 			continue
 		}
+		if reply.Outcome == "access_revoked" {
+			_, _ = s.clearAccess("access_revoked")
+			return VoiceBridgeAuth{}, nil, ErrVoiceAuthRevoked
+		}
+		if reply.Outcome != "status" || reply.SessionID == "" {
+			continue
+		}
+		convNorm := strings.ToLower(strings.TrimSpace(rt.native))
 		bindings = append(bindings, BridgeSessionBinding{
 			SessionID:        reply.SessionID,
 			SourceKey:        srcKey,
 			ContextKey:       rt.contextKey,
 			ConversationID:   rt.native,
+			ProjectDir:       projectDirByConv[convNorm],
 			VoiceWakeCapable: true,
 		})
 	}

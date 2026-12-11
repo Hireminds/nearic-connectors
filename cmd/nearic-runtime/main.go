@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -204,27 +205,39 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 	}
 
 	var adapter core.VoiceRuntimeAdapter
+	var closeAdapter func()
 	platformFilter := "codex"
 	switch adapterName {
 	case "codex":
 		platformFilter = "codex"
-		adapter = codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
+		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
 			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
 		})
+		adapter = ca
+		closeAdapter = func() { _ = ca.Close() }
 	case "claude", "claude_code":
 		platformFilter = "claude"
-		adapter = claude.NewVoiceAdapter(func(c context.Context, convID string) (claude.StreamProcess, error) {
-			return claude.SpawnClaudeStreamProcess(c, os.Getenv("NEARIC_CLAUDE_EXE"), convID)
+		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, convID, projectDir string) (claude.StreamProcess, error) {
+			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), convID, projectDir)
 		})
+		adapter = cla
+		closeAdapter = func() { _ = cla.Close() }
 	default:
 		return fmt.Errorf("unsupported voice-bridge adapter %q", adapterName)
 	}
+	defer closeAdapter()
 
 	_, bindings, err := runtime.LoadVoiceBridgeState(ctx, platformFilter)
 	if err != nil {
 		if jsonOut {
+			outcomeName := "temporarily_unavailable"
+			if errors.Is(err, core.ErrVoiceAuthRevoked) {
+				outcomeName = "auth_revoked"
+			} else if errors.Is(err, core.ErrVoiceAuthRequired) {
+				outcomeName = "authentication_required"
+			}
 			return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{
-				"outcome":          "auth_revoked",
+				"outcome":          outcomeName,
 				"adapter":          string(adapter.AdapterKind()),
 				"voiceWakeCapable": false,
 			})
@@ -245,19 +258,36 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 		return nil
 	}
 
+	lockFile, err := core.AcquireVoiceBridgeLock(platformFilter)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+
 	endpoint := os.Getenv("NEARIC_VOICE_WS_URL")
 	if endpoint == "" {
 		endpoint = runtime.VoiceBridgeEndpoint()
 	}
-	bridge, err := core.NewConnectorVoiceBridge(core.VoiceBridgeOptions{
+	var bridge *core.ConnectorVoiceBridge
+	bridge, err = core.NewConnectorVoiceBridge(core.VoiceBridgeOptions{
 		Endpoint:  endpoint,
 		TLSConfig: runtime.VoiceBridgeTLSConfig(),
 		AuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
-			auth, latest, err := runtime.LoadVoiceBridgeState(c, platformFilter)
-			if err == nil && len(latest) > 0 {
-				_ = latest
+			auth, latest, lerr := runtime.LoadVoiceBridgeState(c, platformFilter)
+			if lerr == nil && bridge != nil {
+				_ = bridge.UpdateBindings(latest)
 			}
-			return auth, err
+			return auth, lerr
+		},
+		RefreshAuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
+			auth, latest, lerr := runtime.LoadVoiceBridgeStateWithOptions(c, platformFilter, true)
+			if lerr == nil && bridge != nil {
+				_ = bridge.UpdateBindings(latest)
+			}
+			return auth, lerr
+		},
+		DiscoverAccountSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
+			return core.MatchAccountSessionsToLocal(platformFilter, accountSessions, core.ScanLocalConversations(platformFilter))
 		},
 		Adapter:         adapter,
 		InitialSessions: bindings,

@@ -99,11 +99,17 @@ func display(r core.RuntimeResult) error {
 	case "disconnected":
 		fmt.Println("Разговор отключён.")
 	case "voice_settings":
-		fmt.Printf("Голосовые настройки: слово активации %q (%s)", view.DesiredWakeWord.DisplayName, view.DesiredWakeWord.WordID)
-		if view.SessionVoice.VoiceProgress != "" {
-			fmt.Printf(", прогресс шагов %q, вброс реплик %q", view.SessionVoice.VoiceProgress, view.SessionVoice.MidWorkPolicy)
+		if view.DesiredWakeWord.WordID != "" {
+			fmt.Printf("Голосовые настройки: слово активации %q (%s)", view.DesiredWakeWord.DisplayName, view.DesiredWakeWord.WordID)
+			if view.SessionVoice.VoiceProgress != "" {
+				fmt.Printf(", прогресс шагов %q, вброс реплик %q", view.SessionVoice.VoiceProgress, view.SessionVoice.MidWorkPolicy)
+			}
+			fmt.Println(".")
+		} else if view.SessionVoice.VoiceProgress != "" {
+			fmt.Printf("Голосовые настройки: прогресс шагов %q, вброс реплик %q.\n", view.SessionVoice.VoiceProgress, view.SessionVoice.MidWorkPolicy)
+		} else {
+			fmt.Println("Голосовые настройки обновлены.")
 		}
-		fmt.Println(".")
 	case "cancelled", "transfer_declined":
 		if view.MayHaveStarted {
 			fmt.Println("Ожидание прекращено. BOX уже могла получить команду.")

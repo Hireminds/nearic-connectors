@@ -2,11 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
 
 	"github.com/Hireminds/nearic-connectors/internal/claude"
 	"github.com/Hireminds/nearic-connectors/internal/codex"
@@ -14,6 +20,7 @@ import (
 )
 
 var version = "development"
+var claudeSessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -60,49 +67,98 @@ func run(ctx context.Context, args []string) error {
 	return errors.New("usage: nearic --version | voice | voice-bridge | {admission|check|login} INSTALLATION | codex INSTALLATION [resume THREAD] PROMPT")
 }
 
+func customServiceClient(caFile string) (*http.Client, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, errors.New("invalid Nearic CA file")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return &http.Client{Transport: transport}, nil
+}
+
+func classifyBridgeLoadOutcome(err error) string {
+	switch {
+	case errors.Is(err, core.ErrVoiceAuthRevoked):
+		return "auth_revoked"
+	case errors.Is(err, core.ErrVoiceAuthRequired):
+		return "authentication_required"
+	default:
+		return "temporarily_unavailable"
+	}
+}
+
 func runVoiceBridge(ctx context.Context, args []string) error {
 	adapterName := "codex"
 	checkOnly := false
+	jsonOut := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--daemon":
 		case "--check":
 			checkOnly = true
+		case "--json":
+			jsonOut = true
 		case "--adapter":
 			if i+1 >= len(args) {
-				return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check]")
+				return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
 			}
 			i++
 			adapterName = args[i]
 		default:
-			return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check]")
+			return errors.New("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
 		}
 	}
 	origin := os.Getenv("NEARIC_ORIGIN")
 	if origin == "" {
 		origin = "https://nearic.ru"
 	}
-	rt, err := core.NewRuntime(origin, nil)
+	client, err := customServiceClient(os.Getenv("NEARIC_CA_FILE"))
+	if err != nil {
+		return err
+	}
+	rt, err := core.NewRuntime(origin, client)
 	if err != nil {
 		return err
 	}
 	var adapter core.VoiceRuntimeAdapter
+	var closeAdapter func()
 	platform := "codex"
 	switch adapterName {
 	case "codex":
-		adapter = codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
+		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
 			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
 		})
+		adapter = ca
+		closeAdapter = func() { _ = ca.Close() }
 	case "claude", "claude_code":
 		platform = "claude"
-		adapter = claude.NewVoiceAdapter(func(c context.Context, id string) (claude.StreamProcess, error) {
-			return claude.SpawnClaudeStreamProcess(c, os.Getenv("NEARIC_CLAUDE_EXE"), id)
+		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, id, projectDir string) (claude.StreamProcess, error) {
+			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), id, projectDir)
 		})
+		adapter = cla
+		closeAdapter = func() { _ = cla.Close() }
 	default:
 		return fmt.Errorf("unsupported voice-bridge adapter %q", adapterName)
 	}
+	defer closeAdapter()
+
 	_, bindings, err := rt.LoadVoiceBridgeState(ctx, platform)
 	if err != nil {
+		if jsonOut {
+			return json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"outcome":          classifyBridgeLoadOutcome(err),
+				"adapter":          string(adapter.AdapterKind()),
+				"voiceWakeCapable": false,
+			})
+		}
 		return err
 	}
 	if checkOnly {
@@ -113,11 +169,37 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 			"boundSessions":    len(bindings),
 		})
 	}
-	bridge, err := core.NewConnectorVoiceBridge(core.VoiceBridgeOptions{
-		Endpoint: rt.VoiceBridgeEndpoint(),
+
+	lockFile, err := core.AcquireVoiceBridgeLock(platform)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+
+	endpoint := os.Getenv("NEARIC_VOICE_WS_URL")
+	if endpoint == "" {
+		endpoint = rt.VoiceBridgeEndpoint()
+	}
+	var bridge *core.ConnectorVoiceBridge
+	bridge, err = core.NewConnectorVoiceBridge(core.VoiceBridgeOptions{
+		Endpoint:  endpoint,
+		TLSConfig: rt.VoiceBridgeTLSConfig(),
 		AuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
-			auth, _, err := rt.LoadVoiceBridgeState(c, platform)
-			return auth, err
+			auth, latest, lerr := rt.LoadVoiceBridgeState(c, platform)
+			if lerr == nil && bridge != nil {
+				_ = bridge.UpdateBindings(latest)
+			}
+			return auth, lerr
+		},
+		RefreshAuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
+			auth, latest, lerr := rt.LoadVoiceBridgeStateWithOptions(c, platform, true)
+			if lerr == nil && bridge != nil {
+				_ = bridge.UpdateBindings(latest)
+			}
+			return auth, lerr
+		},
+		DiscoverAccountSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
+			return core.MatchAccountSessionsToLocal(platform, accountSessions, core.ScanLocalConversations(platform))
 		},
 		Adapter:         adapter,
 		InitialSessions: bindings,
@@ -126,6 +208,60 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 		return err
 	}
 	return bridge.Run(ctx)
+}
+
+func populateHostConversationAddress(q *core.RuntimeRequest) {
+	hasEnv := func(names ...string) bool {
+		for _, n := range names {
+			if _, ok := os.LookupEnv(n); ok {
+				return true
+			}
+		}
+		return false
+	}
+	claudeEnv := hasEnv("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "NEARIC_CLAUDE_BIN")
+	thread := os.Getenv("CODEX_THREAD_ID")
+	codexEnv := hasEnv("CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI", "CODEX_TOOL_CALL_ID")
+	portableEnv := hasEnv("NEARIC_CONTEXT_PROFILE", "NEARIC_CONTEXT_ID")
+
+	switch {
+	case (claudeEnv && codexEnv) || (portableEnv && (claudeEnv || codexEnv)):
+		q.Platform = "conflict"
+	case claudeEnv:
+		q.Platform = "claude"
+		session := os.Getenv("CLAUDE_CODE_SESSION_ID")
+		if claudeSessionIDPattern.MatchString(session) {
+			profile := os.Getenv("CLAUDE_CONFIG_DIR")
+			if profile == "" {
+				if home, err := os.UserHomeDir(); err == nil {
+					profile = filepath.Join(home, ".claude")
+				}
+			}
+			if filepath.IsAbs(profile) {
+				if canonical, err := filepath.EvalSymlinks(profile); err == nil {
+					if info, err := os.Stat(canonical); err == nil && info.IsDir() {
+						q.Profile = canonical
+						q.Conversation = session
+					}
+				}
+			}
+		}
+	case codexEnv:
+		q.Platform = "codex"
+		if profile, err := codex.RuntimeProfile(); err == nil && thread != "" {
+			q.Profile = profile
+			q.Conversation = thread
+		}
+	case portableEnv:
+		q.Platform = "portable"
+		q.Profile = os.Getenv("NEARIC_CONTEXT_PROFILE")
+		q.Conversation = os.Getenv("NEARIC_CONTEXT_ID")
+	case os.Getenv("NEARIC_SHELL_ID") != "":
+		q.Platform = "terminal"
+		q.Profile = "shell"
+		q.Conversation = os.Getenv("NEARIC_SHELL_ID")
+		q.ShellPID, _ = strconv.Atoi(os.Getenv("NEARIC_SHELL_PID"))
+	}
 }
 
 func runVoiceSettings(ctx context.Context, args []string) error {
@@ -168,19 +304,22 @@ func runVoiceSettings(ctx context.Context, args []string) error {
 	if origin == "" {
 		origin = "https://nearic.ru"
 	}
-	rt, err := core.NewRuntime(origin, nil)
+	client, err := customServiceClient(os.Getenv("NEARIC_CA_FILE"))
 	if err != nil {
 		return err
 	}
-	res := rt.Handle(ctx, core.RuntimeRequest{
-		Platform:      "portable",
-		Profile:       os.Getenv("NEARIC_CONTEXT_PROFILE"),
-		Conversation:  os.Getenv("NEARIC_CONTEXT_ID"),
+	rt, err := core.NewRuntime(origin, client)
+	if err != nil {
+		return err
+	}
+	req := core.RuntimeRequest{
 		Action:        "voiceSettings",
 		DeviceID:      ctrl.DeviceID,
 		VoiceProgress: string(ctrl.VoiceProgress),
 		MidWorkPolicy: string(ctrl.MidWorkPolicy),
 		WakeWordID:    ctrl.WakeWordID,
-	})
+	}
+	populateHostConversationAddress(&req)
+	res := rt.Handle(ctx, req)
 	return json.NewEncoder(os.Stdout).Encode(res)
 }

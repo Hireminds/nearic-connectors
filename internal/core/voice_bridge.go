@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -26,9 +27,16 @@ const (
 	ConnectorVoiceWSPath        = "/connector/v1/voice/bridge"
 	wsMagicGUID                 = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	DefaultPendingCompletionTTL = 30_000
+	wsHandshakeTimeout          = 15 * time.Second
+	wsReadIdleTimeout           = 45 * time.Second
+	wsKeepalivePingInterval     = 20 * time.Second
+	wsMaxMessageBytes           = 8 * 1024 * 1024
 )
 
-var ErrVoiceAuthRevoked = errors.New("voice bridge access revoked")
+var (
+	ErrVoiceAuthRevoked  = errors.New("voice bridge access revoked")
+	ErrVoiceAuthRequired = errors.New("voice bridge sign-in required")
+)
 
 type VoiceBridgeAuth struct {
 	BearerToken string
@@ -37,32 +45,38 @@ type VoiceBridgeAuth struct {
 }
 
 type VoiceBridgeOptions struct {
-	Endpoint               string
-	TLSConfig              *tls.Config
-	AuthProvider           func(ctx context.Context) (VoiceBridgeAuth, error)
-	Adapter                VoiceRuntimeAdapter
-	InitialSessions        []BridgeSessionBinding
-	PendingCompletionTtlMs int
-	ReconnectMinDelay      time.Duration
-	ReconnectMaxDelay      time.Duration
-	OnStateChange          func(BridgeConnectionState)
+	Endpoint                string
+	TLSConfig               *tls.Config
+	AuthProvider            func(ctx context.Context) (VoiceBridgeAuth, error)
+	RefreshAuthProvider     func(ctx context.Context) (VoiceBridgeAuth, error)
+	DiscoverAccountSessions func(accountSessions []AccountSessionHint) []BridgeSessionBinding
+	Adapter                 VoiceRuntimeAdapter
+	InitialSessions         []BridgeSessionBinding
+	PendingCompletionTtlMs  int
+	ReconnectMinDelay       time.Duration
+	ReconnectMaxDelay       time.Duration
+	OnStateChange           func(BridgeConnectionState)
 }
 
 type bufferedCompletion struct {
 	payload   []byte
 	expiresAt time.Time
+	binding   BridgeSessionBinding
 }
 
 // ConnectorVoiceBridge maintains the persistent duplex WebSocket link to Nearic Service.
 type ConnectorVoiceBridge struct {
-	opts      VoiceBridgeOptions
-	ttlMs     int
-	mu        sync.Mutex
-	state     BridgeConnectionState
-	bindings  map[string]BridgeSessionBinding
-	activeWs  *wsClientConn
-	seqByTurn map[string]int
-	pending   []bufferedCompletion
+	opts               VoiceBridgeOptions
+	ttlMs              int
+	mu                 sync.Mutex
+	state              BridgeConnectionState
+	bindings           map[string]BridgeSessionBinding
+	discoveredBindings map[string]BridgeSessionBinding
+	inFlightCount      map[string]int
+	inFlightBindings   map[string]BridgeSessionBinding
+	activeWs           *wsClientConn
+	seqByTurn          map[string]int
+	pending            []bufferedCompletion
 }
 
 func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, error) {
@@ -86,11 +100,14 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 		opts.ReconnectMaxDelay = 3 * time.Second
 	}
 	b := &ConnectorVoiceBridge{
-		opts:      opts,
-		ttlMs:     ttl,
-		state:     BridgeDisconnected,
-		bindings:  make(map[string]BridgeSessionBinding),
-		seqByTurn: make(map[string]int),
+		opts:               opts,
+		ttlMs:              ttl,
+		state:              BridgeDisconnected,
+		bindings:           make(map[string]BridgeSessionBinding),
+		discoveredBindings: make(map[string]BridgeSessionBinding),
+		inFlightCount:      make(map[string]int),
+		inFlightBindings:   make(map[string]BridgeSessionBinding),
+		seqByTurn:          make(map[string]int),
 	}
 	if err := b.UpdateBindings(opts.InitialSessions); err != nil {
 		return nil, err
@@ -115,19 +132,46 @@ func (b *ConnectorVoiceBridge) setState(next BridgeConnectionState) {
 	}
 }
 
-func (b *ConnectorVoiceBridge) UpdateBindings(sessions []BridgeSessionBinding) error {
-	next := make(map[string]BridgeSessionBinding, len(sessions))
+func (b *ConnectorVoiceBridge) normalizeBinding(item BridgeSessionBinding) (BridgeSessionBinding, error) {
 	wakeCapableSurface := IsSurfaceVoiceWakeCapable(b.opts.Adapter.AdapterKind())
 	caps := b.opts.Adapter.Capabilities()
-	for _, item := range sessions {
-		item.SessionID = strings.ToLower(item.SessionID)
-		if !wakeCapableSurface {
-			item.VoiceWakeCapable = false
+	item.SessionID = strings.ToLower(strings.TrimSpace(item.SessionID))
+	if !wakeCapableSurface {
+		item.VoiceWakeCapable = false
+	}
+	if len(item.Capabilities) == 0 && len(caps) > 0 {
+		item.Capabilities = append([]string(nil), caps...)
+	}
+	if err := item.Validate(); err != nil {
+		return BridgeSessionBinding{}, err
+	}
+	return item, nil
+}
+
+func (b *ConnectorVoiceBridge) effectiveBindingsLocked(now time.Time) map[string]BridgeSessionBinding {
+	merged := make(map[string]BridgeSessionBinding, len(b.bindings)+len(b.discoveredBindings)+len(b.inFlightBindings))
+	for _, item := range b.pending {
+		if now.Before(item.expiresAt) && item.binding.SessionID != "" {
+			merged[item.binding.SessionID] = item.binding
 		}
-		if len(item.Capabilities) == 0 && len(caps) > 0 {
-			item.Capabilities = append([]string(nil), caps...)
-		}
-		if err := item.Validate(); err != nil {
+	}
+	for k, v := range b.inFlightBindings {
+		merged[k] = v
+	}
+	for k, v := range b.discoveredBindings {
+		merged[k] = v
+	}
+	for k, v := range b.bindings {
+		merged[k] = v
+	}
+	return merged
+}
+
+func (b *ConnectorVoiceBridge) UpdateBindings(sessions []BridgeSessionBinding) error {
+	next := make(map[string]BridgeSessionBinding, len(sessions))
+	for _, raw := range sessions {
+		item, err := b.normalizeBinding(raw)
+		if err != nil {
 			return err
 		}
 		next[item.SessionID] = item
@@ -150,7 +194,8 @@ func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		b.setState(BridgeConnecting)
-		err := b.runSingleConnection(ctx)
+		wasReady := false
+		err := b.runSingleConnection(ctx, &wasReady)
 		if errors.Is(err, ErrVoiceAuthRevoked) {
 			b.setState(BridgeAuthRevoked)
 			return ErrVoiceAuthRevoked
@@ -160,6 +205,9 @@ func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		b.setState(BridgeDisconnected)
+		if wasReady {
+			delay = b.opts.ReconnectMinDelay
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -172,7 +220,7 @@ func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 	}
 }
 
-func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
+func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady *bool) error {
 	auth, err := b.opts.AuthProvider(ctx)
 	if err != nil {
 		if errors.Is(err, ErrVoiceAuthRevoked) {
@@ -181,6 +229,15 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 		return err
 	}
 	ws, statusCode, err := dialBridgeWebSocket(ctx, b.opts.Endpoint, b.opts.TLSConfig, auth)
+	if err != nil && statusCode == http.StatusUnauthorized && b.opts.RefreshAuthProvider != nil {
+		refreshed, rerr := b.opts.RefreshAuthProvider(ctx)
+		if errors.Is(rerr, ErrVoiceAuthRevoked) {
+			return ErrVoiceAuthRevoked
+		}
+		if rerr == nil {
+			ws, statusCode, err = dialBridgeWebSocket(ctx, b.opts.Endpoint, b.opts.TLSConfig, refreshed)
+		}
+	}
 	if err != nil {
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 			return ErrVoiceAuthRevoked
@@ -192,10 +249,18 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = ws.Close()
-		case <-done:
+		ticker := time.NewTicker(wsKeepalivePingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = ws.Close()
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				_ = ws.writeFrame(0x9, nil)
+			}
 		}
 	}()
 
@@ -206,6 +271,9 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 		b.mu.Lock()
 		if b.activeWs == ws {
 			b.activeWs = nil
+			if b.state == BridgeReady {
+				b.state = BridgeDisconnected
+			}
 		}
 		b.mu.Unlock()
 	}()
@@ -215,7 +283,7 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 	}
 
 	for {
-		opcode, payload, err := ws.readFrame()
+		opcode, payload, err := ws.readMessage()
 		if err != nil {
 			return err
 		}
@@ -232,7 +300,7 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 			}
 			return io.EOF
 		case 0x1: // Text JSON
-			if err := b.handleServerJSON(ctx, ws, payload); err != nil {
+			if err := b.handleServerJSON(ctx, ws, payload, wasReady); err != nil {
 				if errors.Is(err, ErrVoiceAuthRevoked) {
 					return ErrVoiceAuthRevoked
 				}
@@ -243,8 +311,9 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context) error {
 
 func (b *ConnectorVoiceBridge) sendHello(ws *wsClientConn) error {
 	b.mu.Lock()
-	list := make([]BridgeSessionBinding, 0, len(b.bindings))
-	for _, s := range b.bindings {
+	effective := b.effectiveBindingsLocked(time.Now())
+	list := make([]BridgeSessionBinding, 0, len(effective))
+	for _, s := range effective {
 		list = append(list, s)
 	}
 	b.mu.Unlock()
@@ -280,18 +349,20 @@ func (b *ConnectorVoiceBridge) flushPendingCompletions(ws *wsClientConn) {
 	}
 }
 
-func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClientConn, raw []byte) error {
+func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClientConn, raw []byte, wasReady *bool) error {
 	var msg struct {
-		Type       string          `json:"type"`
-		Code       string          `json:"code"`
-		TurnID     string          `json:"turnId"`
-		SessionID  string          `json:"sessionId"`
-		Transcript string          `json:"transcript"`
-		Policy     MidWorkPolicy   `json:"midWorkPolicy"`
-		Interrupt  *struct {
-			PreviousTurnID string `json:"previousTurnId"`
-			PlayedMs       int    `json:"playedMs"`
-			SpokenPrefix   string `json:"spokenPrefix"`
+		Type            string               `json:"type"`
+		Code            string               `json:"code"`
+		TurnID          string               `json:"turnId"`
+		SessionID       string               `json:"sessionId"`
+		Transcript      string               `json:"transcript"`
+		Policy          MidWorkPolicy        `json:"midWorkPolicy"`
+		AccountSessions []AccountSessionHint `json:"accountSessions"`
+		Interrupt       *struct {
+			PreviousTurnID     string `json:"previousTurnId"`
+			PlayedMs           int    `json:"playedMs"`
+			SpokenPrefix       string `json:"spokenPrefix"`
+			WasTruncatedByUser bool   `json:"wasTruncatedByUser"`
 		} `json:"interruptedContext"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
@@ -300,7 +371,40 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 
 	switch msg.Type {
 	case "bridge.ready":
+		if wasReady != nil {
+			*wasReady = true
+		}
+		needResendHello := false
+		if b.opts.DiscoverAccountSessions != nil && len(msg.AccountSessions) > 0 {
+			discovered := b.opts.DiscoverAccountSessions(msg.AccountSessions)
+			nextDisc := make(map[string]BridgeSessionBinding, len(discovered))
+			for _, rawItem := range discovered {
+				if normItem, err := b.normalizeBinding(rawItem); err == nil {
+					nextDisc[normItem.SessionID] = normItem
+				}
+			}
+			b.mu.Lock()
+			for sid := range nextDisc {
+				if _, inLocal := b.bindings[sid]; !inLocal {
+					if _, inPrev := b.discoveredBindings[sid]; !inPrev {
+						needResendHello = true
+					}
+				}
+			}
+			for sid := range b.discoveredBindings {
+				if _, stillThere := nextDisc[sid]; !stillThere {
+					if _, inLocal := b.bindings[sid]; !inLocal {
+						needResendHello = true
+					}
+				}
+			}
+			b.discoveredBindings = nextDisc
+			b.mu.Unlock()
+		}
 		b.setState(BridgeReady)
+		if needResendHello {
+			_ = b.sendHello(ws)
+		}
 		b.flushPendingCompletions(ws)
 		return nil
 
@@ -313,13 +417,14 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 	case "bridge.turn.prewarm":
 		sid := strings.ToLower(msg.SessionID)
 		b.mu.Lock()
-		binding, ok := b.bindings[sid]
+		binding, ok := b.effectiveBindingsLocked(time.Now())[sid]
 		b.mu.Unlock()
 		if ok && binding.VoiceWakeCapable {
 			go func() {
 				_ = b.opts.Adapter.Prewarm(ctx, BindingTarget{
 					SessionID:      binding.SessionID,
 					ConversationID: binding.ConversationID,
+					ProjectDir:     binding.ProjectDir,
 				})
 			}()
 		}
@@ -342,6 +447,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		if msg.Interrupt != nil {
 			turn.InterruptedPlayedMs = msg.Interrupt.PlayedMs
 			turn.InterruptedSpokenPrefix = msg.Interrupt.SpokenPrefix
+			turn.InterruptedTruncated = msg.Interrupt.WasTruncatedByUser || strings.TrimSpace(msg.Interrupt.SpokenPrefix) != ""
 		}
 		if err := turn.Validate(); err != nil {
 			_ = ws.sendJSON(map[string]any{
@@ -354,7 +460,11 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		}
 
 		b.mu.Lock()
-		binding, ok := b.bindings[pinnedSessionID]
+		binding, ok := b.effectiveBindingsLocked(time.Now())[pinnedSessionID]
+		if ok && binding.VoiceWakeCapable {
+			b.inFlightCount[pinnedSessionID]++
+			b.inFlightBindings[pinnedSessionID] = binding
+		}
 		b.mu.Unlock()
 		if !ok || !binding.VoiceWakeCapable {
 			_ = ws.sendJSON(map[string]any{
@@ -369,22 +479,42 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		target := BindingTarget{
 			SessionID:      pinnedSessionID,
 			ConversationID: binding.ConversationID,
+			ProjectDir:     binding.ProjectDir,
 		}
-		go b.executeTurn(ctx, target, turn)
+		go b.executeTurn(ctx, target, binding, turn)
 	}
 	return nil
 }
 
-func (b *ConnectorVoiceBridge) executeTurn(ctx context.Context, target BindingTarget, turn InboundVoiceTurn) {
+func (b *ConnectorVoiceBridge) executeTurn(
+	ctx context.Context,
+	target BindingTarget,
+	pinnedBinding BridgeSessionBinding,
+	turn InboundVoiceTurn,
+) {
+	defer func() {
+		b.mu.Lock()
+		if b.inFlightCount[target.SessionID] <= 1 {
+			delete(b.inFlightCount, target.SessionID)
+			delete(b.inFlightBindings, target.SessionID)
+		} else {
+			b.inFlightCount[target.SessionID]--
+		}
+		b.mu.Unlock()
+	}()
+
 	emit := func(kind OutboundEventKind, text string) {
-		b.emitOutboundEvent(target.SessionID, turn.TurnID, kind, text)
+		b.emitOutboundEvent(pinnedBinding, turn.TurnID, kind, text)
 	}
 	status, err := b.opts.Adapter.DeliverTurn(ctx, target, turn, emit)
 	if err != nil && status == "" {
 		status = DeliveryRuntimeOffline
 	}
 	b.mu.Lock()
-	ws := b.activeWs
+	var ws *wsClientConn
+	if b.state == BridgeReady {
+		ws = b.activeWs
+	}
 	b.mu.Unlock()
 	if ws != nil {
 		_ = ws.sendJSON(map[string]any{
@@ -396,23 +526,34 @@ func (b *ConnectorVoiceBridge) executeTurn(ctx context.Context, target BindingTa
 	}
 }
 
-func (b *ConnectorVoiceBridge) emitOutboundEvent(pinnedSessionID, turnID string, kind OutboundEventKind, text string) {
+func (b *ConnectorVoiceBridge) emitOutboundEvent(
+	pinnedBinding BridgeSessionBinding,
+	turnID string,
+	kind OutboundEventKind,
+	text string,
+) {
+	isTerminal := kind == EventTurnCompleted || kind == EventTurnFailed
 	b.mu.Lock()
 	b.seqByTurn[turnID]++
 	seq := b.seqByTurn[turnID]
-	ws := b.activeWs
+	if isTerminal {
+		delete(b.seqByTurn, turnID)
+	}
+	var ws *wsClientConn
+	if b.state == BridgeReady {
+		ws = b.activeWs
+	}
 	b.mu.Unlock()
 
 	payloadObj := map[string]any{
 		"type":      "bridge.agent.event",
-		"sessionId": pinnedSessionID,
+		"sessionId": pinnedBinding.SessionID,
 		"turnId":    turnID,
 		"kind":      string(kind),
 		"seq":       seq,
 	}
 	if kind == EventTurnCompleted {
 		payloadObj["fullText"] = text
-		payloadObj["text"] = text
 	} else {
 		payloadObj["text"] = text
 	}
@@ -426,20 +567,24 @@ func (b *ConnectorVoiceBridge) emitOutboundEvent(pinnedSessionID, turnID string,
 			return
 		}
 	}
-	if kind == EventTurnCompleted {
+	if isTerminal {
 		b.mu.Lock()
 		b.pending = append(b.pending, bufferedCompletion{
 			payload:   encoded,
 			expiresAt: time.Now().Add(time.Duration(b.ttlMs) * time.Millisecond),
+			binding:   pinnedBinding,
 		})
 		b.mu.Unlock()
 	}
 }
 
 type wsClientConn struct {
-	conn    net.Conn
-	reader  *bufio.Reader
-	writeMu sync.Mutex
+	conn     net.Conn
+	reader   *bufio.Reader
+	writeMu  sync.Mutex
+	fragOp   byte
+	fragBuf  bytes.Buffer
+	fragOpen bool
 }
 
 func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Config, auth VoiceBridgeAuth) (*wsClientConn, int, error) {
@@ -470,15 +615,18 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 	}
 	addr := net.JoinHostPort(host, port)
 	path := u.EscapedPath()
-	if path == "" {
+	if path == "" || path == "/" {
 		path = ConnectorVoiceWSPath
 	}
 	if u.RawQuery != "" {
 		path += "?" + u.RawQuery
 	}
 
+	dialCtx, cancelDial := context.WithTimeout(ctx, wsHandshakeTimeout)
+	defer cancelDial()
+
 	var dialer net.Dialer
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	rawConn, err := dialer.DialContext(dialCtx, "tcp", addr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -492,15 +640,30 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 			}
 		}
 		tlsConn := tls.Client(rawConn, cfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = rawConn.Close()
 			return nil, 0, err
 		}
 		conn = tlsConn
 	}
 
+	_ = conn.SetDeadline(time.Now().Add(wsHandshakeTimeout))
+	handshakeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-dialCtx.Done():
+			_ = conn.Close()
+		case <-handshakeDone:
+		}
+	}()
+	finishHandshake := func() {
+		close(handshakeDone)
+		_ = conn.SetDeadline(time.Time{})
+	}
+
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
+		finishHandshake()
 		_ = conn.Close()
 		return nil, 0, err
 	}
@@ -515,8 +678,9 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 
 	if len(auth.PrivateKey) == ed25519.PrivateKeySize && auth.KeyID != "" {
 		signTarget := fmt.Sprintf("%s://%s%s", httpScheme, u.Host, path)
-		signedReq, err := SignRequestWithMethod(ctx, http.MethodGet, signTarget, "application/json", nil, auth.PrivateKey, auth.KeyID, auth.BearerToken)
+		signedReq, err := SignRequestWithMethod(dialCtx, http.MethodGet, signTarget, "application/json", nil, auth.PrivateKey, auth.KeyID, auth.BearerToken)
 		if err != nil {
+			finishHandshake()
 			_ = conn.Close()
 			return nil, 0, err
 		}
@@ -541,6 +705,7 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 	reqBuf.WriteString("\r\n")
 
 	if _, err := conn.Write([]byte(reqBuf.String())); err != nil {
+		finishHandshake()
 		_ = conn.Close()
 		return nil, 0, err
 	}
@@ -548,11 +713,13 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 	br := bufio.NewReaderSize(conn, 32*1024)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
+		finishHandshake()
 		_ = conn.Close()
 		return nil, 0, err
 	}
 	parts := strings.Fields(statusLine)
 	if len(parts) < 2 {
+		finishHandshake()
 		_ = conn.Close()
 		return nil, 0, errors.New("malformed HTTP upgrade status")
 	}
@@ -561,6 +728,7 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
+			finishHandshake()
 			_ = conn.Close()
 			return nil, statusCode, err
 		}
@@ -572,6 +740,7 @@ func dialBridgeWebSocket(ctx context.Context, endpoint string, tlsCfg *tls.Confi
 			respHeaders.Add(strings.TrimSpace(line[:idx]), strings.TrimSpace(line[idx+1:]))
 		}
 	}
+	finishHandshake()
 	if statusCode != http.StatusSwitchingProtocols {
 		_ = conn.Close()
 		return nil, statusCode, fmt.Errorf("voice bridge upgrade rejected with HTTP %d", statusCode)
@@ -633,10 +802,15 @@ func (c *wsClientConn) writeFrame(opcode byte, payload []byte) error {
 	return err
 }
 
-func (c *wsClientConn) readFrame() (byte, []byte, error) {
+func (c *wsClientConn) readRawFrame() (bool, byte, []byte, error) {
+	_ = c.conn.SetReadDeadline(time.Now().Add(wsReadIdleTimeout))
 	var head [2]byte
 	if _, err := io.ReadFull(c.reader, head[:]); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
+	}
+	fin := (head[0] & 0x80) != 0
+	if (head[0] & 0x70) != 0 {
+		return false, 0, nil, errors.New("unsupported RFC 6455 RSV bits")
 	}
 	opcode := head[0] & 0x0F
 	masked := (head[1] & 0x80) != 0
@@ -645,29 +819,29 @@ func (c *wsClientConn) readFrame() (byte, []byte, error) {
 	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		plen = uint64(binary.BigEndian.Uint16(ext[:]))
 	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		plen = binary.BigEndian.Uint64(ext[:])
 	}
-	if plen > 8*1024*1024 {
-		return 0, nil, errors.New("WebSocket frame exceeds 8 MiB limit")
+	if plen > wsMaxMessageBytes {
+		return false, 0, nil, errors.New("WebSocket frame exceeds 8 MiB limit")
 	}
 	var mask [4]byte
 	if masked {
 		if _, err := io.ReadFull(c.reader, mask[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 	}
 	payload := make([]byte, int(plen))
 	if plen > 0 {
 		if _, err := io.ReadFull(c.reader, payload); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		if masked {
 			for i := range payload {
@@ -675,5 +849,48 @@ func (c *wsClientConn) readFrame() (byte, []byte, error) {
 			}
 		}
 	}
-	return opcode, payload, nil
+	return fin, opcode, payload, nil
+}
+
+// readMessage reassembles RFC 6455 fragmented data frames while returning control frames immediately.
+func (c *wsClientConn) readMessage() (byte, []byte, error) {
+	for {
+		fin, opcode, payload, err := c.readRawFrame()
+		if err != nil {
+			return 0, nil, err
+		}
+		if opcode >= 0x8 {
+			if !fin {
+				return 0, nil, errors.New("fragmented WebSocket control frame")
+			}
+			return opcode, payload, nil
+		}
+		if opcode == 0x0 {
+			if !c.fragOpen {
+				return 0, nil, errors.New("unexpected WebSocket continuation frame")
+			}
+			if c.fragBuf.Len()+len(payload) > wsMaxMessageBytes {
+				return 0, nil, errors.New("assembled WebSocket message exceeds 8 MiB limit")
+			}
+			c.fragBuf.Write(payload)
+			if fin {
+				op := c.fragOp
+				out := append([]byte(nil), c.fragBuf.Bytes()...)
+				c.fragBuf.Reset()
+				c.fragOpen = false
+				return op, out, nil
+			}
+			continue
+		}
+		if c.fragOpen {
+			return 0, nil, errors.New("interleaved non-control WebSocket frame before FIN")
+		}
+		if fin {
+			return opcode, payload, nil
+		}
+		c.fragOpen = true
+		c.fragOp = opcode
+		c.fragBuf.Reset()
+		c.fragBuf.Write(payload)
+	}
 }

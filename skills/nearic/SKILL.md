@@ -33,7 +33,7 @@ Confirm the scope before logout if intent is unclear. Logout leaves independent 
 5. **Natural voice dialogue & clean chat history:** When `nearic voice-bridge` is running on the execution host, spoken utterances from BOX enter this existing conversation directly and your plain-text replies stream back to BOX automatically:
    - Never invoke any Nearic voice reply command or tool on normal turns, and never insert `[voice]` tags or `"details are in chat"` stamps into your response.
    - When producing a long multi-page specification, Markdown table, or report, finish the document with `2–3` clear concluding sentences stating the main recommendation and next question for the owner so the voice gateway can speak a natural summary.
-   - Run `nearic voice` **only** when the owner explicitly asks to inspect or change `voiceProgress` (`off`, `auto`, `all`), `midWorkPolicy` (`steer`, `queue`, `interrupt`), or `wakeWordId` (`nearic`, `claw`, `claude`, `codex`, `tamagent`).
+   - Use `nearic voice --progress off|auto|all --json` when the owner asks to inspect or change voice settings, or when switching `voiceProgress` between a long multi-step refactor (`all` / `auto`) and quiet conversational Q&A (`off`); change `midWorkPolicy` (`steer`, `queue`, `interrupt`) or `wakeWordId` (`nearic`, `claw`, `claude`, `codex`, `tamagent`) only when requested by the owner.
 
 ## Guide sign-in
 

@@ -329,3 +329,191 @@ func TestCloudOnlySurfacePublishesVoiceWakeCapableFalse(t *testing.T) {
 		t.Fatalf("expected voiceWakeCapable=false for remote_web_readonly, got %v", first)
 	}
 }
+
+func TestBridgeRefreshesOn401ReassemblesFragmentsAndDiscoversOpaqueAccountSessions(t *testing.T) {
+	convUUID := "12345678-1234-4234-8234-1234567890ab"
+	sessionID := "5d2f18a0-9e42-4c11-9d4e-0192837465ab"
+	sourceKey := mcpOpaqueKey("mcp-source-v1", "grant-abc", "local")
+	contextKey := mcpOpaqueKey("mcp-context-v1", sourceKey, convUUID)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var attempts int
+	peers := make(chan *testWsPeer, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			attempts++
+			attemptNum := attempts
+			go func(c net.Conn, n int) {
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				if n == 1 {
+					// Simulate expired access token -> HTTP 401 on first upgrade.
+					_, _ = c.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					_ = c.Close()
+					return
+				}
+				if req.Header.Get("Authorization") != "Bearer refreshed-token-2" {
+					_, _ = c.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					_ = c.Close()
+					return
+				}
+				sum := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + wsMagicGUID))
+				accept := base64.StdEncoding.EncodeToString(sum[:])
+				_, _ = c.Write([]byte(
+					"HTTP/1.1 101 Switching Protocols\r\n" +
+						"Upgrade: websocket\r\n" +
+						"Connection: Upgrade\r\n" +
+						"Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
+				))
+				peers <- &testWsPeer{conn: c, br: br, headers: req.Header}
+			}(conn, attemptNum)
+		}
+	}()
+
+	delivered := make(chan InboundVoiceTurn, 1)
+	adapter := &stubVoiceAdapter{
+		kind:       AdapterCodex,
+		deliveries: delivered,
+	}
+
+	var refreshedCalled bool
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: "ws://" + ln.Addr().String(), // empty path -> must default to /connector/v1/voice/bridge
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "expired-token-1"}, nil
+		},
+		RefreshAuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			refreshedCalled = true
+			return VoiceBridgeAuth{BearerToken: "refreshed-token-2"}, nil
+		},
+		DiscoverAccountSessions: func(accountSessions []AccountSessionHint) []BridgeSessionBinding {
+			return MatchAccountSessionsToLocal("codex", accountSessions, []LocalConversationCandidate{
+				{ConversationID: convUUID, ProjectDir: "/tmp"},
+			})
+		},
+		Adapter: adapter,
+	})
+	if err != nil {
+		t.Fatalf("new bridge: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = bridge.Run(ctx) }()
+
+	peer := <-peers
+	if !refreshedCalled {
+		t.Fatal("expected RefreshAuthProvider to be called after HTTP 401")
+	}
+	initialHello := peer.readJSON(t)
+	if len(initialHello["sessions"].([]any)) != 0 {
+		t.Fatalf("expected 0 initial sessions before account discovery, got %v", initialHello)
+	}
+
+	// Send bridge.ready with accountSessions -> bridge must match opaqueKey locally and re-send bridge.hello!
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.ready",
+		"acceptedSessions": []string{},
+		"accountSessions": []map[string]any{{
+			"sessionId":  sessionID,
+			"sourceKey":  sourceKey,
+			"contextKey": contextKey,
+		}},
+	})
+	discoveredHello := peer.readJSON(t)
+	discSessions := discoveredHello["sessions"].([]any)
+	if len(discSessions) != 1 || discSessions[0].(map[string]any)["sessionId"] != sessionID {
+		t.Fatalf("expected discovered session %s in updated bridge.hello, got %v", sessionID, discoveredHello)
+	}
+
+	// Deliver a turn split across 2 RFC 6455 fragments (FIN=0 text + FIN=1 continuation) with truncated context!
+	deliverJSON, _ := json.Marshal(map[string]any{
+		"type":          "bridge.turn.deliver",
+		"turnId":        "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+		"sessionId":     sessionID,
+		"transcript":    "Проверь фрагментацию",
+		"midWorkPolicy": "steer",
+		"interruptedContext": map[string]any{
+			"previousTurnId":     "11111111-2222-4333-8444-555555555555",
+			"playedMs":           400,
+			"spokenPrefix":       "",
+			"wasTruncatedByUser": true,
+		},
+	})
+	part1 := deliverJSON[:40]
+	part2 := deliverJSON[40:]
+	// Fragment 1: FIN=0, opcode=0x1
+	_, _ = peer.conn.Write(append([]byte{0x01, byte(len(part1))}, part1...))
+	// Interleaved Ping control frame mid-fragment!
+	_, _ = peer.conn.Write([]byte{0x89, 0x00})
+	// Fragment 2: FIN=1, opcode=0x0
+	if len(part2) < 126 {
+		_, _ = peer.conn.Write(append([]byte{0x80, byte(len(part2))}, part2...))
+	} else {
+		_, _ = peer.conn.Write(append([]byte{0x80, 126, byte(len(part2) >> 8), byte(len(part2))}, part2...))
+	}
+
+	gotTurn := <-delivered
+	if !gotTurn.InterruptedTruncated || !strings.Contains(gotTurn.FormatTurnUserText(), "перебит владельцем после 0.4 с") {
+		t.Fatalf("expected truncated interruption context without prefix, got %q", gotTurn.FormatTurnUserText())
+	}
+
+	// Drain outbound frames until turn_completed and verify duplicate `text` is omitted alongside `fullText`.
+	for {
+		// Skip raw Pong control frame if next frame is opcode 0xA
+		var head [2]byte
+		if _, err := io.ReadFull(peer.br, head[:]); err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		op := head[0] & 0x0F
+		masked := (head[1] & 0x80) != 0
+		plen := int(head[1] & 0x7F)
+		if plen == 126 {
+			var ext [2]byte
+			_, _ = io.ReadFull(peer.br, ext[:])
+			plen = int(binary.BigEndian.Uint16(ext[:]))
+		}
+		var mask [4]byte
+		if masked {
+			_, _ = io.ReadFull(peer.br, mask[:])
+		}
+		payload := make([]byte, plen)
+		if plen > 0 {
+			_, _ = io.ReadFull(peer.br, payload)
+			if masked {
+				for i := range payload {
+					payload[i] ^= mask[i&3]
+				}
+			}
+		}
+		if op == 0xA {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(payload, &m); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if m["type"] == "bridge.agent.event" && m["kind"] == "turn_completed" {
+			if m["fullText"] != "Все тесты зелёные." {
+				t.Fatalf("unexpected fullText: %v", m)
+			}
+			if _, hasDupText := m["text"]; hasDupText {
+				t.Fatalf("expected turn_completed to omit duplicate text field, got %v", m)
+			}
+			break
+		}
+	}
+}

@@ -180,6 +180,13 @@ class DispatchTests(unittest.TestCase):
                     run.call_args.args,
                     (binary, [binary, "voice-bridge", "--adapter", "claude_code", "--daemon"]),
                 )
+        with patch.object(cli.sys, "platform", "darwin"), patch.dict(os.environ, NEARIC_INSTALL="/private profile"):
+            with patch.object(os, "execv") as run:
+                cli.main(["voice-bridge", "--adapter", "codex", "--daemon", "--json"])
+                self.assertEqual(
+                    run.call_args.args,
+                    (binary, [binary, "voice-bridge", "--adapter", "codex", "--daemon", "--json"]),
+                )
 
         repo = Path(__file__).resolve().parents[2]
         cli_skill = (repo / "skills/nearic/SKILL.md").read_text(encoding="utf-8")

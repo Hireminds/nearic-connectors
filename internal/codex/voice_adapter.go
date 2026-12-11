@@ -2,11 +2,15 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -20,10 +24,31 @@ type AppServerTransport interface {
 	io.ReadWriteCloser
 }
 
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() < b.max {
+		rem := b.max - b.buf.Len()
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 type stdioProcTransport struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	stderr *boundedBuffer
 }
 
 func (p *stdioProcTransport) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
@@ -38,13 +63,31 @@ func (p *stdioProcTransport) Close() error {
 	return nil
 }
 
-// SpawnAppServerTransport launches `codex app-server --stdio` for local conversations.
+// SpawnAppServerTransport connects to NEARIC_CODEX_APP_SERVER_URL (unix:// or tcp://) if set,
+// or launches `codex app-server --stdio` for local conversations.
 func SpawnAppServerTransport(ctx context.Context, codexBinary string, extraArgs ...string) (AppServerTransport, error) {
+	if endpoint := strings.TrimSpace(os.Getenv("NEARIC_CODEX_APP_SERVER_URL")); endpoint != "" {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("invalid NEARIC_CODEX_APP_SERVER_URL: %w", err)
+		}
+		var d net.Dialer
+		switch strings.ToLower(u.Scheme) {
+		case "unix":
+			return d.DialContext(ctx, "unix", u.Path)
+		case "tcp":
+			return d.DialContext(ctx, "tcp", u.Host)
+		default:
+			return nil, fmt.Errorf("unsupported NEARIC_CODEX_APP_SERVER_URL scheme %q (expected unix:// or tcp://)", u.Scheme)
+		}
+	}
 	if strings.TrimSpace(codexBinary) == "" {
 		codexBinary = "codex"
 	}
 	args := append([]string{"app-server", "--stdio"}, extraArgs...)
 	cmd := exec.CommandContext(ctx, codexBinary, args...)
+	stderr := &boundedBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -59,30 +102,32 @@ func SpawnAppServerTransport(ctx context.Context, codexBinary string, extraArgs 
 		_ = stdout.Close()
 		return nil, err
 	}
-	return &stdioProcTransport{cmd: cmd, stdin: stdin, stdout: stdout}, nil
+	return &stdioProcTransport{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderr}, nil
 }
 
 type activeCodexTurn struct {
-	voiceTurnID    string
-	appTurnID      string
-	emit           core.VoiceTurnEventSink
-	fullText       strings.Builder
-	commentaryItem map[string]bool
-	commentaryBuf  map[string]*strings.Builder
-	inToolCall     bool
-	toolStepCond   *sync.Cond
-	doneCh         chan struct{}
+	voiceTurnID      string
+	appTurnID        string
+	interruptPending bool
+	emit             core.VoiceTurnEventSink
+	fullText         strings.Builder
+	commentaryItem   map[string]bool
+	commentaryBuf    map[string]*strings.Builder
+	activeTools      map[string]struct{}
+	toolStepCond     *sync.Cond
+	doneCh           chan struct{}
 }
 
 type queuedCodexTurn struct {
-	ctx  context.Context
 	turn core.InboundVoiceTurn
 	emit core.VoiceTurnEventSink
 }
 
 // VoiceAdapter connects ConnectorVoiceBridge to existing conversations in Codex App Server.
 type VoiceAdapter struct {
-	dial func(ctx context.Context) (AppServerTransport, error)
+	dial       func(ctx context.Context) (AppServerTransport, error)
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
 
 	mu            sync.Mutex
 	transport     AppServerTransport
@@ -101,8 +146,11 @@ type rpcWireReply struct {
 }
 
 func NewVoiceAdapter(dial func(ctx context.Context) (AppServerTransport, error)) *VoiceAdapter {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &VoiceAdapter{
 		dial:          dial,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		pendingRPC:    make(map[int64]chan rpcWireReply),
 		resumedThread: make(map[string]bool),
 		activeByConv:  make(map[string]*activeCodexTurn),
@@ -129,11 +177,23 @@ func (a *VoiceAdapter) Close() error {
 	a.closed = true
 	tr := a.transport
 	a.transport = nil
+	for _, st := range a.activeByConv {
+		st.toolStepCond.Broadcast()
+	}
 	a.mu.Unlock()
+	a.baseCancel()
 	if tr != nil {
 		return tr.Close()
 	}
 	return nil
+}
+
+func normalizeThreadID(v string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(v))
+	if !threadID.MatchString(norm) {
+		return "", false
+	}
+	return norm, true
 }
 
 func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
@@ -146,14 +206,20 @@ func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
 		a.mu.Unlock()
 		return nil
 	}
+	baseCtx := a.baseCtx
 	a.mu.Unlock()
 
-	tr, err := a.dial(ctx)
+	tr, err := a.dial(baseCtx)
 	if err != nil {
 		return err
 	}
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = tr.Close()
+		return errors.New("codex voice adapter closed")
+	}
 	if a.transport != nil {
 		a.mu.Unlock()
 		_ = tr.Close()
@@ -167,6 +233,11 @@ func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
 	if _, err := a.rpcCall(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": "nearic_voice_bridge", "version": "1.0.0"},
 	}); err != nil {
+		a.mu.Lock()
+		if a.transport == tr {
+			a.transport = nil
+		}
+		a.mu.Unlock()
 		_ = tr.Close()
 		return err
 	}
@@ -174,45 +245,46 @@ func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
 	return nil
 }
 
-func (a *VoiceAdapter) ensureThreadResumed(ctx context.Context, threadID string) error {
-	if !threadIDPattern(threadID) {
+func (a *VoiceAdapter) ensureThreadResumed(ctx context.Context, rawThreadID string) error {
+	normID, ok := normalizeThreadID(rawThreadID)
+	if !ok {
 		return errors.New("invalid codex threadId")
 	}
 	if err := a.ensureConnected(ctx); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	already := a.resumedThread[threadID]
+	already := a.resumedThread[normID]
 	a.mu.Unlock()
 	if already {
 		return nil
 	}
 	if _, err := a.rpcCall(ctx, "thread/resume", map[string]any{
-		"threadId":     threadID,
+		"threadId":     normID,
 		"excludeTurns": true,
 	}); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	a.resumedThread[threadID] = true
+	a.resumedThread[normID] = true
 	a.mu.Unlock()
 	return nil
-}
-
-func threadIDPattern(v string) bool {
-	return threadID.MatchString(strings.ToLower(strings.TrimSpace(v)))
 }
 
 func (a *VoiceAdapter) Prewarm(ctx context.Context, session core.BindingTarget) error {
 	return a.ensureThreadResumed(ctx, session.ConversationID)
 }
 
-// IsInToolCall reports whether the conversation currently has a tool item mid-execution.
-func (a *VoiceAdapter) IsInToolCall(threadID string) bool {
+// IsInToolCall reports whether the conversation currently has one or more tool items mid-execution.
+func (a *VoiceAdapter) IsInToolCall(rawThreadID string) bool {
+	normID, ok := normalizeThreadID(rawThreadID)
+	if !ok {
+		return false
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := a.activeByConv[strings.TrimSpace(threadID)]
-	return st != nil && st.inToolCall
+	st := a.activeByConv[normID]
+	return st != nil && len(st.activeTools) > 0
 }
 
 func (a *VoiceAdapter) DeliverTurn(
@@ -221,8 +293,8 @@ func (a *VoiceAdapter) DeliverTurn(
 	turn core.InboundVoiceTurn,
 	emit core.VoiceTurnEventSink,
 ) (core.VoiceDeliveryStatus, error) {
-	convID := strings.TrimSpace(session.ConversationID)
-	if !threadIDPattern(convID) {
+	convID, ok := normalizeThreadID(session.ConversationID)
+	if !ok {
 		return core.DeliveryContextMismatch, errors.New("invalid codex conversation UUID")
 	}
 	if err := a.ensureThreadResumed(ctx, convID); err != nil {
@@ -245,7 +317,6 @@ func (a *VoiceAdapter) DeliverTurn(
 	switch turn.MidWorkPolicy {
 	case core.PolicyQueue:
 		a.queueByConv[convID] = append(a.queueByConv[convID], queuedCodexTurn{
-			ctx:  context.WithoutCancel(ctx),
 			turn: turn,
 			emit: emit,
 		})
@@ -254,6 +325,9 @@ func (a *VoiceAdapter) DeliverTurn(
 
 	case core.PolicyInterrupt:
 		prevAppTurnID := running.appTurnID
+		if prevAppTurnID == "" {
+			running.interruptPending = true
+		}
 		prevDone := running.doneCh
 		a.mu.Unlock()
 
@@ -280,8 +354,23 @@ func (a *VoiceAdapter) DeliverTurn(
 		return core.DeliveryInterruptedAndStarted, nil
 
 	default: // PolicySteer: wait for turn initialization and active tool step boundary, then steer!
-		for (running.appTurnID == "" || running.inToolCall) && a.activeByConv[convID] == running {
+		stopWake := context.AfterFunc(ctx, func() {
+			a.mu.Lock()
+			running.toolStepCond.Broadcast()
+			a.mu.Unlock()
+		})
+		for (running.appTurnID == "" || len(running.activeTools) > 0) &&
+			a.activeByConv[convID] == running && !a.closed && ctx.Err() == nil {
 			running.toolStepCond.Wait()
+		}
+		stopWake()
+		if ctx.Err() != nil {
+			a.mu.Unlock()
+			return core.DeliveryRuntimeOffline, ctx.Err()
+		}
+		if a.closed {
+			a.mu.Unlock()
+			return core.DeliveryRuntimeOffline, errors.New("codex voice adapter closed")
 		}
 		if a.activeByConv[convID] != running {
 			// Active turn completed right at the boundary; start clean turn immediately.
@@ -294,7 +383,10 @@ func (a *VoiceAdapter) DeliverTurn(
 			}
 			return core.DeliveryInjectedSteer, nil
 		}
-		// Switch the active turn's event sink & voiceTurnID to the steered turn so subsequent ticks stream to it.
+
+		prevVoiceTurnID := running.voiceTurnID
+		prevEmit := running.emit
+		prevText := running.fullText.String()
 		running.voiceTurnID = turn.TurnID
 		running.emit = emit
 		running.fullText.Reset()
@@ -310,6 +402,28 @@ func (a *VoiceAdapter) DeliverTurn(
 			}},
 		})
 		if err != nil {
+			// If the active turn finished right as turn/steer raced, restore previous sink if still active
+			// or start a clean turn when the conversation became idle!
+			a.mu.Lock()
+			if a.activeByConv[convID] == running {
+				running.voiceTurnID = prevVoiceTurnID
+				running.emit = prevEmit
+				running.fullText.Reset()
+				running.fullText.WriteString(prevText)
+				a.mu.Unlock()
+				return core.DeliveryRuntimeOffline, err
+			}
+			if a.activeByConv[convID] == nil && !a.closed {
+				state := a.newTurnState(turn.TurnID, emit)
+				a.activeByConv[convID] = state
+				a.mu.Unlock()
+				if startErr := a.startAppTurn(ctx, convID, state, turn); startErr != nil {
+					a.clearTurnState(convID, state)
+					return core.DeliveryRuntimeOffline, startErr
+				}
+				return core.DeliveryInjectedSteer, nil
+			}
+			a.mu.Unlock()
 			return core.DeliveryRuntimeOffline, err
 		}
 		return core.DeliveryInjectedSteer, nil
@@ -322,6 +436,7 @@ func (a *VoiceAdapter) newTurnState(voiceTurnID string, emit core.VoiceTurnEvent
 		emit:           emit,
 		commentaryItem: make(map[string]bool),
 		commentaryBuf:  make(map[string]*strings.Builder),
+		activeTools:    make(map[string]struct{}),
 		doneCh:         make(chan struct{}),
 	}
 	st.toolStepCond = sync.NewCond(&a.mu)
@@ -333,7 +448,7 @@ func (a *VoiceAdapter) clearTurnState(convID string, st *activeCodexTurn) {
 	if a.activeByConv[convID] == st {
 		delete(a.activeByConv, convID)
 	}
-	st.inToolCall = false
+	clear(st.activeTools)
 	st.toolStepCond.Broadcast()
 	select {
 	case <-st.doneCh:
@@ -341,12 +456,15 @@ func (a *VoiceAdapter) clearTurnState(convID string, st *activeCodexTurn) {
 		close(st.doneCh)
 	}
 	var next *queuedCodexTurn
-	if q := a.queueByConv[convID]; len(q) > 0 {
-		item := q[0]
-		a.queueByConv[convID] = q[1:]
-		next = &item
+	if !a.closed {
+		if q := a.queueByConv[convID]; len(q) > 0 {
+			item := q[0]
+			a.queueByConv[convID] = q[1:]
+			next = &item
+		}
 	}
 	var nextState *activeCodexTurn
+	baseCtx := a.baseCtx
 	if next != nil {
 		nextState = a.newTurnState(next.turn.TurnID, next.emit)
 		a.activeByConv[convID] = nextState
@@ -355,10 +473,34 @@ func (a *VoiceAdapter) clearTurnState(convID string, st *activeCodexTurn) {
 
 	if next != nil && nextState != nil {
 		go func() {
-			if err := a.startAppTurn(next.ctx, convID, nextState, next.turn); err != nil {
+			if err := a.startAppTurn(baseCtx, convID, nextState, next.turn); err != nil {
 				next.emit(core.EventTurnFailed, err.Error())
 				a.clearTurnState(convID, nextState)
 			}
+		}()
+	}
+}
+
+func (a *VoiceAdapter) assignAppTurnID(convID string, st *activeCodexTurn, appTurnID string) {
+	if appTurnID == "" {
+		return
+	}
+	shouldInterrupt := false
+	a.mu.Lock()
+	if st.appTurnID == "" {
+		st.appTurnID = appTurnID
+		shouldInterrupt = st.interruptPending
+		st.toolStepCond.Broadcast()
+	}
+	baseCtx := a.baseCtx
+	a.mu.Unlock()
+
+	if shouldInterrupt {
+		go func() {
+			_, _ = a.rpcCall(baseCtx, "turn/interrupt", map[string]any{
+				"threadId": convID,
+				"turnId":   appTurnID,
+			})
 		}()
 	}
 }
@@ -380,10 +522,7 @@ func (a *VoiceAdapter) startAppTurn(ctx context.Context, convID string, st *acti
 		} `json:"turn"`
 	}
 	if err := json.Unmarshal(raw, &resp); err == nil && resp.Turn.ID != "" {
-		a.mu.Lock()
-		st.appTurnID = resp.Turn.ID
-		st.toolStepCond.Broadcast()
-		a.mu.Unlock()
+		a.assignAppTurnID(convID, st, resp.Turn.ID)
 	}
 	return nil
 }
@@ -444,7 +583,7 @@ func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
 			continue
 		}
 		var envelope struct {
-			ID     *int64          `json:"id"`
+			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params json.RawMessage `json:"params"`
 			Result json.RawMessage `json:"result"`
@@ -456,11 +595,16 @@ func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
 		if err := json.Unmarshal(line, &envelope); err != nil {
 			continue
 		}
-		if envelope.ID != nil && envelope.Method == "" {
+		hasID := len(envelope.ID) > 0 && string(envelope.ID) != "null"
+		if hasID && envelope.Method == "" {
+			var numID int64
+			if json.Unmarshal(envelope.ID, &numID) != nil {
+				continue
+			}
 			a.mu.Lock()
-			ch, ok := a.pendingRPC[*envelope.ID]
+			ch, ok := a.pendingRPC[numID]
 			if ok {
-				delete(a.pendingRPC, *envelope.ID)
+				delete(a.pendingRPC, numID)
 			}
 			a.mu.Unlock()
 			if ok {
@@ -472,30 +616,59 @@ func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
 			}
 			continue
 		}
+		if hasID && envelope.Method != "" {
+			// Server->client JSON-RPC request (e.g. interactive approval/elicitation): respond immediately
+			// so Codex App Server never blocks waiting for a headless bridge response.
+			_ = a.writeJSON(map[string]any{
+				"id": envelope.ID,
+				"error": map[string]any{
+					"code":    -32601,
+					"message": "Interactive approval is not available on headless voice bridge",
+				},
+			})
+			continue
+		}
 		if envelope.Method != "" {
 			a.handleNotification(envelope.Method, envelope.Params)
 		}
 	}
 
+	var failedSinks []core.VoiceTurnEventSink
 	a.mu.Lock()
 	if a.transport == tr {
 		a.transport = nil
 	}
+	clear(a.resumedThread)
 	for id, ch := range a.pendingRPC {
 		delete(a.pendingRPC, id)
 		ch <- rpcWireReply{Err: io.ErrUnexpectedEOF}
 	}
 	for convID, st := range a.activeByConv {
 		delete(a.activeByConv, convID)
-		st.inToolCall = false
+		clear(st.activeTools)
 		st.toolStepCond.Broadcast()
+		if st.emit != nil {
+			failedSinks = append(failedSinks, st.emit)
+		}
 		select {
 		case <-st.doneCh:
 		default:
 			close(st.doneCh)
 		}
 	}
+	for convID, q := range a.queueByConv {
+		delete(a.queueByConv, convID)
+		for _, item := range q {
+			if item.emit != nil {
+				failedSinks = append(failedSinks, item.emit)
+			}
+		}
+	}
 	a.mu.Unlock()
+
+	for _, sink := range failedSinks {
+		sink(core.EventTurnFailed, "codex runtime disconnected")
+	}
 }
 
 func isToolItemType(itemType string) bool {
@@ -509,6 +682,27 @@ func isToolItemType(itemType string) bool {
 
 func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessage) {
 	switch method {
+	case "turn/started":
+		var p struct {
+			ThreadID string `json:"threadId"`
+			Turn     struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(rawParams, &p) != nil {
+			return
+		}
+		convID, ok := normalizeThreadID(p.ThreadID)
+		if !ok {
+			return
+		}
+		a.mu.Lock()
+		st := a.activeByConv[convID]
+		a.mu.Unlock()
+		if st != nil && p.Turn.ID != "" {
+			a.assignAppTurnID(convID, st, p.Turn.ID)
+		}
+
 	case "item/started":
 		var p struct {
 			ThreadID string `json:"threadId"`
@@ -522,14 +716,22 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		if json.Unmarshal(rawParams, &p) != nil {
 			return
 		}
+		convID, ok := normalizeThreadID(p.ThreadID)
+		if !ok {
+			return
+		}
 		a.mu.Lock()
-		st := a.activeByConv[p.ThreadID]
+		st := a.activeByConv[convID]
 		if st != nil {
 			if p.Item.Type == "agentMessage" && p.Item.Phase == "commentary" {
 				st.commentaryItem[p.Item.ID] = true
 				st.commentaryBuf[p.Item.ID] = &strings.Builder{}
 			} else if isToolItemType(p.Item.Type) {
-				st.inToolCall = true
+				toolKey := p.Item.ID
+				if toolKey == "" {
+					toolKey = p.Item.Type
+				}
+				st.activeTools[toolKey] = struct{}{}
 			}
 		}
 		a.mu.Unlock()
@@ -544,10 +746,14 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		if json.Unmarshal(rawParams, &p) != nil || p.Delta == "" {
 			return
 		}
+		convID, ok := normalizeThreadID(p.ThreadID)
+		if !ok {
+			return
+		}
 		var emitFn core.VoiceTurnEventSink
 		var emitDelta string
 		a.mu.Lock()
-		st := a.activeByConv[p.ThreadID]
+		st := a.activeByConv[convID]
 		if st != nil {
 			if st.commentaryItem[p.ItemID] || p.Phase == "commentary" {
 				st.commentaryItem[p.ItemID] = true
@@ -581,10 +787,14 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		if json.Unmarshal(rawParams, &p) != nil {
 			return
 		}
+		convID, ok := normalizeThreadID(p.ThreadID)
+		if !ok {
+			return
+		}
 		var progressFn core.VoiceTurnEventSink
 		var progressText string
 		a.mu.Lock()
-		st := a.activeByConv[p.ThreadID]
+		st := a.activeByConv[convID]
 		if st != nil {
 			if st.commentaryItem[p.Item.ID] || (p.Item.Type == "agentMessage" && p.Item.Phase == "commentary") {
 				if buf := st.commentaryBuf[p.Item.ID]; buf != nil && buf.Len() > 0 {
@@ -595,8 +805,14 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 				delete(st.commentaryBuf, p.Item.ID)
 				progressFn = st.emit
 			} else if isToolItemType(p.Item.Type) {
-				st.inToolCall = false
-				st.toolStepCond.Broadcast()
+				if p.Item.ID != "" {
+					delete(st.activeTools, p.Item.ID)
+				} else {
+					delete(st.activeTools, p.Item.Type)
+				}
+				if len(st.activeTools) == 0 {
+					st.toolStepCond.Broadcast()
+				}
 			}
 		}
 		a.mu.Unlock()
@@ -615,8 +831,12 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		if json.Unmarshal(rawParams, &p) != nil {
 			return
 		}
+		convID, ok := normalizeThreadID(p.ThreadID)
+		if !ok {
+			return
+		}
 		a.mu.Lock()
-		st := a.activeByConv[p.ThreadID]
+		st := a.activeByConv[convID]
 		if st == nil || (st.appTurnID != "" && p.Turn.ID != "" && st.appTurnID != p.Turn.ID) {
 			a.mu.Unlock()
 			return
@@ -627,15 +847,15 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		a.mu.Unlock()
 
 		if status == "interrupted" || status == "cancelled" {
-			a.clearTurnState(p.ThreadID, st)
+			a.clearTurnState(convID, st)
 			return
 		}
 		if status == "failed" {
 			emitFn(core.EventTurnFailed, "codex turn failed")
-			a.clearTurnState(p.ThreadID, st)
+			a.clearTurnState(convID, st)
 			return
 		}
 		emitFn(core.EventTurnCompleted, finalText)
-		a.clearTurnState(p.ThreadID, st)
+		a.clearTurnState(convID, st)
 	}
 }

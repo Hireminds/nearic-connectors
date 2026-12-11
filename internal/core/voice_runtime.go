@@ -113,6 +113,7 @@ type BridgeSessionBinding struct {
 	SourceKey        string   `json:"sourceKey"`
 	ContextKey       string   `json:"contextKey"`
 	ConversationID   string   `json:"-"`
+	ProjectDir       string   `json:"-"`
 	VoiceWakeCapable bool     `json:"voiceWakeCapable"`
 	Capabilities     []string `json:"capabilities,omitempty"`
 }
@@ -138,6 +139,7 @@ type InboundVoiceTurn struct {
 	MidWorkPolicy           MidWorkPolicy       `json:"midWorkPolicy"`
 	InterruptedSpokenPrefix string              `json:"interruptedSpokenPrefix,omitempty"`
 	InterruptedPlayedMs     int                 `json:"interruptedPlayedMs,omitempty"`
+	InterruptedTruncated    bool                `json:"interruptedTruncated,omitempty"`
 	DeliveryStatus          VoiceDeliveryStatus `json:"deliveryStatus,omitempty"`
 }
 
@@ -168,11 +170,14 @@ func (t InboundVoiceTurn) Validate() error {
 func (t InboundVoiceTurn) FormatTurnUserText() string {
 	clean := strings.TrimSpace(t.Transcript)
 	prefix := strings.TrimSpace(t.InterruptedSpokenPrefix)
-	if prefix == "" {
-		return clean
-	}
 	seconds := float64(t.InterruptedPlayedMs) / 1000.0
-	return fmt.Sprintf("[Предыдущий устный ответ был перебит владельцем после %.1f с на словах: «%s»]\n%s", seconds, prefix, clean)
+	if prefix != "" {
+		return fmt.Sprintf("[Предыдущий устный ответ был перебит владельцем после %.1f с на словах: «%s»]\n%s", seconds, prefix, clean)
+	}
+	if t.InterruptedTruncated {
+		return fmt.Sprintf("[Предыдущий устный ответ был перебит владельцем после %.1f с]\n%s", seconds, clean)
+	}
+	return clean
 }
 
 // OutboundDeltaEvent carries native assistant streaming chunks or inter-tick progress to Nearic Service.
@@ -228,4 +233,5 @@ type VoiceRuntimeAdapter interface {
 type BindingTarget struct {
 	SessionID      string
 	ConversationID string
+	ProjectDir     string
 }

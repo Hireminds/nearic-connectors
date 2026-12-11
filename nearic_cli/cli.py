@@ -62,6 +62,7 @@ def parser():
     vb.add_argument("--adapter", choices=("codex", "claude_code"), default="codex", help="целевой локальный рантайм")
     vb.add_argument("--daemon", action="store_true", help="держать постоянный голосовой мост")
     vb.add_argument("--check", action="store_true", help="проверить готовность голосового моста")
+    vb.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     return cli
 
 
@@ -77,7 +78,8 @@ def connector(args, cli, *, legacy_owner_login=False):
         print("Установите Nearic в разделе «Плагины» приложения. "
               "Затем подключите Nearic через браузер в Codex Desktop или командой nearic login.")
         return
-    chat_command = args.command in ("init", "ping", "mcp", "voice", "voice-bridge")
+    voice_command = args.command in ("voice", "voice-bridge")
+    chat_command = args.command in ("init", "ping", "mcp") or voice_command
     if legacy_owner_login and sys.platform != "linux":
         cli.error("Прежний nearic owner login для привязки доступен на Linux. Для пинга используйте nearic login.")
     if args.command == "login" and sys.platform == "darwin":
@@ -89,7 +91,7 @@ def connector(args, cli, *, legacy_owner_login=False):
             command.append("--no-browser")
         os.execv(codex, command)
         return
-    if sys.platform != "linux":
+    if sys.platform != "linux" and not (sys.platform == "darwin" and voice_command):
         if args.command == "admission":
             cli.error("Регистрация подписывающего коннектора поддерживается на Linux.")
         if args.command == "claude":
@@ -141,6 +143,8 @@ def connector(args, cli, *, legacy_owner_login=False):
             command.append("--daemon")
         if args.check:
             command.append("--check")
+        if args.json:
+            command.append("--json")
     elif args.action == "resume":
         prompt = args.prompt
         if prompt is None and sys.stdin.isatty():
