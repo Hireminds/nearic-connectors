@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/Hireminds/nearic-connectors/internal/claude"
 	"github.com/Hireminds/nearic-connectors/internal/codex"
 	"github.com/Hireminds/nearic-connectors/internal/core"
 	"github.com/Hireminds/nearic-connectors/internal/guidance"
@@ -54,6 +55,9 @@ func run(ctx context.Context, args []string) error {
 		// Opening a shell must not open SQLite or create persistent state.
 		fmt.Println(core.NewOperationID())
 		return nil
+	}
+	if args[0] == "voice-bridge" {
+		return runVoiceBridgeCLI(ctx, args[1:])
 	}
 	single := len(args)%2 == 0 && args[len(args)-1] == "--json"
 	if single {
@@ -162,4 +166,104 @@ func serviceClient(path string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	return &http.Client{Transport: transport}, nil
+}
+
+func runVoiceBridgeCLI(ctx context.Context, args []string) error {
+	adapterName := "codex"
+	checkOnly := false
+	jsonOut := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--daemon":
+		case "--check":
+			checkOnly = true
+		case "--json":
+			jsonOut = true
+		case "--adapter":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
+			}
+			i++
+			adapterName = args[i]
+		default:
+			return fmt.Errorf("usage: nearic voice-bridge [--adapter codex|claude_code] [--daemon] [--check] [--json]")
+		}
+	}
+
+	origin := os.Getenv("NEARIC_ORIGIN")
+	if origin == "" {
+		origin = "https://nearic.ru"
+	}
+	client, err := serviceClient(os.Getenv("NEARIC_CA_FILE"))
+	if err != nil {
+		return err
+	}
+	runtime, err := core.NewRuntime(origin, client)
+	if err != nil {
+		return err
+	}
+
+	var adapter core.VoiceRuntimeAdapter
+	platformFilter := "codex"
+	switch adapterName {
+	case "codex":
+		platformFilter = "codex"
+		adapter = codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
+			return codex.SpawnAppServerTransport(c, os.Getenv("NEARIC_CODEX_BIN"))
+		})
+	case "claude", "claude_code":
+		platformFilter = "claude"
+		adapter = claude.NewVoiceAdapter(func(c context.Context, convID string) (claude.StreamProcess, error) {
+			return claude.SpawnClaudeStreamProcess(c, os.Getenv("NEARIC_CLAUDE_EXE"), convID)
+		})
+	default:
+		return fmt.Errorf("unsupported voice-bridge adapter %q", adapterName)
+	}
+
+	_, bindings, err := runtime.LoadVoiceBridgeState(ctx, platformFilter)
+	if err != nil {
+		if jsonOut {
+			return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{
+				"outcome":          "auth_revoked",
+				"adapter":          string(adapter.AdapterKind()),
+				"voiceWakeCapable": false,
+			})
+		}
+		return err
+	}
+	if checkOnly {
+		out := core.RuntimeResult{
+			"outcome":          "ready",
+			"adapter":          string(adapter.AdapterKind()),
+			"voiceWakeCapable": core.IsSurfaceVoiceWakeCapable(adapter.AdapterKind()),
+			"boundSessions":    len(bindings),
+		}
+		if jsonOut {
+			return json.NewEncoder(os.Stdout).Encode(out)
+		}
+		fmt.Printf("Голосовой мост %s готов (привязанных сессий: %d).\n", adapter.AdapterKind(), len(bindings))
+		return nil
+	}
+
+	endpoint := os.Getenv("NEARIC_VOICE_WS_URL")
+	if endpoint == "" {
+		endpoint = runtime.VoiceBridgeEndpoint()
+	}
+	bridge, err := core.NewConnectorVoiceBridge(core.VoiceBridgeOptions{
+		Endpoint:  endpoint,
+		TLSConfig: runtime.VoiceBridgeTLSConfig(),
+		AuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
+			auth, latest, err := runtime.LoadVoiceBridgeState(c, platformFilter)
+			if err == nil && len(latest) > 0 {
+				_ = latest
+			}
+			return auth, err
+		},
+		Adapter:         adapter,
+		InitialSessions: bindings,
+	})
+	if err != nil {
+		return err
+	}
+	return bridge.Run(ctx)
 }

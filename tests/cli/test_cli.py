@@ -165,3 +165,29 @@ class DispatchTests(unittest.TestCase):
             cli.main(["codex", "desktop"])
         self.assertIn(str(cli.PACKAGE / "marketplace"), target.getvalue())
         self.assertIn("nearic login", target.getvalue())
+
+    def test_voice_and_voice_bridge_dispatch_and_skill_sync(self):
+        binary = str(cli.PACKAGE / "bin/nearic-connector")
+        with patch.object(cli.sys, "platform", "linux"), patch.dict(os.environ, NEARIC_INSTALL="/private profile"):
+            with patch.object(os, "execv") as run:
+                cli.main(["voice", "--progress", "all", "--policy", "steer", "--wake-word", "tamagent", "--json"])
+                self.assertEqual(
+                    run.call_args.args,
+                    (binary, [binary, "voice", "--progress", "all", "--policy", "steer", "--wake-word", "tamagent", "--json"]),
+                )
+                cli.main(["voice-bridge", "--adapter", "claude_code", "--daemon"])
+                self.assertEqual(
+                    run.call_args.args,
+                    (binary, [binary, "voice-bridge", "--adapter", "claude_code", "--daemon"]),
+                )
+
+        repo = Path(__file__).resolve().parents[2]
+        cli_skill = (repo / "skills/nearic/SKILL.md").read_text(encoding="utf-8")
+        remote_skill = (repo / "distribution/remote/skills/nearic/SKILL.md").read_text(encoding="utf-8")
+        legacy_skill = (repo / "distribution/legacy/skills/nearic/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("nearic voice", cli_skill)
+        self.assertIn("nearic voice-bridge", cli_skill)
+        self.assertIn("[voice]", cli_skill)
+        self.assertIn("nearic_voice_settings", remote_skill)
+        self.assertIn("voiceWakeCapable: false", remote_skill)
+        self.assertIn("nearic_voice_settings", legacy_skill)

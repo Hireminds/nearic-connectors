@@ -15,6 +15,7 @@ func describe(q core.RuntimeRequest, r core.RuntimeResult, connect, resume strin
 	if r["outcome"] == "installation_unavailable" && r["message"] == nil {
 		r["message"] = "Nearic could not access the local installation profile. Sign-in state is unknown. Check profile access on the execution host."
 	}
+	r = applyVoiceGuidance(q, r, connect)
 	// A resumed operation may already have reached the BOX.
 	if q.Action != "ping" || q.RequestID != "" || r["requestId"] != nil {
 		return r

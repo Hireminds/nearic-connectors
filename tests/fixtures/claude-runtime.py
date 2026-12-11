@@ -36,6 +36,9 @@ class Messages(BaseHTTPRequestHandler):
         use_tool = any(t["name"] == tool for t in request.get("tools", [])) and (
             messages and "tool_result" not in json.dumps(messages[-1]))
         part = {"type": "text", "text": "done"}
+        stream_chunks = getattr(self.server, "voice_stream_chunks", None)
+        if not use_tool and stream_chunks:
+            part = {"type": "text", "text": "".join(stream_chunks)}
         if use_tool:
             part = {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": tool,
                     "input": {}}
@@ -59,9 +62,13 @@ class Messages(BaseHTTPRequestHandler):
         event("message_start", message={**result, "content": [], "stop_reason": None})
         blank = {**part, "input": {}} if use_tool else {"type": "text", "text": ""}
         event("content_block_start", index=0, content_block=blank)
-        delta = ({"type": "input_json_delta", "partial_json": json.dumps(part["input"])} if use_tool
-                 else {"type": "text_delta", "text": part["text"]})
-        event("content_block_delta", index=0, delta=delta)
+        if use_tool:
+            event("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": json.dumps(part["input"])})
+        elif stream_chunks:
+            for chunk in stream_chunks:
+                event("content_block_delta", index=0, delta={"type": "text_delta", "text": chunk})
+        else:
+            event("content_block_delta", index=0, delta={"type": "text_delta", "text": part["text"]})
         event("content_block_stop", index=0)
         event("message_delta", delta={"stop_reason": result["stop_reason"], "stop_sequence": None},
               usage=result["usage"])

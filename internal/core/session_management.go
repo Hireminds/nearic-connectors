@@ -21,12 +21,15 @@ type sessionAddress struct {
 }
 type sessionRequest struct {
 	sessionAddress
-	Action       string `json:"action"`
-	RequestID    string `json:"requestId,omitempty"`
-	DeviceID     string `json:"deviceId,omitempty"`
-	Session      string `json:"session,omitempty"`
-	SelectionKey string `json:"selectionKey,omitempty"`
-	Transfer     string `json:"transfer,omitempty"`
+	Action        string `json:"action"`
+	RequestID     string `json:"requestId,omitempty"`
+	DeviceID      string `json:"deviceId,omitempty"`
+	Session       string `json:"session,omitempty"`
+	SelectionKey  string `json:"selectionKey,omitempty"`
+	Transfer      string `json:"transfer,omitempty"`
+	VoiceProgress string `json:"voiceProgress,omitempty"`
+	MidWorkPolicy string `json:"midWorkPolicy,omitempty"`
+	WakeWordID    string `json:"wakeWordId,omitempty"`
 }
 
 type sessionView struct {
@@ -43,9 +46,11 @@ type pendingView struct {
 	Outcome   string `json:"outcome,omitempty"`
 }
 type sessionReply struct {
-	MayHaveStarted bool
+	MayHaveStarted   bool
+	VoiceWakeCapable bool
 	sessionView
 	Outcome, RequestID, Account, Effect, Transfer, PreviousContextKey, FirmwareVersion string
+	Inbound                                                                            string
 	SignedIn                                                                           bool
 	SnapshotVersion                                                                    int
 	RetryAfterMs                                                                       uint64
@@ -54,6 +59,10 @@ type sessionReply struct {
 	Devices                                                                            []ChannelDevice
 	Sessions                                                                           []sessionView
 	Operations                                                                         []pendingView
+	SessionVoice                                                                       *SessionVoiceView
+	DeviceVoice                                                                        *DeviceVoiceView
+	DesiredWakeWord                                                                    *DesiredWakeWordView
+	WakeWords                                                                          []WakeWordCatalogView
 }
 
 func (s *runtimeSession) signed(ctx context.Context, path string, body []byte) (*http.Request, error) {
@@ -142,6 +151,9 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 				return nil, errSessionResponse
 			}
 			addStatus(result, ns)
+			if v.Inbound == "ready" {
+				result["inbound"] = "ready"
+			}
 		} else {
 			list := make([]RuntimeResult, 0, len(v.Sessions))
 			for _, item := range v.Sessions {
@@ -207,6 +219,13 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 		result["channelId"], result["firmwareVersion"], result["uptimeMs"] = v.ChannelID, v.FirmwareVersion, *v.UptimeMs
 	case "cancelled":
 		result["mayHaveStarted"] = v.MayHaveStarted
+	case "voice_settings":
+		if !resuming && q.Action != "voiceSettings" {
+			return nil, errSessionResponse
+		}
+		if _, err := presentVoiceSettings(v, result); err != nil {
+			return nil, err
+		}
 	case "disconnected", "device_unavailable", "device_busy", "no_fresh_response", "expired", "confirmation_expired", "confirmation_cancelled", "already_sent":
 	case "binding_required", "binding_conflict", "connect_required", "channel_required", "access_denied", "context_unverified", "request_not_found", "request_conflict", "invalid_request", "import_required", "authentication_required":
 		return outcome(v.Outcome), nil
@@ -218,7 +237,7 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 			return nil, errSessionResponse
 		}
 		for _, op := range v.Operations {
-			if !channelUUID.MatchString(op.RequestID) || (op.Action != "connect" && op.Action != "disconnect" && op.Action != "ping") {
+			if !channelUUID.MatchString(op.RequestID) || (op.Action != "connect" && op.Action != "disconnect" && op.Action != "ping" && op.Action != "voiceSettings") {
 				return nil, errSessionResponse
 			}
 		}

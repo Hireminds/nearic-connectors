@@ -18,6 +18,8 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 	}
 	q.Action = args[0]
 	switch q.Action {
+	case "voice":
+		q.Action = "voiceSettings"
 	case "connect", "ping", "continue", "cancel":
 	case "status", "sessions", "disconnect", "logout":
 		if len(args) != 1 {
@@ -39,6 +41,12 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 			q.Session = args[1]
 		case args[0] == "--transfer" && q.Action == "connect" && q.Transfer == "":
 			q.Transfer = args[1]
+		case args[0] == "--progress" && q.Action == "voiceSettings" && q.VoiceProgress == "":
+			q.VoiceProgress = args[1]
+		case args[0] == "--policy" && q.Action == "voiceSettings" && q.MidWorkPolicy == "":
+			q.MidWorkPolicy = args[1]
+		case args[0] == "--wake-word" && q.Action == "voiceSettings" && q.WakeWordID == "":
+			q.WakeWordID = args[1]
 		default:
 			return q, invalid
 		}

@@ -22,7 +22,7 @@
 
 ### T001
 
-- [ ] T001 **Подготовить общие интерфейсы потоковых адаптеров и расширить фикстуры `Codex`, `Claude Code` и `OpenClaw`.** Создать `internal/core/voice_runtime.go` и `internal/claude/doc.go`, а также добавить поддержку mid-turn `steer`, `queue`, `interrupt` и потоковых дельт в `tests/fixtures/desktop-app-server.py`, `tests/fixtures/claude-runtime.py` и `tests/fixtures/openclaw-gateway.py`.
+- [x] T001 **Подготовить общие интерфейсы потоковых адаптеров и расширить фикстуры `Codex`, `Claude Code` и `OpenClaw`.** Создать `internal/core/voice_runtime.go` и `internal/claude/doc.go`, а также добавить поддержку mid-turn `steer`, `queue`, `interrupt` и потоковых дельт в `tests/fixtures/desktop-app-server.py`, `tests/fixtures/claude-runtime.py` и `tests/fixtures/openclaw-gateway.py`.
 
 ---
 
@@ -32,7 +32,7 @@
 
 ### T002
 
-- [ ] T002 **Реализовать в общем ядре клиент `WSS` `/connector/v1/voice/bridge` с проверкой отзыва и сохранением адресата хода.** Создать `internal/core/voice_bridge.go` и модульные тесты `internal/core/voice_bridge_test.go` по `contracts/connector-voice-bridge.md` и согласно `data-model.md` для `ConnectorVoiceBridge.adapterKind`, `ConnectorVoiceBridge.connectionState`, `ConnectorVoiceBridge.sessionId`, `ConnectorVoiceBridge.sourceKey`, `ConnectorVoiceBridge.contextKey`, `ConnectorVoiceBridge.voiceWakeCapable`, `ConnectorVoiceBridge.pendingCompletionTtlMs`.
+- [x] T002 **Реализовать в общем ядре клиент `WSS` `/connector/v1/voice/bridge` с проверкой отзыва и сохранением адресата хода.** Создать `internal/core/voice_bridge.go` и модульные тесты `internal/core/voice_bridge_test.go` по `contracts/connector-voice-bridge.md` и согласно `data-model.md` для `ConnectorVoiceBridge.adapterKind`, `ConnectorVoiceBridge.connectionState`, `ConnectorVoiceBridge.sessionId`, `ConnectorVoiceBridge.sourceKey`, `ConnectorVoiceBridge.contextKey`, `ConnectorVoiceBridge.voiceWakeCapable`, `ConnectorVoiceBridge.pendingCompletionTtlMs`.
 
 **Checkpoint**: Общий защищённый транспорт `ConnectorVoiceBridge` готов к подключению трёх клиентов.
 
@@ -46,7 +46,7 @@
 
 ### T003
 
-- [ ] T003 [US1] **Реализовать адресную доставку входящих голосовых реплик в существующий разговор `Codex`, `Claude Code` и `OpenClaw Gateway`.** Создать `internal/codex/voice_adapter.go`, `internal/codex/voice_adapter_test.go`, `internal/claude/voice_adapter.go`, `internal/claude/voice_adapter_test.go`, расширить плагин `distribution/remote/openclaw/index.mjs` (с проверкой `privateSession` и `lifecycleRevision` владельца), добавить команду `nearic voice-bridge` в `cmd/nearic/main.go` и интеграционные тесты в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `InboundVoiceTurn.turnId`, `InboundVoiceTurn.targetSessionId`, `InboundVoiceTurn.transcript`, `InboundVoiceTurn.deliveryStatus`.
+- [x] T003 [US1] **Реализовать адресную доставку входящих голосовых реплик в существующий разговор `Codex`, `Claude Code` и `OpenClaw Gateway`.** Создать `internal/codex/voice_adapter.go`, `internal/codex/voice_adapter_test.go`, `internal/claude/voice_adapter.go`, `internal/claude/voice_adapter_test.go`, расширить плагин `distribution/remote/openclaw/index.mjs` (с проверкой `privateSession` и `lifecycleRevision` владельца), добавить команду `nearic voice-bridge` в `cmd/nearic/main.go` и интеграционные тесты в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `InboundVoiceTurn.turnId`, `InboundVoiceTurn.targetSessionId`, `InboundVoiceTurn.transcript`, `InboundVoiceTurn.deliveryStatus`.
 
 **Checkpoint**: Входящие устные реплики с колонки сразу запускают ход в существующем разговоре всех трёх клиентов.
 
@@ -60,7 +60,7 @@
 
 ### T004
 
-- [ ] T004 [US2] **Реализовать межтиковый подхват `steer` по умолчанию (`queue`, `interrupt`) и передачу контекста слова перебивания (`Barge-in`) на трёх клиентах.** Расширить диспетчер в `internal/core/voice_bridge.go` и адаптеры `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go`, `distribution/remote/openclaw/index.mjs` с проверкой многошаговых задач в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `InboundVoiceTurn.midWorkPolicy`, `InboundVoiceTurn.interruptedSpokenPrefix`, `InboundVoiceTurn.interruptedPlayedMs`.
+- [x] T004 [US2] **Реализовать межтиковый подхват `steer` по умолчанию (`queue`, `interrupt`) и передачу контекста слова перебивания (`Barge-in`) на трёх клиентах.** Расширить диспетчер в `internal/core/voice_bridge.go` и адаптеры `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go`, `distribution/remote/openclaw/index.mjs` с проверкой многошаговых задач в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `InboundVoiceTurn.midWorkPolicy`, `InboundVoiceTurn.interruptedSpokenPrefix`, `InboundVoiceTurn.interruptedPlayedMs`.
 
 **Checkpoint**: Владелец может голосом направлять занятого агента между тиками тулов и перебивать ответы без потери смысла.
 
@@ -74,7 +74,7 @@
 
 ### T005
 
-- [ ] T005 [US3] **Реализовать нативный потоковый съём текстовых дельт и межтиковых статусов (`inter_tick_progress`) без голосовых тулов и без тегов в чате.** Расширить `internal/core/voice_bridge.go`, `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go` и подписку `agent.events` в `distribution/remote/openclaw/index.mjs`, добавить замеры задержки `< 50 мс` и чистоты истории чата в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `OutboundDeltaEvent.sessionId`, `OutboundDeltaEvent.turnId`, `OutboundDeltaEvent.kind`, `OutboundDeltaEvent.seq`, `OutboundDeltaEvent.text`.
+- [x] T005 [US3] **Реализовать нативный потоковый съём текстовых дельт и межтиковых статусов (`inter_tick_progress`) без голосовых тулов и без тегов в чате.** Расширить `internal/core/voice_bridge.go`, `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go` и подписку `agent.events` в `distribution/remote/openclaw/index.mjs`, добавить замеры задержки `< 50 мс` и чистоты истории чата в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `OutboundDeltaEvent.sessionId`, `OutboundDeltaEvent.turnId`, `OutboundDeltaEvent.kind`, `OutboundDeltaEvent.seq`, `OutboundDeltaEvent.text`.
 
 **Checkpoint**: Стриминг ответов и статусов работает с первых слов с нулевыми накладными расходами основной LLM.
 
@@ -88,7 +88,7 @@
 
 ### T006
 
-- [ ] T006 [P] [US4] **Добавить команду `nearic voice`, поддержку MCP `voiceSettings`, честные capabilities поверхностей и обновить все `SKILL.md`.** Создать `internal/core/voice_settings.go`, `internal/core/voice_settings_test.go` и `internal/guidance/voice_guidance.go`, обновить `internal/core/runtime_action.go`, `cmd/nearic/main.go`, `skills/nearic/SKILL.md`, `distribution/remote/skills/nearic/SKILL.md` и проверки пакетов в `tests/cli/test_cli.py` согласно `data-model.md` для `VoiceSessionControl.requestId`, `VoiceSessionControl.voiceProgress`, `VoiceSessionControl.midWorkPolicy`, `VoiceSessionControl.wakeWordId`.
+- [x] T006 [P] [US4] **Добавить команду `nearic voice`, поддержку MCP `voiceSettings`, честные capabilities поверхностей и обновить все `SKILL.md`.** Создать `internal/core/voice_settings.go`, `internal/core/voice_settings_test.go` и `internal/guidance/voice_guidance.go`, обновить `internal/core/runtime_action.go`, `cmd/nearic/main.go`, `skills/nearic/SKILL.md`, `distribution/remote/skills/nearic/SKILL.md` и проверки пакетов в `tests/cli/test_cli.py` согласно `data-model.md` для `VoiceSessionControl.requestId`, `VoiceSessionControl.voiceProgress`, `VoiceSessionControl.midWorkPolicy`, `VoiceSessionControl.wakeWordId`.
 
 **Checkpoint**: Ручка `voice_progress`, политики и скиллы синхронно работают во всех пакетах и CLI.
 

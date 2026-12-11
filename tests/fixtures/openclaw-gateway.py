@@ -40,6 +40,7 @@ class Model(BaseHTTPRequestHandler):
                 action = "dispatch_action"
 
         delta = {"role": "assistant", "content": "done"}
+        stream_chunks = getattr(self.server, "voice_stream_chunks", None)
         if action:
             args = {"id": "nearic__" + requested, "args": {}} if action == "dispatch_action" else {}
             call = {"name": action, "arguments": json.dumps(args)}
@@ -49,7 +50,8 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for part, reason in ((delta, None), ({}, "tool_calls" if action else "stop")):
+        parts = [({"role": "assistant", "content": c}, None) for c in stream_chunks] if (stream_chunks and not action) else [(delta, None)]
+        for part, reason in (*parts, ({}, "tool_calls" if action else "stop")):
             data = {"id": "chatcmpl-fixture", "created": int(time.time()), "object": "chat.completion.chunk",
                     "model": "fixture", "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
             self.wfile.write(("data: " + json.dumps(data) + "\n\n").encode())
