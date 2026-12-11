@@ -260,6 +260,9 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 			return ErrVoiceAuthRevoked
 		}
+		if statusCode == http.StatusNotFound && b.opts.ExitWhenZeroSessions {
+			return ErrVoiceNoBoundSessions
+		}
 		return err
 	}
 	defer ws.Close()

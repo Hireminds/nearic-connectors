@@ -136,9 +136,10 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 	adapterName := "auto"
 	checkOnly := false
 	ensureOnly := false
+	stopOnly := false
 	autoExit := false
 	jsonOut := false
-	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--check] [--json]"
+	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--stop] [--check] [--json]"
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--daemon":
@@ -146,6 +147,8 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 			autoExit = true
 		case "--ensure":
 			ensureOnly = true
+		case "--stop":
+			stopOnly = true
 		case "--check":
 			checkOnly = true
 		case "--json":
@@ -159,6 +162,10 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 		default:
 			return errors.New(usage)
 		}
+	}
+	if stopOnly {
+		core.StopVoiceBridgeDaemon()
+		return nil
 	}
 	origin := os.Getenv("NEARIC_ORIGIN")
 	if origin == "" {
@@ -176,11 +183,14 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 		if core.IsVoiceBridgeDaemonRunning("auto") {
 			return nil
 		}
-		_, _, lerr := rt.LoadVoiceBridgeState(ctx, "auto")
+		_, bindings, lerr := rt.LoadVoiceBridgeState(ctx, "auto")
 		if lerr != nil {
 			if errors.Is(lerr, core.ErrVoiceAuthRequired) || errors.Is(lerr, core.ErrVoiceAuthRevoked) {
 				core.StopVoiceBridgeDaemon()
 			}
+			return nil
+		}
+		if len(bindings) == 0 && len(core.ScanLocalConversations("auto")) == 0 {
 			return nil
 		}
 		return core.StartVoiceBridgeBackground("")

@@ -285,6 +285,12 @@ func StopVoiceBridgeDaemon() {
 	if IsVoiceBridgeDaemonRunning("auto") {
 		if proc, err := os.FindProcess(pid); err == nil {
 			_ = proc.Signal(syscall.SIGTERM)
+			for i := 0; i < 40; i++ {
+				if !IsVoiceBridgeDaemonRunning("auto") {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
 		}
 	}
 	_ = os.Remove(path)

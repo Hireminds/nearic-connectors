@@ -38,7 +38,10 @@ nearic_install() (
             done
             rm -f "$integration"
             for link in "$bin/nearic" "$bin/nearic-runtime"; do
-                if owned "$link"; then rm -f "$link"; fi
+                if owned "$link"; then
+                    "$link" voice-bridge --stop >/dev/null 2>&1 || true
+                    rm -f "$link"
+                fi
             done
             exit 0
             ;;

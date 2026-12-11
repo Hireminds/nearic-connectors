@@ -92,7 +92,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		handleWithBridge := func(c context.Context, req core.RuntimeRequest) core.RuntimeResult {
 			res := runtime.Handle(c, req)
-			syncDaemonForOutcome(res)
+			syncDaemonForOutcome(req, res)
 			return res
 		}
 		return codex.ServeRuntime(ctx, os.Stdin, os.Stdout, version, handleWithBridge)
@@ -119,7 +119,7 @@ func run(ctx context.Context, args []string) error {
 		} else {
 			result = runtime.Handle(ctx, q)
 		}
-		syncDaemonForOutcome(result)
+		syncDaemonForOutcome(q, result)
 		if result["outcome"] == "context_unverified" {
 			result["message"] = "Check the current client conversation. In a terminal, source the Nearic installer or open an initialized interactive Bash or Zsh. For another agent, provide stable NEARIC_CONTEXT_PROFILE and per-conversation NEARIC_CONTEXT_ID on every call."
 		}
@@ -175,10 +175,12 @@ func serviceClient(path string) (*http.Client, error) {
 	return &http.Client{Transport: transport}, nil
 }
 
-func syncDaemonForOutcome(result core.RuntimeResult) {
+func syncDaemonForOutcome(q core.RuntimeRequest, result core.RuntimeResult) {
 	switch result["outcome"] {
 	case "connected":
-		_ = core.StartVoiceBridgeBackground("")
+		if q.Platform == "codex" || q.Platform == "claude" {
+			_ = core.StartVoiceBridgeBackground("")
+		}
 	case "signed_out", "access_revoked":
 		core.StopVoiceBridgeDaemon()
 	}
@@ -221,9 +223,10 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 	adapterName := "auto"
 	checkOnly := false
 	ensureOnly := false
+	stopOnly := false
 	autoExit := false
 	jsonOut := false
-	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--check] [--json]"
+	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--stop] [--check] [--json]"
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--daemon":
@@ -231,6 +234,8 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 			autoExit = true
 		case "--ensure":
 			ensureOnly = true
+		case "--stop":
+			stopOnly = true
 		case "--check":
 			checkOnly = true
 		case "--json":
@@ -244,6 +249,11 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 		default:
 			return fmt.Errorf(usage)
 		}
+	}
+
+	if stopOnly {
+		core.StopVoiceBridgeDaemon()
+		return nil
 	}
 
 	origin := os.Getenv("NEARIC_ORIGIN")
@@ -263,12 +273,14 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 		if core.IsVoiceBridgeDaemonRunning("auto") {
 			return nil
 		}
-		_, _, lerr := runtime.LoadVoiceBridgeState(ctx, "auto")
+		_, bindings, lerr := runtime.LoadVoiceBridgeState(ctx, "auto")
 		if lerr != nil {
 			if errors.Is(lerr, core.ErrVoiceAuthRequired) || errors.Is(lerr, core.ErrVoiceAuthRevoked) {
 				core.StopVoiceBridgeDaemon()
-				return nil
 			}
+			return nil
+		}
+		if len(bindings) == 0 && len(core.ScanLocalConversations("auto")) == 0 {
 			return nil
 		}
 		return core.StartVoiceBridgeBackground("")

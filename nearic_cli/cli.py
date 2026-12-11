@@ -63,6 +63,7 @@ def parser():
     vb.add_argument("--daemon", action="store_true", help="держать постоянный голосовой мост")
     vb.add_argument("--auto-exit", action="store_true", help="завершить демон при отсутствии активных сессий на машине")
     vb.add_argument("--ensure", action="store_true", help="поднять фоновый мост под капотом при наличии сессий")
+    vb.add_argument("--stop", action="store_true", help="остановить фоновый голосовой мост")
     vb.add_argument("--check", action="store_true", help="проверить готовность голосового моста")
     vb.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     return cli
@@ -149,6 +150,8 @@ def connector(args, cli, *, legacy_owner_login=False):
             command.append("--auto-exit")
         if args.ensure:
             command.append("--ensure")
+        if args.stop:
+            command.append("--stop")
         if args.check:
             command.append("--check")
         if args.json:
