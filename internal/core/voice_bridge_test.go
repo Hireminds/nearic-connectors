@@ -178,6 +178,7 @@ func TestVoiceBridgePinsTargetSessionAcrossTransferAndBuffersCompletion(t *testi
 		peers <- p
 	})
 
+	useTestBridgeProfile(t)
 	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
 		Endpoint: url,
 		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
@@ -247,7 +248,7 @@ func TestVoiceBridgePinsTargetSessionAcrossTransferAndBuffersCompletion(t *testi
 		msg := peer1.readJSON(t)
 		switch msg["type"] {
 		case "bridge.turn.ack":
-			if msg["deliveryStatus"] != "injected_steer" {
+			if _, hasReason := msg["reason"]; hasReason || msg["deliveryStatus"] != "injected_steer" {
 				t.Fatalf("expected injected_steer ack, got %v", msg)
 			}
 			seenAck = true
@@ -292,6 +293,20 @@ func TestVoiceBridgePinsTargetSessionAcrossTransferAndBuffersCompletion(t *testi
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not stop on 4403 revocation")
 	}
+	log := readBridgeLog(t, bridge.logPath)
+	for _, event := range []string{"bridge.start", "bridge.ws_connected", "bridge.ws_disconnected", "bridge.ready", "bridge.turn_deliver", "bridge.turn_ack", "bridge.agent_event"} {
+		if !strings.Contains(log, `"event":"`+event+`"`) {
+			t.Errorf("missing event %s", event)
+		}
+	}
+	for _, private := range []string{sessionA, sessionB, turnID, "signed-access-token", "context_key_codex", "source_key_codex", "Добавь", "Я открыл", "Читаю", "Сборка"} {
+		if strings.Contains(log, private) {
+			t.Errorf("unexpected private data in log: %q", private)
+		}
+	}
+	if !strings.Contains(log, `"acceptedCount":1`) || !strings.Contains(log, `"origin":"voice"`) {
+		t.Fatal("missing voice diagnostics")
+	}
 	if bridge.ConnectionState() != BridgeAuthRevoked {
 		t.Fatalf("expected state auth_revoked, got %s", bridge.ConnectionState())
 	}
@@ -302,6 +317,7 @@ func TestCloudOnlySurfacePublishesVoiceWakeCapableFalse(t *testing.T) {
 	peers := make(chan *testWsPeer, 1)
 	url := startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p })
 
+	useTestBridgeProfile(t)
 	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
 		Endpoint: url,
 		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
@@ -391,6 +407,7 @@ func TestBridgeRefreshesOn401ReassemblesFragmentsAndDiscoversOpaqueAccountSessio
 	}
 
 	var refreshedCalled bool
+	useTestBridgeProfile(t)
 	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
 		Endpoint: "ws://" + ln.Addr().String(), // empty path -> must default to /connector/v1/voice/bridge
 		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
@@ -580,6 +597,7 @@ func TestMultiAdapterAutoModeLiveSessionSyncAndZeroSessionSelfShutdown(t *testin
 	}
 
 	zeroCalled := make(chan struct{}, 1)
+	useTestBridgeProfile(t)
 	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
 		Endpoint: "ws://" + ln.Addr().String() + ConnectorVoiceWSPath,
 		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
@@ -701,6 +719,10 @@ func TestMultiAdapterAutoModeLiveSessionSyncAndZeroSessionSelfShutdown(t *testin
 
 	select {
 	case <-zeroCalled:
+		log := readBridgeLog(t, bridge.logPath)
+		if !strings.Contains(log, `"event":"bridge.sessions_sync"`) || !strings.Contains(log, `"sessionCount":0`) {
+			t.Fatal("missing session sync diagnostics")
+		}
 	default:
 		t.Fatal("expected OnZeroSessions hook to run on 0-session self-shutdown")
 	}
@@ -731,5 +753,32 @@ func TestVoiceBridgeAutostartInstallAndUninstall(t *testing.T) {
 		if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
 			t.Fatalf("expected mac LaunchAgent plist removed, got %v", err)
 		}
+	}
+}
+
+func TestVoiceBridgeAutostartEnvironment(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/usr/local/bin:/bin")
+	t.Setenv("NEARIC_CODEX_BIN", `/A & B/"cli"\codex`)
+	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "unix:///tmp/app%20server")
+	plist := renderVoiceLaunchAgent("/test/nearic")
+	for _, want := range []string{"<key>EnvironmentVariables</key>", "<key>PATH</key>\n    <string>/usr/bin:/usr/local/bin:/bin:/opt/homebrew/bin</string>",
+		"<key>NEARIC_CODEX_BIN</key>\n    <string>/A &amp; B/&quot;cli&quot;\\codex</string>",
+		"<key>NEARIC_CODEX_APP_SERVER_URL</key>\n    <string>unix:///tmp/app%20server</string>"} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("missing plist fragment %q", want)
+		}
+	}
+	unit := renderVoiceSystemdUnit("/test/nearic")
+	for _, want := range []string{`Environment="PATH=/usr/bin:/usr/local/bin:/bin"`, `Environment="NEARIC_CODEX_BIN=/A & B/\"cli\"\\codex"`, `Environment="NEARIC_CODEX_APP_SERVER_URL=unix:///tmp/app%%20server"`} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("missing systemd line %q", want)
+		}
+	}
+	t.Setenv("PATH", "")
+	t.Setenv("NEARIC_CODEX_BIN", "")
+	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "")
+	if strings.Contains(renderVoiceLaunchAgent("nearic"), "NEARIC_CODEX_") || strings.Contains(renderVoiceSystemdUnit("nearic"), "NEARIC_CODEX_") ||
+		!strings.Contains(renderVoiceLaunchAgent("nearic"), "/opt/homebrew/bin:/usr/local/bin") {
+		t.Fatal("unexpected empty environment rendering")
 	}
 }

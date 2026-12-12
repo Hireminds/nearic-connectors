@@ -16,7 +16,13 @@
   5. `bridge.agent.event` (`Connector -> Service`) — мгновенная отправка `inter_tick_progress`, `assistant_delta`, `turn_completed` и `turn_failed` с монотонным `seq` для **всех** ходов текущей активной сессии колонки (как голосовых, так и начатых владельцем с клавиатуры в чате, с дедупликацией по ID хода).
   6. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
 
----
+### Диагностика доставки
+
+В отрицательном `bridge.turn.ack` необязательное поле `reason` принимает только коды `binding_missing`, `wake_disabled`, `invalid_turn`, `invalid_conversation_id`, `adapter_missing`, `codex_binary_missing`, `codex_spawn_failed`, `codex_dial_failed`, `codex_initialize_failed`, `codex_thread_resume_failed`, `codex_turn_start_failed`, `codex_steer_failed`, `rpc_timeout` или `transport_closed`. При успехе и неизвестной причине поле отсутствует.
+
+Служба сохраняет `PATH`, `NEARIC_CODEX_BIN` и `NEARIC_CODEX_APP_SERVER_URL` при установке. Адрес сервера имеет приоритет перед запуском процесса. Явно заданный бинарь обязателен. Без него мост проверяет `PATH`, затем Codex.app и стандартные каталоги установки CLI.
+
+В закрытом каталоге профиля рядом с `routes.sqlite3` мост хранит `voice-bridge.jsonl` и одну копию `.1` (до 1 МиБ каждая, права `0600`). Записи содержат только время UTC, тип события, сокращённые идентификаторы сессии и хода, адаптер, статус, код причины, счётчики, длительность, источник, вид события и длину текста. Ошибка записи не прерывает доставку.
 
 ## 2. Привязка к рантаймам четырёх поддерживаемых поверхностей
 

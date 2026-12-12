@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -71,6 +72,7 @@ type bufferedCompletion struct {
 // ConnectorVoiceBridge maintains the persistent duplex WebSocket link to Nearic Service.
 type ConnectorVoiceBridge struct {
 	opts               VoiceBridgeOptions
+	logPath            string
 	ttlMs              int
 	mu                 sync.Mutex
 	state              BridgeConnectionState
@@ -107,6 +109,7 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 	}
 	b := &ConnectorVoiceBridge{
 		opts:               opts,
+		logPath:            voiceBridgeLogPath(),
 		ttlMs:              ttl,
 		state:              BridgeDisconnected,
 		bindings:           make(map[string]BridgeSessionBinding),
@@ -246,6 +249,11 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 	}
 	b.mu.Unlock()
 
+	chars := utf8.RuneCountInString(ev.Text)
+	b.logEvent(bridgeLogEntry{
+		Event: "bridge.agent_event", Origin: "keyboard", SessionID: sid, TurnID: tid,
+		Kind: ev.Kind, CharsLen: &chars,
+	})
 	payloadObj := map[string]any{
 		"type":      "bridge.agent.event",
 		"origin":    "keyboard",
@@ -285,7 +293,9 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 	b.mu.Lock()
 	b.runCtx = ctx
+	count := len(b.bindings)
 	b.mu.Unlock()
+	b.logEvent(bridgeLogEntry{Event: "bridge.start", SessionCount: &count})
 	b.syncPassiveObservation(ctx)
 	defer func() {
 		b.mu.Lock()
@@ -369,6 +379,8 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 		return err
 	}
 	defer ws.Close()
+	b.logEvent(bridgeLogEntry{Event: "bridge.ws_connected"})
+	defer b.logEvent(bridgeLogEntry{Event: "bridge.ws_disconnected"})
 
 	done := make(chan struct{})
 	defer close(done)
@@ -493,6 +505,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		SessionID        string                `json:"sessionId"`
 		Transcript       string                `json:"transcript"`
 		Policy           MidWorkPolicy         `json:"midWorkPolicy"`
+		AcceptedSessions []json.RawMessage     `json:"acceptedSessions"`
 		ActiveSessionIDs *[]string             `json:"activeSessionIds"`
 		AccountSessions  *[]AccountSessionHint `json:"accountSessions"`
 		Interrupt        *struct {
@@ -602,9 +615,16 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		b.mu.Lock()
 		totalLocal := len(b.bindings) + len(b.discoveredBindings)
 		inFlight := len(b.inFlightCount)
+		entry := bridgeLogEntry{Event: "bridge.sessions_sync", SessionCount: &totalLocal}
+		if isReadyFrame {
+			accepted := len(msg.AcceptedSessions)
+			entry.Event = "bridge.ready"
+			entry.AcceptedCount = &accepted
+		}
 		if b.opts.ExitWhenZeroSessions && activeFilter != nil && totalLocal == 0 {
 			if inFlight == 0 && len(b.pending) == 0 {
 				b.mu.Unlock()
+				b.logEvent(entry)
 				return ErrVoiceNoBoundSessions
 			}
 			b.shouldAutoExit = true
@@ -612,6 +632,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			b.shouldAutoExit = false
 		}
 		b.mu.Unlock()
+		b.logEvent(entry)
 
 		if needResendHello {
 			_ = b.sendHello(ws)
@@ -649,6 +670,9 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		// Pin targetSessionId at the start of the turn so mid-turn transfers never leak replies to another chat!
 		pinnedSessionID := strings.ToLower(msg.SessionID)
 		turnID := strings.ToLower(msg.TurnID)
+		started := time.Now()
+		chars := utf8.RuneCountInString(msg.Transcript)
+		b.logEvent(bridgeLogEntry{Event: "bridge.turn_deliver", SessionID: pinnedSessionID, TurnID: turnID, CharsLen: &chars})
 		policy := msg.Policy
 		if policy == "" {
 			policy = PolicySteer
@@ -665,12 +689,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			turn.InterruptedTruncated = msg.Interrupt.WasTruncatedByUser || strings.TrimSpace(msg.Interrupt.SpokenPrefix) != ""
 		}
 		if err := turn.Validate(); err != nil {
-			_ = ws.sendJSON(map[string]any{
-				"type":           "bridge.turn.ack",
-				"turnId":         msg.TurnID,
-				"sessionId":      msg.SessionID,
-				"deliveryStatus": string(DeliveryContextMismatch),
-			})
+			b.ackTurn(ws, turn, DeliveryContextMismatch, "invalid_turn", started)
 			return nil
 		}
 
@@ -682,12 +701,11 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		}
 		b.mu.Unlock()
 		if !ok || !binding.VoiceWakeCapable {
-			_ = ws.sendJSON(map[string]any{
-				"type":           "bridge.turn.ack",
-				"turnId":         turn.TurnID,
-				"sessionId":      pinnedSessionID,
-				"deliveryStatus": string(DeliveryRuntimeOffline),
-			})
+			reason := "binding_missing"
+			if ok {
+				reason = "wake_disabled"
+			}
+			b.ackTurn(ws, turn, DeliveryRuntimeOffline, reason, started)
 			return nil
 		}
 
@@ -697,7 +715,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			ProjectDir:     binding.ProjectDir,
 			Platform:       binding.Platform,
 		}
-		go b.executeTurn(ctx, target, binding, turn)
+		go b.executeTurn(ctx, target, binding, turn, started)
 	}
 	return nil
 }
@@ -707,6 +725,7 @@ func (b *ConnectorVoiceBridge) executeTurn(
 	target BindingTarget,
 	pinnedBinding BridgeSessionBinding,
 	turn InboundVoiceTurn,
+	started time.Time,
 ) {
 	defer func() {
 		var closeWs *wsClientConn
@@ -730,22 +749,66 @@ func (b *ConnectorVoiceBridge) executeTurn(
 		b.emitOutboundEvent(pinnedBinding, turn.TurnID, kind, text)
 	}
 	status, err := b.opts.Adapter.DeliverTurn(ctx, target, turn, emit)
-	if err != nil && status == "" {
-		status = DeliveryRuntimeOffline
-	}
+
 	b.mu.Lock()
 	var ws *wsClientConn
 	if b.state == BridgeReady {
 		ws = b.activeWs
 	}
 	b.mu.Unlock()
+	b.ackTurn(ws, turn, status, adapterFailureReason(status, err), started)
+}
+
+// Adapter errors may contain arbitrary server output. Only these codes can
+// cross the ACK and diagnostic boundaries, even for wrapped errors.
+func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
+	if status == DeliveryContextMismatch {
+		return "invalid_conversation_id"
+	}
+	if errors.Is(err, errAdapterMissing) {
+		return "adapter_missing"
+	}
+	var diagnostic interface{ Reason() string }
+	if errors.As(err, &diagnostic) {
+		reason := diagnostic.Reason()
+		switch reason {
+		case "codex_binary_missing", "codex_spawn_failed", "codex_dial_failed",
+			"codex_initialize_failed", "codex_thread_resume_failed", "codex_turn_start_failed",
+			"codex_steer_failed", "rpc_timeout", "transport_closed":
+			return reason
+		}
+	}
+	return ""
+}
+
+func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, status VoiceDeliveryStatus, reason string, started time.Time) {
+	switch status {
+	case DeliveryStartedIdle, DeliveryInjectedSteer, DeliveryQueued, DeliveryInterruptedAndStarted:
+		reason = ""
+	case DeliveryContextMismatch, DeliveryRuntimeOffline:
+	default:
+		status = DeliveryRuntimeOffline
+	}
+	// Do not reflect arbitrary strings supplied in malformed ID fields.
+	if !channelUUID.MatchString(turn.TurnID) {
+		turn.TurnID = ""
+	}
+	if !channelUUID.MatchString(turn.TargetSessionID) {
+		turn.TargetSessionID = ""
+	}
+	duration := time.Since(started).Milliseconds()
+	b.logEvent(bridgeLogEntry{
+		Event: "bridge.turn_ack", TurnID: turn.TurnID, SessionID: turn.TargetSessionID,
+		DeliveryStatus: status, Reason: reason, DurationMs: &duration,
+	})
 	if ws != nil {
-		_ = ws.sendJSON(map[string]any{
-			"type":           "bridge.turn.ack",
-			"turnId":         turn.TurnID,
-			"sessionId":      target.SessionID,
-			"deliveryStatus": string(status),
-		})
+		_ = ws.sendJSON(struct {
+			Type           string              `json:"type"`
+			TurnID         string              `json:"turnId"`
+			SessionID      string              `json:"sessionId"`
+			DeliveryStatus VoiceDeliveryStatus `json:"deliveryStatus"`
+			Reason         string              `json:"reason,omitempty"`
+		}{"bridge.turn.ack", turn.TurnID, turn.TargetSessionID, status, reason})
 	}
 }
 
@@ -768,6 +831,11 @@ func (b *ConnectorVoiceBridge) emitOutboundEvent(
 	}
 	b.mu.Unlock()
 
+	chars := utf8.RuneCountInString(text)
+	b.logEvent(bridgeLogEntry{
+		Event: "bridge.agent_event", Origin: "voice", SessionID: pinnedBinding.SessionID, TurnID: turnID,
+		Kind: kind, CharsLen: &chars,
+	})
 	payloadObj := map[string]any{
 		"type":      "bridge.agent.event",
 		"sessionId": pinnedBinding.SessionID,

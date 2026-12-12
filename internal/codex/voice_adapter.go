@@ -2,7 +2,6 @@ package codex
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +11,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
@@ -24,42 +25,84 @@ type AppServerTransport interface {
 	io.ReadWriteCloser
 }
 
-type boundedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
+// VoiceDeliveryError exposes a fixed diagnostic code. The underlying error may
+// contain local paths or server messages and must never be sent to the bridge.
+type VoiceDeliveryError struct {
+	reason string
+	cause  error
 }
 
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.buf.Len() < b.max {
-		rem := b.max - b.buf.Len()
-		if len(p) > rem {
-			b.buf.Write(p[:rem])
-		} else {
-			b.buf.Write(p)
+func (e *VoiceDeliveryError) Reason() string { return e.reason }
+func (e *VoiceDeliveryError) Error() string  { return e.reason }
+func (e *VoiceDeliveryError) Unwrap() error  { return e.cause }
+
+func deliveryError(reason string, err error) error {
+	var existing *VoiceDeliveryError
+	if errors.As(err, &existing) {
+		return existing
+	}
+	return &VoiceDeliveryError{reason: reason, cause: err}
+}
+
+func executable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+}
+
+// ResolveCodexBinary honors an explicit override without silently running a
+// different installation. Automatic discovery also works outside a login shell.
+func ResolveCodexBinary(configured string) (string, error) {
+	name := strings.TrimSpace(configured)
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("NEARIC_CODEX_BIN"))
+	}
+	if name != "" {
+		if strings.ContainsRune(name, os.PathSeparator) {
+			if executable(name) {
+				return name, nil
+			}
+		} else if path, err := exec.LookPath(name); err == nil && executable(path) {
+			return path, nil
+		}
+		return "", deliveryError("codex_binary_missing", exec.ErrNotFound)
+	}
+	if path, err := exec.LookPath("codex"); err == nil && executable(path) {
+		return path, nil
+	}
+	const bundle = "Applications/Codex.app/Contents/Resources/codex"
+	paths := []string{"/" + bundle}
+	home, _ := os.UserHomeDir()
+	if filepath.IsAbs(home) {
+		paths = append(paths, filepath.Join(home, bundle))
+	}
+	paths = append(paths, "/opt/homebrew/bin/codex", "/usr/local/bin/codex")
+	if filepath.IsAbs(home) {
+		paths = append(paths, filepath.Join(home, ".local/bin/codex"), filepath.Join(home, ".npm-global/bin/codex"))
+	}
+	for _, path := range paths {
+		if executable(path) {
+			return path, nil
 		}
 	}
-	return len(p), nil
+	return "", deliveryError("codex_binary_missing", exec.ErrNotFound)
 }
 
 type stdioProcTransport struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr *boundedBuffer
+	closeOnce sync.Once
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
 }
 
 func (p *stdioProcTransport) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
 func (p *stdioProcTransport) Write(b []byte) (int, error) { return p.stdin.Write(b) }
 func (p *stdioProcTransport) Close() error {
-	_ = p.stdin.Close()
-	_ = p.stdout.Close()
-	if p.cmd.Process != nil {
+	p.closeOnce.Do(func() {
+		_ = p.stdin.Close()
+		_ = p.stdout.Close()
 		_ = p.cmd.Process.Kill()
-		_, _ = p.cmd.Process.Wait()
-	}
+		_ = p.cmd.Wait()
+	})
 	return nil
 }
 
@@ -69,40 +112,45 @@ func SpawnAppServerTransport(ctx context.Context, codexBinary string, extraArgs 
 	if endpoint := strings.TrimSpace(os.Getenv("NEARIC_CODEX_APP_SERVER_URL")); endpoint != "" {
 		u, err := url.Parse(endpoint)
 		if err != nil {
-			return nil, fmt.Errorf("invalid NEARIC_CODEX_APP_SERVER_URL: %w", err)
+			return nil, deliveryError("codex_dial_failed", err)
 		}
 		var d net.Dialer
+		var conn net.Conn
 		switch strings.ToLower(u.Scheme) {
 		case "unix":
-			return d.DialContext(ctx, "unix", u.Path)
+			conn, err = d.DialContext(ctx, "unix", u.Path)
 		case "tcp":
-			return d.DialContext(ctx, "tcp", u.Host)
+			conn, err = d.DialContext(ctx, "tcp", u.Host)
 		default:
-			return nil, fmt.Errorf("unsupported NEARIC_CODEX_APP_SERVER_URL scheme %q (expected unix:// or tcp://)", u.Scheme)
+			err = errors.New("unsupported Codex App Server URL scheme")
 		}
+		if err != nil {
+			return nil, deliveryError("codex_dial_failed", err)
+		}
+		return conn, nil
 	}
-	if strings.TrimSpace(codexBinary) == "" {
-		codexBinary = "codex"
-	}
-	args := append([]string{"app-server", "--stdio"}, extraArgs...)
-	cmd := exec.CommandContext(ctx, codexBinary, args...)
-	stderr := &boundedBuffer{max: 16 * 1024}
-	cmd.Stderr = stderr
-	stdin, err := cmd.StdinPipe()
+	binary, err := ResolveCodexBinary(codexBinary)
 	if err != nil {
 		return nil, err
+	}
+	args := append([]string{"app-server", "--stdio"}, extraArgs...)
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = append(os.Environ(), "PATH="+core.VoiceBridgePath())
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, deliveryError("codex_spawn_failed", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return nil, err
+		return nil, deliveryError("codex_spawn_failed", err)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return nil, err
+		return nil, deliveryError("codex_spawn_failed", err)
 	}
-	return &stdioProcTransport{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderr}, nil
+	return &stdioProcTransport{cmd: cmd, stdin: stdin, stdout: stdout}, nil
 }
 
 type activeCodexTurn struct {
@@ -129,6 +177,7 @@ type VoiceAdapter struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
+	connectMu     sync.Mutex
 	mu            sync.Mutex
 	transport     AppServerTransport
 	writeMu       sync.Mutex
@@ -201,10 +250,14 @@ func normalizeThreadID(v string) (string, bool) {
 }
 
 func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
+	// Prewarm and delivery can race. Do not publish a half-initialized
+	// connection to a second caller.
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return errors.New("codex voice adapter closed")
+		return deliveryError("transport_closed", net.ErrClosed)
 	}
 	if a.transport != nil {
 		a.mu.Unlock()
@@ -215,37 +268,35 @@ func (a *VoiceAdapter) ensureConnected(ctx context.Context) error {
 
 	tr, err := a.dial(baseCtx)
 	if err != nil {
-		return err
+		return deliveryError("codex_dial_failed", err)
 	}
 
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		_ = tr.Close()
-		return errors.New("codex voice adapter closed")
-	}
-	if a.transport != nil {
-		a.mu.Unlock()
-		_ = tr.Close()
-		return nil
+		return deliveryError("transport_closed", net.ErrClosed)
 	}
 	a.transport = tr
 	a.mu.Unlock()
 
 	go a.readLoop(tr)
 
-	if _, err := a.rpcCall(ctx, "initialize", map[string]any{
+	_, err = a.rpcCall(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": "nearic_voice_bridge", "version": "1.0.0"},
-	}); err != nil {
+	})
+	if err == nil {
+		err = a.writeJSON(map[string]any{"method": "initialized"})
+	}
+	if err != nil {
 		a.mu.Lock()
 		if a.transport == tr {
 			a.transport = nil
 		}
 		a.mu.Unlock()
 		_ = tr.Close()
-		return err
+		return deliveryError("codex_initialize_failed", err)
 	}
-	_ = a.writeJSON(map[string]any{"method": "initialized"})
 	return nil
 }
 
@@ -267,7 +318,7 @@ func (a *VoiceAdapter) ensureThreadResumed(ctx context.Context, rawThreadID stri
 		"threadId":     normID,
 		"excludeTurns": true,
 	}); err != nil {
-		return err
+		return deliveryError("codex_thread_resume_failed", err)
 	}
 	a.mu.Lock()
 	a.resumedThread[normID] = true
@@ -336,15 +387,17 @@ func (a *VoiceAdapter) DeliverTurn(
 		a.mu.Unlock()
 
 		if prevAppTurnID != "" {
-			_, _ = a.rpcCall(ctx, "turn/interrupt", map[string]any{
+			if _, err := a.rpcCall(ctx, "turn/interrupt", map[string]any{
 				"threadId": convID,
 				"turnId":   prevAppTurnID,
-			})
+			}); err != nil {
+				return core.DeliveryRuntimeOffline, err
+			}
 		}
 		select {
 		case <-prevDone:
 		case <-ctx.Done():
-			return core.DeliveryRuntimeOffline, ctx.Err()
+			return core.DeliveryRuntimeOffline, rpcContextError(ctx)
 		}
 
 		a.mu.Lock()
@@ -370,11 +423,11 @@ func (a *VoiceAdapter) DeliverTurn(
 		stopWake()
 		if ctx.Err() != nil {
 			a.mu.Unlock()
-			return core.DeliveryRuntimeOffline, ctx.Err()
+			return core.DeliveryRuntimeOffline, rpcContextError(ctx)
 		}
 		if a.closed {
 			a.mu.Unlock()
-			return core.DeliveryRuntimeOffline, errors.New("codex voice adapter closed")
+			return core.DeliveryRuntimeOffline, deliveryError("transport_closed", net.ErrClosed)
 		}
 		if a.activeByConv[convID] != running {
 			// Active turn completed right at the boundary; start clean turn immediately.
@@ -415,7 +468,7 @@ func (a *VoiceAdapter) DeliverTurn(
 				running.fullText.Reset()
 				running.fullText.WriteString(prevText)
 				a.mu.Unlock()
-				return core.DeliveryRuntimeOffline, err
+				return core.DeliveryRuntimeOffline, deliveryError("codex_steer_failed", err)
 			}
 			if a.activeByConv[convID] == nil && !a.closed {
 				state := a.newTurnState(turn.TurnID, emit)
@@ -428,7 +481,7 @@ func (a *VoiceAdapter) DeliverTurn(
 				return core.DeliveryInjectedSteer, nil
 			}
 			a.mu.Unlock()
-			return core.DeliveryRuntimeOffline, err
+			return core.DeliveryRuntimeOffline, deliveryError("codex_steer_failed", err)
 		}
 		return core.DeliveryInjectedSteer, nil
 	}
@@ -518,7 +571,7 @@ func (a *VoiceAdapter) startAppTurn(ctx context.Context, convID string, st *acti
 		}},
 	})
 	if err != nil {
-		return err
+		return deliveryError("codex_turn_start_failed", err)
 	}
 	var resp struct {
 		Turn struct {
@@ -536,7 +589,7 @@ func (a *VoiceAdapter) writeJSON(v any) error {
 	tr := a.transport
 	a.mu.Unlock()
 	if tr == nil {
-		return errors.New("codex transport disconnected")
+		return deliveryError("transport_closed", net.ErrClosed)
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -545,11 +598,22 @@ func (a *VoiceAdapter) writeJSON(v any) error {
 	data = append(data, '\n')
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	_, err = tr.Write(data)
-	return err
+	if _, err = tr.Write(data); err != nil {
+		return deliveryError("transport_closed", err)
+	}
+	return nil
+}
+
+func rpcContextError(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return deliveryError("rpc_timeout", ctx.Err())
+	}
+	return deliveryError("transport_closed", ctx.Err())
 }
 
 func (a *VoiceAdapter) rpcCall(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	id := a.nextRPCID.Add(1)
 	ch := make(chan rpcWireReply, 1)
 	a.mu.Lock()
@@ -572,13 +636,18 @@ func (a *VoiceAdapter) rpcCall(ctx context.Context, method string, params any) (
 		a.mu.Lock()
 		delete(a.pendingRPC, id)
 		a.mu.Unlock()
-		return nil, ctx.Err()
+		return nil, rpcContextError(ctx)
 	case rep := <-ch:
 		return rep.Result, rep.Err
 	}
 }
 
 func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
+	// EOF can arrive before the adapter is closed. Reap the child even if
+	// the transport is already detached when Close runs.
+	if proc, ok := tr.(*stdioProcTransport); ok {
+		defer proc.Close()
+	}
 	scanner := bufio.NewScanner(tr)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -639,13 +708,15 @@ func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
 
 	var failedSinks []core.VoiceTurnEventSink
 	a.mu.Lock()
-	if a.transport == tr {
-		a.transport = nil
+	if a.transport != nil && a.transport != tr {
+		a.mu.Unlock()
+		return
 	}
+	a.transport = nil
 	clear(a.resumedThread)
 	for id, ch := range a.pendingRPC {
 		delete(a.pendingRPC, id)
-		ch <- rpcWireReply{Err: io.ErrUnexpectedEOF}
+		ch <- rpcWireReply{Err: deliveryError("transport_closed", io.ErrUnexpectedEOF)}
 	}
 	for convID, st := range a.activeByConv {
 		delete(a.activeByConv, convID)

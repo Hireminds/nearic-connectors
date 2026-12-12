@@ -353,3 +353,165 @@ func TestCodexVoiceAdapterObservesKeyboardTurnsWithoutReplayingHistory(t *testin
 		t.Fatalf("unexpected completed event: %+v", got[2])
 	}
 }
+
+func requireDeliveryReason(t *testing.T, err error, reason string) {
+	t.Helper()
+	var diagnostic *VoiceDeliveryError
+	if !errors.As(err, &diagnostic) || diagnostic.Reason() != reason || err.Error() != reason {
+		t.Fatalf("expected safe diagnostic %q, got %v", reason, err)
+	}
+}
+
+func TestResolveCodexBinary(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	t.Setenv("NEARIC_CODEX_BIN", "")
+	install := func(relative string, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(home, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	check := func(override, want string) {
+		t.Helper()
+		if got, err := ResolveCodexBinary(override); got != want || err != nil {
+			t.Fatalf("ResolveCodexBinary(%q) = %q, %v, want %q", override, got, err, want)
+		}
+	}
+	npm := install(".npm-global/bin/codex", 0700)
+	local := install(".local/bin/codex", 0600)
+	// A real system installation takes precedence over the test home.
+	const systemApp = "/Applications/Codex.app/Contents/Resources/codex"
+	if !executable(systemApp) && !executable("/opt/homebrew/bin/codex") && !executable("/usr/local/bin/codex") {
+		check("", npm)
+		if err := os.Chmod(local, 0700); err != nil {
+			t.Fatal(err)
+		}
+		check("", local)
+	}
+	bundle := install("Applications/Codex.app/Contents/Resources/codex", 0700)
+	if executable(systemApp) {
+		check("", systemApp)
+	} else {
+		check("", bundle)
+	}
+	cli := install("bin/codex", 0700)
+	check("", cli)
+	other := install("bin/other-codex", 0700)
+	t.Setenv("NEARIC_CODEX_BIN", "other-codex")
+	check("", other)
+	check("codex", cli)
+	check(npm, npm)
+	for _, invalid := range []string{bin, install("not-executable", 0600), "missing-codex"} {
+		_, err := ResolveCodexBinary(invalid)
+		requireDeliveryReason(t, err, "codex_binary_missing")
+	}
+}
+
+func TestSpawnAppServerTransportPathAndFailures(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "")
+	bin := filepath.Join(t.TempDir(), "codex")
+	t.Setenv("NEARIC_CODEX_BIN", bin)
+	spawn := func(ctx context.Context) (AppServerTransport, error) { return SpawnAppServerTransport(ctx, "") }
+	adapter := NewVoiceAdapter(spawn)
+	defer adapter.Close()
+	target := core.BindingTarget{ConversationID: "11111111-2222-3333-4444-555555555555"}
+	ctx := context.Background()
+	requireDeliveryReason(t, adapter.Prewarm(ctx, target), "codex_binary_missing")
+	if err := os.WriteFile(bin, []byte("#!/missing/interpreter\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	requireDeliveryReason(t, adapter.Prewarm(ctx, target), "codex_spawn_failed")
+	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "invalid://private-endpoint")
+	requireDeliveryReason(t, adapter.Prewarm(ctx, target), "codex_dial_failed")
+	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$* $PATH\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := spawn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	got, err := io.ReadAll(tr)
+	if err != nil || string(got) != "app-server --stdio /usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin\n" {
+		t.Fatalf("unexpected child environment: %q, %v", got, err)
+	}
+}
+
+func TestVoiceAdapterRPCFailureReasons(t *testing.T) {
+	for _, tc := range []struct{ method, reason string }{
+		{"initialize", "codex_initialize_failed"},
+		{"thread/resume", "codex_thread_resume_failed"},
+		{"turn/start", "codex_turn_start_failed"},
+		{"turn/steer", "codex_steer_failed"},
+		{"timeout", "rpc_timeout"},
+		{"close", "transport_closed"},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			go func() {
+				scanner := bufio.NewScanner(server)
+				for scanner.Scan() {
+					var req struct {
+						ID     int
+						Method string
+					}
+					if json.Unmarshal(scanner.Bytes(), &req) != nil || req.ID == 0 {
+						continue
+					}
+					switch tc.method {
+					case "close":
+						server.Close()
+						return
+					case "timeout":
+						return
+					}
+					reply := map[string]any{"id": req.ID}
+					if req.Method == tc.method {
+						reply["error"] = map[string]any{"code": -1, "message": "private RPC text"}
+					} else {
+						reply["result"] = map[string]any{"turn": map[string]string{"id": "app-turn"}}
+					}
+					if json.NewEncoder(server).Encode(reply) != nil {
+						return
+					}
+				}
+			}()
+			adapter := NewVoiceAdapter(func(context.Context) (AppServerTransport, error) { return client, nil })
+			defer adapter.Close()
+			timeout := 3 * time.Second
+			if tc.method == "timeout" {
+				timeout = 50 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			target := core.BindingTarget{ConversationID: "11111111-2222-3333-4444-555555555555"}
+			deliver := func() (core.VoiceDeliveryStatus, error) {
+				return adapter.DeliverTurn(ctx, target, core.InboundVoiceTurn{Transcript: "private input"}, func(core.OutboundEventKind, string) {})
+			}
+			if tc.method == "turn/steer" {
+				if status, err := deliver(); status != core.DeliveryStartedIdle || err != nil {
+					t.Fatalf("start: %v, %v", status, err)
+				}
+			}
+			status, err := deliver()
+			if status != core.DeliveryRuntimeOffline {
+				t.Fatalf("unexpected status %q", status)
+			}
+			requireDeliveryReason(t, err, tc.reason)
+			if tc.method == "timeout" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("lost deadline cause")
+			}
+		})
+	}
+}

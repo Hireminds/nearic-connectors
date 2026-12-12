@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -128,34 +129,39 @@ func linuxSystemdUserUnitPath() string {
 	return filepath.Join(home, ".config", "systemd", "user", linuxSystemdUnit)
 }
 
-// InstallVoiceBridgeAutostart registers user-level OS autostart so the daemon recovers across sleep/reboot
-// while >= 1 bound sessions exist on this machine. On clean 0-session exit (status 0), the OS does not respawn it.
-func InstallVoiceBridgeAutostart(exePath string) {
-	if os.Getenv("NEARIC_NO_OS_AUTOSTART") == "1" || exePath == "" {
-		return
+// VoiceBridgePath preserves installer precedence and supplies common CLI locations
+// for LaunchAgents and app-server children started with a minimal environment.
+func VoiceBridgePath() string {
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = "/usr/bin:/bin:/usr/sbin:/sbin"
 	}
-	switch runtime.GOOS {
-	case "darwin":
-		plistPath := macLaunchAgentPath()
-		if plistPath == "" {
-			return
+	dirs := filepath.SplitList(path)
+	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
+		if !slices.Contains(dirs, dir) {
+			path += ":" + dir
 		}
-		_ = os.MkdirAll(filepath.Dir(plistPath), 0700)
-		var envBlock strings.Builder
-		envVars := map[string]string{}
-		for _, k := range []string{"PATH", "NEARIC_ORIGIN", "NEARIC_INSTALL", "NEARIC_CA_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
-			if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-				envVars[k] = v
-			}
+	}
+	return path
+}
+
+var bridgeEnvKeys = []string{"PATH", "NEARIC_CODEX_BIN", "NEARIC_CODEX_APP_SERVER_URL",
+	"NEARIC_ORIGIN", "NEARIC_INSTALL", "NEARIC_CA_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"}
+
+func renderVoiceLaunchAgent(exePath string) string {
+	var envBlock strings.Builder
+	envBlock.WriteString("  <key>EnvironmentVariables</key>\n  <dict>\n")
+	for _, key := range bridgeEnvKeys {
+		value := os.Getenv(key)
+		if key == "PATH" {
+			value = VoiceBridgePath()
 		}
-		if len(envVars) > 0 {
-			envBlock.WriteString("  <key>EnvironmentVariables</key>\n  <dict>\n")
-			for k, v := range envVars {
-				fmt.Fprintf(&envBlock, "    <key>%s</key>\n    <string>%s</string>\n", xmlEscape(k), xmlEscape(v))
-			}
-			envBlock.WriteString("  </dict>\n")
+		if strings.TrimSpace(value) != "" {
+			fmt.Fprintf(&envBlock, "    <key>%s</key>\n    <string>%s</string>\n", key, xmlEscape(value))
 		}
-		content := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	}
+	envBlock.WriteString("  </dict>\n")
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -178,21 +184,18 @@ func InstallVoiceBridgeAutostart(exePath string) {
 %s</dict>
 </plist>
 `, xmlEscape(macLaunchAgentLabel), xmlEscape(exePath), envBlock.String())
-		_ = os.WriteFile(plistPath, []byte(content), 0600)
+}
 
-	case "linux":
-		unitPath := linuxSystemdUserUnitPath()
-		if unitPath == "" {
-			return
+func renderVoiceSystemdUnit(exePath string) string {
+	// Environment= parses C escapes and expands systemd % specifiers.
+	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%", "\r", `\r`, "\n", `\n`)
+	var envLines strings.Builder
+	for _, key := range bridgeEnvKeys {
+		if value := os.Getenv(key); strings.TrimSpace(value) != "" {
+			fmt.Fprintf(&envLines, "Environment=\"%s=%s\"\n", key, escape.Replace(value))
 		}
-		_ = os.MkdirAll(filepath.Dir(unitPath), 0700)
-		var envLines strings.Builder
-		for _, k := range []string{"NEARIC_ORIGIN", "NEARIC_INSTALL", "NEARIC_CA_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
-			if v := strings.TrimSpace(os.Getenv(k)); v != "" && !strings.ContainsAny(v, "\r\n\"") {
-				fmt.Fprintf(&envLines, "Environment=\"%s=%s\"\n", k, v)
-			}
-		}
-		unit := fmt.Sprintf(`[Unit]
+	}
+	return fmt.Sprintf(`[Unit]
 Description=Nearic Live Agent Bridge
 After=network-online.target
 
@@ -204,8 +207,31 @@ RestartSec=3
 %s
 [Install]
 WantedBy=default.target
-`, exePath, envLines.String())
-		_ = os.WriteFile(unitPath, []byte(unit), 0600)
+`, escape.Replace(exePath), envLines.String())
+}
+
+// InstallVoiceBridgeAutostart registers user-level OS autostart so the daemon recovers across sleep/reboot
+// while >= 1 bound sessions exist on this machine. On clean 0-session exit (status 0), the OS does not respawn it.
+func InstallVoiceBridgeAutostart(exePath string) {
+	if os.Getenv("NEARIC_NO_OS_AUTOSTART") == "1" || exePath == "" {
+		return
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		plistPath := macLaunchAgentPath()
+		if plistPath == "" {
+			return
+		}
+		_ = os.MkdirAll(filepath.Dir(plistPath), 0700)
+		_ = os.WriteFile(plistPath, []byte(renderVoiceLaunchAgent(exePath)), 0600)
+
+	case "linux":
+		unitPath := linuxSystemdUserUnitPath()
+		if unitPath == "" {
+			return
+		}
+		_ = os.MkdirAll(filepath.Dir(unitPath), 0700)
+		_ = os.WriteFile(unitPath, []byte(renderVoiceSystemdUnit(exePath)), 0600)
 		if os.Getenv("XDG_RUNTIME_DIR") != "" {
 			cctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			defer cancel()

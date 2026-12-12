@@ -333,6 +333,8 @@ func (m *MultiVoiceAdapter) Prewarm(ctx context.Context, session BindingTarget) 
 	return a.Prewarm(ctx, session)
 }
 
+var errAdapterMissing = errors.New("no matching local runtime adapter for session")
+
 func (m *MultiVoiceAdapter) DeliverTurn(
 	ctx context.Context,
 	session BindingTarget,
@@ -341,7 +343,7 @@ func (m *MultiVoiceAdapter) DeliverTurn(
 ) (VoiceDeliveryStatus, error) {
 	a := m.resolveAdapter(session)
 	if a == nil {
-		return DeliveryRuntimeOffline, errors.New("no matching local runtime adapter for session")
+		return DeliveryRuntimeOffline, errAdapterMissing
 	}
 	return a.DeliverTurn(ctx, session, turn, emit)
 }
