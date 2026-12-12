@@ -35,10 +35,14 @@ class FixtureModel(ThreadingHTTPServer):
         self.sequence = 0
         self.tool_call = None
         self.tool_steps = []
+        self.voice_commentary = None
+        self.voice_deltas = []
 
-    def arm(self, tool_steps):
+    def arm(self, tool_steps, *, commentary=None, deltas=()):
         self.tool_call = None
         self.tool_steps = list(tool_steps)
+        self.voice_commentary = commentary
+        self.voice_deltas = list(deltas)
 
 
 class ModelHandler(BaseHTTPRequestHandler):
@@ -89,10 +93,14 @@ class ModelHandler(BaseHTTPRequestHandler):
                 item["namespace"] = namespace
         else:
             part = {"type": "output_text", "text": "Synthetic nearic conversation", "annotations": []}
+            if self.server.voice_deltas:
+                part["text"] = "".join(self.server.voice_deltas)
             item = {"id": "msg_fixture_" + ident, "type": "message", "role": "assistant",
                     "status": "completed", "content": [part]}
+            chunks = self.server.voice_deltas or [part["text"]]
             extra = [("response.output_text.delta", {"item_id": item["id"], "output_index": 0,
-                                                    "content_index": 0, "delta": part["text"]})]
+                                                    "content_index": 0, "delta": chunk}) for chunk in chunks]
+            self.server.voice_deltas = []
         response = {"id": response_id, "model": MODEL, "output": [], "status": "in_progress"}
         done = {**response, "status": "completed", "output": [item],
                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
@@ -220,6 +228,16 @@ class AppServer:
         self.approval_thread = None
         assert self.tool_approvals == previous_approvals + len(tool_steps)
         return calls
+
+    def steer_turn(self, thread, expected_turn_id, text):
+        return self.rpc("turn/steer", {
+            "threadId": thread,
+            "expectedTurnId": expected_turn_id,
+            "input": [{"type": "text", "text": text}],
+        })
+
+    def interrupt_turn(self, thread, turn_id):
+        return self.rpc("turn/interrupt", {"threadId": thread, "turnId": turn_id})
 
     def close(self):
         self.process.stdin.close()

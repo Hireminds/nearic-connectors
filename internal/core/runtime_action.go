@@ -13,6 +13,7 @@ import (
 // recovery. Once the service has answered it owns any continuation.
 type attempt struct {
 	ID, Route, Action, Name, Transfer, Device, Grant string
+	VoiceProgress, MidWorkPolicy, WakeWordID         string
 	Sent, Cancelling                                 bool
 	Ended                                            string
 }
@@ -100,7 +101,8 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			ended = a.Ended
 			continue
 		}
-		if fresh && (a.Action != q.Action || a.Name != q.Session || a.Transfer != q.Transfer || a.Device != q.DeviceID) {
+		if fresh && (a.Action != q.Action || a.Name != q.Session || a.Transfer != q.Transfer || a.Device != q.DeviceID ||
+			a.VoiceProgress != q.VoiceProgress || a.MidWorkPolicy != q.MidWorkPolicy || a.WakeWordID != q.WakeWordID) {
 			continue
 		}
 		candidates = append(candidates, a)
@@ -121,7 +123,8 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			return outcome("access_revoked"), nil
 		}
 		differentAction := q.Action != "continue" && q.Action != "cancel" &&
-			(q.Action != a.Action || q.Session != a.Name || q.Transfer != a.Transfer)
+			(q.Action != a.Action || q.Session != a.Name || q.Transfer != a.Transfer ||
+				q.VoiceProgress != a.VoiceProgress || q.MidWorkPolicy != a.MidWorkPolicy || q.WakeWordID != a.WakeWordID)
 		if differentAction || (q.DeviceID != "" && a.Device != "" && q.DeviceID != a.Device) {
 			return outcome("request_conflict"), nil
 		}
@@ -156,7 +159,10 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 		if q.Action != "connect" && s.p.Token.Scope == oldScope {
 			return upgradeNotice(), nil
 		}
-		return s.start(ctx, ns, attempt{ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID, Name: q.Session, Transfer: q.Transfer})
+		return s.start(ctx, ns, attempt{
+			ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID, Name: q.Session, Transfer: q.Transfer,
+			VoiceProgress: q.VoiceProgress, MidWorkPolicy: q.MidWorkPolicy, WakeWordID: q.WakeWordID,
+		})
 	}
 	if s.p.Token.GrantID == "" {
 		if ended != "" {
@@ -233,7 +239,10 @@ func upgradeNotice() RuntimeResult {
 }
 
 func (s *runtimeSession) start(ctx context.Context, ns string, a attempt) (RuntimeResult, error) {
-	q := sessionRequest{Action: a.Action, RequestID: a.ID, DeviceID: a.Device, Transfer: a.Transfer}
+	q := sessionRequest{
+		Action: a.Action, RequestID: a.ID, DeviceID: a.Device, Transfer: a.Transfer,
+		VoiceProgress: a.VoiceProgress, MidWorkPolicy: a.MidWorkPolicy, WakeWordID: a.WakeWordID,
+	}
 	return s.send(ctx, ns, a.Route, q, &a)
 }
 

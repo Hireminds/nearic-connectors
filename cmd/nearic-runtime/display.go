@@ -18,6 +18,10 @@ const help = `Nearic CLI
   nearic continue                 Продолжить запрос
   nearic cancel                   Отменить запрос
   nearic disconnect               Отключить текущий разговор
+  nearic voice                    Настроить озвучивание шагов, политику вброса и имя активации
+  nearic voice wait               Ждать входящую голосовую реплику с BOX (для произвольных сред)
+  nearic voice reply --turn ID    Отправить ответ обратно на BOX
+  nearic voice-bridge             Запустить фоновый голосовой мост для открытых разговоров
   nearic login                    Войти без подключения BOX
   nearic logout                   Выйти во всех разговорах профиля
 
@@ -46,6 +50,8 @@ func display(r core.RuntimeResult) error {
 			Session, DeviceName string
 			Active              bool
 		}
+		DesiredWakeWord struct{ WordID, DisplayName string }
+		SessionVoice    struct{ VoiceProgress, MidWorkPolicy string }
 	}
 	data, err := json.Marshal(r)
 	if err != nil {
@@ -94,6 +100,18 @@ func display(r core.RuntimeResult) error {
 		fmt.Println("Выполнен выход из профиля владельца.")
 	case "disconnected":
 		fmt.Println("Разговор отключён.")
+	case "voice_settings":
+		if view.DesiredWakeWord.WordID != "" {
+			fmt.Printf("Голосовые настройки: слово активации %q (%s)", view.DesiredWakeWord.DisplayName, view.DesiredWakeWord.WordID)
+			if view.SessionVoice.VoiceProgress != "" {
+				fmt.Printf(", прогресс шагов %q, вброс реплик %q", view.SessionVoice.VoiceProgress, view.SessionVoice.MidWorkPolicy)
+			}
+			fmt.Println(".")
+		} else if view.SessionVoice.VoiceProgress != "" {
+			fmt.Printf("Голосовые настройки: прогресс шагов %q, вброс реплик %q.\n", view.SessionVoice.VoiceProgress, view.SessionVoice.MidWorkPolicy)
+		} else {
+			fmt.Println("Голосовые настройки обновлены.")
+		}
 	case "cancelled", "transfer_declined":
 		if view.MayHaveStarted {
 			fmt.Println("Ожидание прекращено. BOX уже могла получить команду.")

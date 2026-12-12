@@ -20,15 +20,18 @@ import (
 )
 
 type RuntimeRequest struct {
-	ShellPID     int    `json:"-"`
-	Session      string `json:"session,omitempty"`
-	Transfer     string `json:"transfer,omitempty"`
-	Platform     string `json:"platform"`
-	Profile      string `json:"profile"`
-	Conversation string `json:"conversation"`
-	Action       string `json:"action"`
-	DeviceID     string `json:"deviceId,omitempty"`
-	RequestID    string `json:"requestId,omitempty"`
+	ShellPID      int    `json:"-"`
+	Session       string `json:"session,omitempty"`
+	Transfer      string `json:"transfer,omitempty"`
+	Platform      string `json:"platform"`
+	Profile       string `json:"profile"`
+	Conversation  string `json:"conversation"`
+	Action        string `json:"action"`
+	DeviceID      string `json:"deviceId,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
+	VoiceProgress string `json:"voiceProgress,omitempty"`
+	MidWorkPolicy string `json:"midWorkPolicy,omitempty"`
+	WakeWordID    string `json:"wakeWordId,omitempty"`
 }
 
 type RuntimeResult map[string]any
@@ -167,12 +170,19 @@ func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 	if !validName(q.Session) || q.Session != "" && q.Action != "connect" || q.Transfer != "" && (q.Session == "" || len(q.Transfer) > 128) {
 		return outcome("invalid_request")
 	}
+	if (q.Action != "voiceSettings") && (q.VoiceProgress != "" || q.MidWorkPolicy != "" || q.WakeWordID != "") {
+		return outcome("invalid_request")
+	}
 	switch q.Action {
 	case "status", "sessions", "disconnect", "logout":
 		if q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
 		}
 	case "connect", "ping", "continue", "cancel":
+	case "voiceSettings":
+		if !validateVoiceSettingsRequest(q) {
+			return outcome("invalid_request")
+		}
 	default:
 		return outcome("invalid_request")
 	}

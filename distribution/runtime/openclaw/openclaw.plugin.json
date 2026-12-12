@@ -10,6 +10,6 @@
   },
   "contracts": {
     "tools": ["nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
-              "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_logout"]
+              "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_voice_settings", "nearic_logout"]
   }
 }

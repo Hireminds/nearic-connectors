@@ -12,6 +12,7 @@ const actions = {
   nearic_session_status: ["status", "Show sign-in, active session, BOX and recovery without pinging. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", []],
   nearic_sessions: ["sessions", "List available Nearic sessions and mark the active one. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", []],
   nearic_disconnect: ["disconnect", "Disconnect this chat only when requested. Keep profile access.", []],
+  nearic_voice_settings: ["voiceSettings", "Read or update voice progress mode (off, auto, all), mid-work policy (steer, queue, interrupt), or BOX wake word (nearic, claw, claude, codex, tamagent).", ["deviceId", "voiceProgress", "midWorkPolicy", "wakeWordId"]],
   nearic_logout: ["logout", "Sign out the entire installation profile, affecting all conversations. Use only at the owner's explicit request.", []],
 };
 

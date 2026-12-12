@@ -21,6 +21,7 @@ const (
 	listSessions      = "nearic_sessions"
 	disconnect        = "nearic_disconnect"
 	logout            = "nearic_logout"
+	voiceSettingsTool = "nearic_voice_settings"
 )
 
 // RuntimeProfile namespaces conversations by the same Codex home across
@@ -58,6 +59,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		{listSessions, "sessions", "List available Nearic sessions and mark the active one. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", nil},
 		{disconnect, "disconnect", "Disconnect this chat only when requested. Keep profile access.", nil},
 		{logout, "logout", "Sign out the whole installation profile, affecting all conversations. Use only at the user's explicit request.", nil},
+		{voiceSettingsTool, "voiceSettings", "Read or change voice channel settings for this session and BOX (voiceProgress: off/auto/all, midWorkPolicy: steer/queue/interrupt, wakeWordId: nearic/claw/claude/codex/tamagent). Call ONLY when requested to inspect or change voice settings.", []string{"deviceId", "voiceProgress", "midWorkPolicy", "wakeWordId"}},
 	}
 	var tools []tool
 	byName := make(map[string]operation)
@@ -92,6 +94,12 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 				request.Session = value
 			case "transfer":
 				request.Transfer = value
+			case "voiceProgress":
+				request.VoiceProgress = value
+			case "midWorkPolicy":
+				request.MidWorkPolicy = value
+			case "wakeWordId":
+				request.WakeWordID = value
 			}
 		}
 		if request.Transfer != "" && request.Session == "" {
@@ -100,7 +108,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		result := guidance.Native(request, handle(ctx, request))
 		outcome, _ := result["outcome"].(string)
 		switch outcome {
-		case "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out":
+		case "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out", "voice_settings":
 			return result, true
 		default:
 			return result, successfulOutcome(outcome)

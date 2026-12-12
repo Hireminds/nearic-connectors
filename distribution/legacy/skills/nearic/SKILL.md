@@ -14,6 +14,7 @@ Use one integration for the entire request, even when both a project skill and a
 | Resume a saved operation | `nearic_continue` | `nearic continue` |
 | Cancel this conversation's waiting operation | `nearic_cancel` | `nearic cancel` |
 | Disconnect this context and keep sign-in | `nearic_disconnect` | `nearic disconnect` |
+| Read or change voice progress, mid-work policy, or wake word | `nearic_voice_settings` | `nearic voice` |
 | Sign out the entire installation profile | `nearic_logout` | `nearic logout` |
 
 Use cancellation and disconnection only when requested. Before logout make sure the user intends to end access for **all conversations** in this profile.
@@ -55,3 +56,4 @@ Only for the user's explicit choice pass `session` (CLI `--session NAME`) at con
 - On `pending`, respect `retryAfterMs` and continue with the returned `requestId` (CLI `--request-id`). Older MCP integrations read a pending diagnostic with `nearic_status` and that same ID. After interruption offer to continue here, by conversation alone if necessary. Never start another diagnostic to recover an earlier answer.
 - On `connected`, report the confirmed BOX name and finish a standalone connection request or proceed with the requested diagnostic. Leave voice settings alone. On failed switching or cancellation, report the remaining active choice if known. Never silently switch channels.
 - Report live availability only after a successful requested diagnostic, including firmware and uptime. Preserve unknown availability on ordinary status. Distinguish unavailable BOX, missing fresh answer, cancellation, expiry, refusal and revoked access. A connection or ping does not establish incoming delivery.
+- For voice dialogue (`nearic voice-bridge` or personal `OpenClaw Gateway`), reply naturally in plain text without `[voice]` tags and without calling a voice tool per turn; end long multi-page reports or tables with `2–3` clear sentences stating the final conclusion and question. Call `nearic_voice_settings` / `nearic voice` only when asked to inspect or update `voiceProgress`, `midWorkPolicy`, or `wakeWordId`.

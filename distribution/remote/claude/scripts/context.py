@@ -7,7 +7,7 @@ import sys
 TOOL_PATTERN = re.compile(
     r"^mcp__(?:plugin_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|"
     r"claude_ai_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|"
-    r"[Nn]earic)__nearic_(?:use|session_status|sessions|continue|cancel|status|disconnect|logout)$"
+    r"[Nn]earic)__nearic_(?:use|session_status|sessions|continue|cancel|status|disconnect|logout|voice_settings|box_demo)$"
 )
 
 

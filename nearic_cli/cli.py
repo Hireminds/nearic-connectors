@@ -52,6 +52,20 @@ def parser():
     resume = actions.add_parser("resume", help="обратиться к колонке из существующего разговора")
     resume.add_argument("thread", metavar="THREAD")
     resume.add_argument("prompt", nargs="?", metavar="PROMPT")
+    voice = commands.add_parser("voice", help="настроить голосовой режим сессии и слово активации", allow_abbrev=False)
+    voice.add_argument("--progress", choices=("off", "auto", "all"), help="режим озвучки промежуточных шагов")
+    voice.add_argument("--policy", choices=("steer", "queue", "interrupt"), help="политика подачи реплики в занятого агента")
+    voice.add_argument("--wake-word", choices=("nearic", "claw", "claude", "codex", "tamagent"), help="слово активации споттера BOX")
+    voice.add_argument("--device", metavar="DEVICE_ID", help="идентификатор BOX")
+    voice.add_argument("--json", action="store_true", help="вывести ответ в JSON")
+    vb = commands.add_parser("voice-bridge", help="запустить фоновый голосовой мост локальных сессий", allow_abbrev=False)
+    vb.add_argument("--adapter", choices=("auto", "codex", "claude_code"), default=None, help="целевой локальный рантайм (по умолчанию auto)")
+    vb.add_argument("--daemon", action="store_true", help="держать постоянный голосовой мост")
+    vb.add_argument("--auto-exit", action="store_true", help="завершить демон при отсутствии активных сессий на машине")
+    vb.add_argument("--ensure", action="store_true", help="поднять фоновый мост под капотом при наличии сессий")
+    vb.add_argument("--stop", action="store_true", help="остановить фоновый голосовой мост")
+    vb.add_argument("--check", action="store_true", help="проверить готовность голосового моста")
+    vb.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     return cli
 
 
@@ -67,7 +81,8 @@ def connector(args, cli, *, legacy_owner_login=False):
         print("Установите Nearic в разделе «Плагины» приложения. "
               "Затем подключите Nearic через браузер в Codex Desktop или командой nearic login.")
         return
-    chat_command = args.command in ("init", "ping", "mcp")
+    voice_command = args.command in ("voice", "voice-bridge")
+    chat_command = args.command in ("init", "ping", "mcp") or voice_command
     if legacy_owner_login and sys.platform != "linux":
         cli.error("Прежний nearic owner login для привязки доступен на Linux. Для пинга используйте nearic login.")
     if args.command == "login" and sys.platform == "darwin":
@@ -79,7 +94,7 @@ def connector(args, cli, *, legacy_owner_login=False):
             command.append("--no-browser")
         os.execv(codex, command)
         return
-    if sys.platform != "linux":
+    if sys.platform != "linux" and not (sys.platform == "darwin" and voice_command):
         if args.command == "admission":
             cli.error("Регистрация подписывающего коннектора поддерживается на Linux.")
         if args.command == "claude":
@@ -113,6 +128,34 @@ def connector(args, cli, *, legacy_owner_login=False):
         command = ["chat-" + args.command, str(profile)]
         if args.device is not None:
             command.append(args.device)
+    elif args.command == "voice":
+        command = ["voice"]
+        if args.progress:
+            command.extend(["--progress", args.progress])
+        if args.policy:
+            command.extend(["--policy", args.policy])
+        if args.wake_word:
+            command.extend(["--wake-word", args.wake_word])
+        if args.device:
+            command.extend(["--device", args.device])
+        if args.json:
+            command.append("--json")
+    elif args.command == "voice-bridge":
+        command = ["voice-bridge"]
+        if args.adapter:
+            command.extend(["--adapter", args.adapter])
+        if args.daemon:
+            command.append("--daemon")
+        if args.auto_exit:
+            command.append("--auto-exit")
+        if args.ensure:
+            command.append("--ensure")
+        if args.stop:
+            command.append("--stop")
+        if args.check:
+            command.append("--check")
+        if args.json:
+            command.append("--json")
     elif args.action == "resume":
         prompt = args.prompt
         if prompt is None and sys.stdin.isatty():
