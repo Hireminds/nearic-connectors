@@ -335,8 +335,15 @@ func TestCloudOnlySurfacePublishesVoiceWakeCapableFalse(t *testing.T) {
 		t.Fatalf("new bridge: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = bridge.Run(ctx) }()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = bridge.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
 
 	peer := <-peers
 	hello := peer.readJSON(t)
@@ -429,8 +436,15 @@ func TestBridgeRefreshesOn401ReassemblesFragmentsAndDiscoversOpaqueAccountSessio
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = bridge.Run(ctx) }()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = bridge.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-runDone
+	}()
 
 	peer := <-peers
 	if !refreshedCalled {
