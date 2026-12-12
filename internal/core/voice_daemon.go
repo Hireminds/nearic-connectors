@@ -269,6 +269,7 @@ func StartVoiceBridgeBackground(explicitExe string) error {
 // StopVoiceBridgeDaemon removes OS autostart and terminates any running background daemon for this profile.
 func StopVoiceBridgeDaemon() {
 	UninstallVoiceBridgeAutostart()
+	ClearVoiceBridgeIPC()
 	path, err := voiceBridgePidPath()
 	if err != nil {
 		return

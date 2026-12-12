@@ -241,7 +241,8 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 			if normPlatform != "" && item.routePlatform != normPlatform {
 				continue
 			}
-			if normPlatform == "" && item.routePlatform != "codex" && item.routePlatform != "claude" {
+			if normPlatform == "" && item.routePlatform != "codex" && item.routePlatform != "claude" &&
+				item.routePlatform != "terminal" && item.routePlatform != "portable" {
 				continue
 			}
 		}

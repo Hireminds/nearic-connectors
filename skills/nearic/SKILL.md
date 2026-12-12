@@ -19,7 +19,9 @@ Use the installed `nearic` command on the execution host. Keep this request on t
 | Stop waiting when asked | `nearic cancel --request-id ID --json` |
 | Detach this conversation, keeping sign-in | `nearic disconnect --json` |
 | Read or change voice progress, mid-work policy, or wake word | `nearic voice [--progress off\|auto\|all] [--policy steer\|queue\|interrupt] [--wake-word ID] --json` |
-| Start or inspect the local voice bridge for open conversations | `nearic voice-bridge [--adapter codex\|claude_code] [--check] --json` |
+| Wait for next spoken turn from BOX in hosts without a native voice adapter | `nearic voice wait --json` |
+| Send spoken reply back to BOX for a turn received via `nearic voice wait` | `nearic voice reply --turn TURN_ID "REPLY" --json` |
+| Start or inspect the local voice bridge for open conversations | `nearic voice-bridge [--adapter auto\|codex\|claude_code] [--check] --json` |
 | Sign out all conversations of this CLI profile | `nearic logout --json` |
 
 Confirm the scope before logout if intent is unclear. Logout leaves independent connections intact. Substitute only returned identifiers. Pass each argument as a separate, safely quoted value.
@@ -30,8 +32,10 @@ Confirm the scope before logout if intent is unclear. Logout leaves independent 
 2. **Host conversation context:** Codex and Claude Code supply native conversation context automatically. Other hosts supply an isolated pair of `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID` per conversation, or run inside a dedicated Bash/Zsh shell initialized by Nearic (`NEARIC_SHELL_ID`). Never invent, request, copy, or override a native host ID, and never share one shell across two different conversations or infer a session from the project directory, chat history, or last active chat.
 3. **Transient one-launch shells:** If the host context lasts only one launch, let the owner know that the next launch will need `nearic connect` again, and offer a memorable named session (`nearic connect --session NAME --json`) so they can reattach in one command without signing in again. With no isolated context at all, or on `context_unverified`, stop before dispatch and suggest a dedicated Nearic-enabled Bash/Zsh shell or a host adapter setting `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID`.
 4. **Keep repository and cross-chat memory clean:** Never store session IDs, shell IDs, tokens, or pairing invitations in repository files, `AGENTS.md`, `CLAUDE.md`, or cross-chat global memory. Only this `SKILL.md` file belongs in a repository.
-5. **Natural voice dialogue & clean chat history:** When `nearic voice-bridge` is running on the execution host, spoken utterances from BOX enter this existing conversation directly and your plain-text replies stream back to BOX automatically:
-   - Never invoke any Nearic voice reply command or tool on normal turns, and never insert `[voice]` tags or `"details are in chat"` stamps into your response.
+5. **Natural voice dialogue & clean chat history:** Running `nearic connect --json` automatically starts the local `nearic voice-bridge` daemon under the hood (and stops it automatically when 0 bound sessions remain on this machine):
+   - In **Codex** and **Claude Code**, spoken utterances from BOX enter this existing conversation directly and plain-text replies stream back to BOX automatically — never call `nearic voice reply` on normal turns in those hosts.
+   - In **other agent environments** that use this standalone CLI skill without a native plugin/adapter, receive incoming voice turns with `nearic voice wait --json` (returns `turnId` and `transcript`) and send the spoken reply back to BOX with `nearic voice reply --turn TURN_ID "REPLY" --json` (Nearic Service summarizes long/code replies automatically).
+   - Never insert `[voice]` tags or `"details are in chat"` stamps into your response.
    - When producing a long multi-page specification, Markdown table, or report, finish the document with `2–3` clear concluding sentences stating the main recommendation and next question for the owner so the voice gateway can speak a natural summary.
    - Use `nearic voice --progress off|auto|all --json` when the owner asks to inspect or change voice settings, or when switching `voiceProgress` between a long multi-step refactor (`all` / `auto`) and quiet conversational Q&A (`off`); change `midWorkPolicy` (`steer`, `queue`, `interrupt`) or `wakeWordId` (`nearic`, `claw`, `claude`, `codex`, `tamagent`) only when requested by the owner.
 

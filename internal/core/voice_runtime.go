@@ -297,6 +297,9 @@ func (m *MultiVoiceAdapter) resolveAdapter(session BindingTarget) VoiceRuntimeAd
 	if a, ok := m.adapters[key]; ok {
 		return a
 	}
+	if a, ok := m.adapters["cli"]; ok {
+		return a
+	}
 	if a, ok := m.adapters["codex"]; ok && key == "" {
 		return a
 	}

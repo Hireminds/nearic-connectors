@@ -19,6 +19,8 @@ const help = `Nearic CLI
   nearic cancel                   Отменить запрос
   nearic disconnect               Отключить текущий разговор
   nearic voice                    Настроить озвучивание шагов, политику вброса и имя активации
+  nearic voice wait               Ждать входящую голосовую реплику с BOX (для произвольных сред)
+  nearic voice reply --turn ID    Отправить ответ обратно на BOX
   nearic voice-bridge             Запустить фоновый голосовой мост для открытых разговоров
   nearic login                    Войти без подключения BOX
   nearic logout                   Выйти во всех разговорах профиля

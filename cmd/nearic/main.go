@@ -108,14 +108,17 @@ func buildConnectorBridgeAdapter(adapterName string) (core.VoiceRuntimeAdapter, 
 		cla := claude.NewVoiceAdapterWithDir(func(c context.Context, id, projectDir string) (claude.StreamProcess, error) {
 			return claude.SpawnClaudeStreamProcessInDir(c, os.Getenv("NEARIC_CLAUDE_EXE"), id, projectDir)
 		})
-		multi := core.NewMultiVoiceAdapter(
-			map[string]core.VoiceRuntimeAdapter{
-				"codex":  ca,
-				"claude": cla,
-			},
-			ca.Close,
-			cla.Close,
-		)
+		cliAdapter, cliErr := core.NewCLIVoiceAdapter()
+		adapters := map[string]core.VoiceRuntimeAdapter{
+			"codex":  ca,
+			"claude": cla,
+		}
+		closers := []func() error{ca.Close, cla.Close}
+		if cliErr == nil && cliAdapter != nil {
+			adapters["cli"] = cliAdapter
+			closers = append(closers, cliAdapter.Close)
+		}
+		multi := core.NewMultiVoiceAdapter(adapters, closers...)
 		return multi, "auto", func() { _ = multi.Close() }, nil
 	case "codex":
 		ca := codex.NewVoiceAdapter(func(c context.Context) (codex.AppServerTransport, error) {
