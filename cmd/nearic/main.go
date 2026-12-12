@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"syscall"
 
 	"github.com/Hireminds/nearic-connectors/internal/claude"
 	"github.com/Hireminds/nearic-connectors/internal/codex"
@@ -23,8 +24,11 @@ var version = "development"
 var claudeSessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM (StopVoiceBridgeDaemon, launchd, systemd) cancels ctx so the voice bridge clears its
+	// PID records and exits with status 0; a repeated signal falls back to the default action.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop)
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "nearic:", err)
 		os.Exit(1)
@@ -283,6 +287,9 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 	}
 	runErr := bridge.Run(ctx)
 	if autoExit && errors.Is(runErr, core.ErrVoiceAuthRevoked) {
+		return nil
+	}
+	if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 		return nil
 	}
 	return runErr

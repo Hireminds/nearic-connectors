@@ -27,25 +27,101 @@ func voiceBridgePidPath() (string, error) {
 	return filepath.Join(dir, "voice-bridge.pid"), nil
 }
 
-// WriteVoiceBridgePID records the running daemon PID inside the private connector profile.
+func voiceBridgeStampPath() (string, error) {
+	dir, err := privateRouteDirectory()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "voice-bridge.stamp"), nil
+}
+
+// voiceBridgeExecutableStamp identifies the exact executable bytes a daemon runs:
+// a plugin or installer update changes the resolved path, size or modification time.
+func voiceBridgeExecutableStamp(exePath string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(exePath)
+	if err != nil {
+		if resolved, err = filepath.Abs(exePath); err != nil {
+			return "", err
+		}
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s\t%d\t%d", resolved, info.Size(), info.ModTime().UnixNano()), nil
+}
+
+func readVoiceBridgePID() int {
+	path, err := voiceBridgePidPath()
+	if err != nil {
+		return 0
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
+// WriteVoiceBridgePID records the running daemon PID and executable stamp inside the private connector profile.
 func WriteVoiceBridgePID() {
 	path, err := voiceBridgePidPath()
 	if err != nil {
 		return
 	}
+	if stampPath, serr := voiceBridgeStampPath(); serr == nil {
+		_ = os.Remove(stampPath)
+		if exe, eerr := os.Executable(); eerr == nil {
+			if stamp, terr := voiceBridgeExecutableStamp(exe); terr == nil {
+				_ = os.WriteFile(stampPath, []byte(stamp+"\n"), 0600)
+			}
+		}
+	}
 	_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 }
 
-// ClearVoiceBridgePID removes the daemon PID file if it matches the current process.
+// ClearVoiceBridgePID removes the daemon PID and stamp files if they belong to the current process.
 func ClearVoiceBridgePID() {
+	clearVoiceBridgePIDFiles(os.Getpid())
+}
+
+// clearVoiceBridgePIDFiles removes the PID and stamp only while the PID file still names pid,
+// so a replacement daemon that has already registered itself keeps its records.
+func clearVoiceBridgePIDFiles(pid int) {
 	path, err := voiceBridgePidPath()
 	if err != nil {
 		return
 	}
 	raw, err := os.ReadFile(path)
-	if err == nil && strings.TrimSpace(string(raw)) == strconv.Itoa(os.Getpid()) {
-		_ = os.Remove(path)
+	if err != nil || strings.TrimSpace(string(raw)) != strconv.Itoa(pid) {
+		return
 	}
+	if stampPath, serr := voiceBridgeStampPath(); serr == nil {
+		_ = os.Remove(stampPath)
+	}
+	_ = os.Remove(path)
+}
+
+// isRunningVoiceBridgeCurrent reports whether the registered daemon runs exactly exe.
+// A missing stamp means a daemon from a release without stamps, which is never current.
+func isRunningVoiceBridgeCurrent(exe string) bool {
+	want, err := voiceBridgeExecutableStamp(exe)
+	if err != nil {
+		return false
+	}
+	stampPath, err := voiceBridgeStampPath()
+	if err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(stampPath)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == want
 }
 
 // IsVoiceBridgeDaemonRunning probes the exclusive profile flock without disturbing any running daemon.
@@ -93,7 +169,8 @@ func resolveAutoBridgeExecutable(explicitExe string) string {
 		}
 		exe = resolved
 	}
-	if strings.HasSuffix(exe, ".test") {
+	// Implicit test binaries must never become a daemon; tests pass an explicit executable instead.
+	if strings.TrimSpace(explicitExe) == "" && strings.HasSuffix(exe, ".test") {
 		return ""
 	}
 	return exe
@@ -263,17 +340,64 @@ func UninstallVoiceBridgeAutostart() {
 	}
 }
 
-// StartVoiceBridgeBackground ensures OS autostart is registered and spawns a detached background daemon
-// if one is not already holding the profile voice-bridge lock.
+// voiceBridgeReplaceWait bounds how long a caller waits for a stale daemon to release the profile lock.
+const voiceBridgeReplaceWait = 3 * time.Second
+
+// StartVoiceBridgeBackground ensures OS autostart is registered and runs exactly one detached background
+// daemon from exe. A running daemon from another executable (for example, before a plugin or CLI update)
+// is stopped and replaced. It writes nothing to stdout or stderr.
 func StartVoiceBridgeBackground(explicitExe string) error {
 	exe := resolveAutoBridgeExecutable(explicitExe)
 	if exe == "" {
 		return nil
 	}
-	InstallVoiceBridgeAutostart(exe)
 	if IsVoiceBridgeDaemonRunning("auto") {
+		if isRunningVoiceBridgeCurrent(exe) || !replaceRunningVoiceBridge(exe) {
+			InstallVoiceBridgeAutostart(exe)
+			return nil
+		}
+	}
+	InstallVoiceBridgeAutostart(exe)
+	return spawnVoiceBridgeDaemon(exe)
+}
+
+// replaceRunningVoiceBridge stops the registered stale daemon and reports whether the profile lock is free
+// for a daemon from exe. It never signals a daemon without a PID record, so an orphan keeps running.
+func replaceRunningVoiceBridge(exe string) bool {
+	if pid := readVoiceBridgePID(); pid <= 1 || pid == os.Getpid() {
+		return false
+	}
+	StopVoiceBridgeDaemon()
+	deadline := time.Now().Add(voiceBridgeReplaceWait)
+	for IsVoiceBridgeDaemonRunning("auto") {
+		// A concurrent caller may already have started the current daemon.
+		if isRunningVoiceBridgeCurrent(exe) || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return true
+}
+
+// UpgradeVoiceBridgeIfRunning replaces a running daemon that was started from another executable
+// with one from the current executable. It never starts a daemon when none is running and is a
+// fast no-op when the running daemon is already current. It writes nothing to stdout or stderr,
+// so it is safe inside the MCP stdio server.
+func UpgradeVoiceBridgeIfRunning(explicitExe string) error {
+	exe := resolveAutoBridgeExecutable(explicitExe)
+	if exe == "" {
 		return nil
 	}
+	if !IsVoiceBridgeDaemonRunning("auto") {
+		return nil
+	}
+	if isRunningVoiceBridgeCurrent(exe) {
+		return nil
+	}
+	return StartVoiceBridgeBackground(exe)
+}
+
+func spawnVoiceBridgeDaemon(exe string) error {
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -300,12 +424,18 @@ func StopVoiceBridgeDaemon() {
 	if err != nil {
 		return
 	}
+	stampPath, err := voiceBridgeStampPath()
+	if err != nil {
+		return
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		_ = os.Remove(stampPath)
 		return
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pid <= 1 || pid == os.Getpid() {
+		_ = os.Remove(stampPath)
 		_ = os.Remove(path)
 		return
 	}
@@ -320,5 +450,5 @@ func StopVoiceBridgeDaemon() {
 			}
 		}
 	}
-	_ = os.Remove(path)
+	clearVoiceBridgePIDFiles(pid)
 }
