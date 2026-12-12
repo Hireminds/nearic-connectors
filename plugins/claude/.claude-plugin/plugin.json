@@ -1,6 +1,9 @@
 {
   "name": "nearic",
-  "version": "0.5.0-preview.gfb9d85564dd7",
-  "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
+  "version": "0.5.1-preview.ga9ea156e765f",
+  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
+  "author": {
+    "name": "Nearic"
+  },
   "license": "MIT"
 }

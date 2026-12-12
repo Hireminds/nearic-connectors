@@ -1,11 +1,12 @@
 {
   "mcpServers": {
-    "nearic": {
-      "type": "streamable-http",
-      "url": "https://nearic.ru/connector/mcp",
-      "scopes": [
-        "nearic:sessions"
-      ]
+    "nearic_runtime": {
+      "type": "stdio",
+      "command": "sh",
+      "args": ["bin/nearic", "mcp"],
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME"],
+      "startup_timeout_sec": 90
     }
   }
 }

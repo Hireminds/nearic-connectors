@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+# Both the plugin launcher and standalone installer pin the release bytes.
+nearic_binary() (
+    set -eu
+    umask 077
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) echo 'Nearic requires Linux or macOS.' >&2; exit 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) echo 'Nearic requires x86-64 or ARM64.' >&2; exit 1 ;;
+    esac
+    target="$os-$arch"
+    case "$target" in
+        linux-amd64) expected=b9636f7f3a34b17ba04367bf2ea94e9e6831c88073cf278de2dbe8251ade3b89 ;;
+        linux-arm64) expected=f69285232af9ecae7509db7cd052d65f20a80f9afa1d33f260a0e08f68150c41 ;;
+        darwin-amd64) expected=92759420c30bb3df476550e395bc2145190c11a73613d23f69e43e597484b50a ;;
+        darwin-arm64) expected=b9e6d8a07f63f9b652ab8cc05e71353e11088959c0483be4ce30752bc66d0c2b ;;
+    esac
+    verified() {
+        [ -f "$1" ] && [ -x "$1" ] || return 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            result=$(sha256sum < "$1") || return 1
+        else
+            result=$(shasum -a 256 < "$1") || return 1
+        fi
+        [ "${result%% *}" = "$expected" ]
+    }
+
+    installed=$(command -v nearic || true)
+    case "$installed" in
+        /*) if verified "$installed"; then printf '%s\n' "$installed"; exit; fi ;;
+    esac
+    directory="$HOME/.local/share/nearic/runtime/$expected"
+    binary="$directory/nearic"
+    if ! verified "$binary"; then
+        mkdir -p "$directory"
+        temporary=$(mktemp "$directory/.download.XXXXXXXX")
+        trap 'rm -f "$temporary"' EXIT
+        trap 'exit 1' HUP INT TERM
+        curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --output "$temporary" 'https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.1-preview.ga9ea156e765f/nearic-'"$target"
+        chmod 700 "$temporary"
+        if ! verified "$temporary"; then
+            echo 'Nearic download failed SHA-256 verification.' >&2
+            exit 1
+        fi
+        mv -f "$temporary" "$binary"
+    fi
+    printf '%s\n' "$binary"
+)
+
+binary=$(nearic_binary plugin)
+exec "$binary" "$@"
