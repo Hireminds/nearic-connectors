@@ -53,7 +53,8 @@ def verify_catalog(assets, root, release):
         (catalog / "plugins/openclaw", "package.json"),
     ]
     icon_svg = (catalog / "plugins/codex/assets/nearic-icon.svg").read_text(encoding="utf-8")
-    assert "translate(10 10)" in icon_svg
+    mark_svg = (catalog / "plugins/codex/assets/nearic-mark.svg").read_text(encoding="utf-8")
+    assert "translate(10 10)" in icon_svg and mark_svg == icon_svg
     claude_mcp = json.loads((catalog / "plugins/claude/.mcp.json").read_text(encoding="utf-8"))
     assert claude_mcp == {
         "mcpServers": {
@@ -64,9 +65,11 @@ def verify_catalog(assets, root, release):
         }
     }
     skill = (assets / "SKILL.md").read_bytes()
+    plugin_skill = (catalog / "plugins/codex/skills/nearic/SKILL.md").read_bytes()
+    assert b"nearic_use" in plugin_skill and b"nearic connect --json" not in plugin_skill
     for plugin, manifest in plugins:
         assert json.loads((plugin / manifest).read_text())["version"] == release["version"]
-        assert (plugin / "skills/nearic/SKILL.md").read_bytes() == skill
+        assert (plugin / "skills/nearic/SKILL.md").read_bytes() == plugin_skill
         assert os.access(plugin_launcher(plugin), os.X_OK)
     assert (catalog / "skills/nearic/SKILL.md").read_bytes() == skill
     extract(assets, root, "nearic-skill.tar.gz")

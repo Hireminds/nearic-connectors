@@ -42,7 +42,7 @@ def build_binaries(source, destination, version):
 
 def stage_plugin(source, directory, client, version, launcher):
     shutil.copytree(source / "distribution/runtime" / client, directory)
-    shutil.copytree(source / "skills/nearic", directory / "skills/nearic")
+    shutil.copytree(source / "distribution/runtime/skills/nearic", directory / "skills/nearic")
     shutil.copyfile(source / "LICENSE", directory / "LICENSE")
     # Claude Desktop rejects a top-level bin directory during marketplace sync.
     binary = directory / ("scripts" if client == "claude" else "bin") / "nearic"

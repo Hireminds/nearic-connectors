@@ -195,11 +195,16 @@ class DispatchTests(unittest.TestCase):
 
         repo = Path(__file__).resolve().parents[2]
         cli_skill = (repo / "skills/nearic/SKILL.md").read_text(encoding="utf-8")
+        runtime_skill = (repo / "distribution/runtime/skills/nearic/SKILL.md").read_text(encoding="utf-8")
         remote_skill = (repo / "distribution/remote/skills/nearic/SKILL.md").read_text(encoding="utf-8")
         legacy_skill = (repo / "distribution/legacy/skills/nearic/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("nearic voice", cli_skill)
         self.assertIn("nearic voice-bridge", cli_skill)
         self.assertIn("[voice]", cli_skill)
+        self.assertIn("nearic_use", runtime_skill)
+        self.assertIn("nearic_continue", runtime_skill)
+        self.assertIn("nearic_voice_settings", runtime_skill)
+        self.assertNotIn("nearic connect --json", runtime_skill)
         self.assertIn("nearic_voice_settings", remote_skill)
         self.assertIn("voiceWakeCapable: false", remote_skill)
         self.assertIn("nearic_voice_settings", legacy_skill)
