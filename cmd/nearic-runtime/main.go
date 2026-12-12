@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Hireminds/nearic-connectors/internal/claude"
@@ -24,8 +25,11 @@ import (
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM (StopVoiceBridgeDaemon, launchd, systemd) cancels ctx so the voice bridge clears its
+	// PID records and exits with status 0; a repeated signal falls back to the default action.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop)
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -47,6 +51,10 @@ func run(ctx context.Context, args []string) error {
 		message, err := core.CheckProfileDirectory(len(args) == 2)
 		if err == nil {
 			fmt.Println(message)
+			if len(args) == 2 {
+				// install.sh repairs permissions after every CLI install or update.
+				_ = core.UpgradeVoiceBridgeIfRunning("")
+			}
 		}
 		return err
 	}
@@ -100,6 +108,9 @@ func run(ctx context.Context, args []string) error {
 			syncDaemonForOutcome(req, res)
 			return res
 		}
+		// A client plugin update restarts the MCP server from the new binary; replace a stale
+		// running voice bridge before serving. This writes nothing to the JSON-RPC stdio.
+		_ = core.UpgradeVoiceBridgeIfRunning("")
 		return codex.ServeRuntime(ctx, os.Stdin, os.Stdout, version, handleWithBridge)
 	case "bridge":
 		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 65536))
@@ -425,6 +436,9 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 	}
 	runErr := bridge.Run(ctx)
 	if autoExit && errors.Is(runErr, core.ErrVoiceAuthRevoked) {
+		return nil
+	}
+	if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 		return nil
 	}
 	return runErr
