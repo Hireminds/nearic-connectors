@@ -21,8 +21,8 @@
           "Ping my Nearic BOX and report firmware and uptime"
         ],
         "brandColor": "#070809",
-        "composerIcon": "./assets/nearic-icon.svg",
-        "logo": "./assets/nearic-icon.svg"
+        "composerIcon": "./assets/nearic-mark.svg",
+        "logo": "./assets/nearic-mark.svg"
       }
     }
   }
