@@ -2,6 +2,7 @@ package codex
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +54,10 @@ func executable(path string) bool {
 // ResolveCodexBinary honors an explicit override without silently running a
 // different installation. Automatic discovery also works outside a login shell.
 func ResolveCodexBinary(configured string) (string, error) {
+	return resolveCodexBinary(configured, "/")
+}
+
+func resolveCodexBinary(configured, root string) (string, error) {
 	name := strings.TrimSpace(configured)
 	if name == "" {
 		name = strings.TrimSpace(os.Getenv("NEARIC_CODEX_BIN"))
@@ -69,13 +75,31 @@ func ResolveCodexBinary(configured string) (string, error) {
 	if path, err := exec.LookPath("codex"); err == nil && executable(path) {
 		return path, nil
 	}
-	const bundle = "Applications/Codex.app/Contents/Resources/codex"
-	paths := []string{"/" + bundle}
 	home, _ := os.UserHomeDir()
-	if filepath.IsAbs(home) {
-		paths = append(paths, filepath.Join(home, bundle))
+	for _, base := range []string{root, home} {
+		if !filepath.IsAbs(base) {
+			continue
+		}
+		for _, bundle := range []string{
+			"Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+			"Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+			"Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+			"Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+			"Applications/Codex.app/Contents/Resources/codex",
+		} {
+			if path := filepath.Join(base, bundle); executable(path) {
+				return path, nil
+			}
+		}
 	}
-	paths = append(paths, "/opt/homebrew/bin/codex", "/usr/local/bin/codex")
+	for _, profile := range []string{strings.TrimSpace(os.Getenv("CODEX_HOME")), filepath.Join(home, ".codex")} {
+		if filepath.IsAbs(profile) {
+			if path := daemonReleaseBinary(profile); path != "" {
+				return path, nil
+			}
+		}
+	}
+	paths := []string{filepath.Join(root, "opt/homebrew/bin/codex"), filepath.Join(root, "usr/local/bin/codex")}
 	if filepath.IsAbs(home) {
 		paths = append(paths, filepath.Join(home, ".local/bin/codex"), filepath.Join(home, ".npm-global/bin/codex"))
 	}
@@ -85,6 +109,39 @@ func ResolveCodexBinary(configured string) (string, error) {
 		}
 	}
 	return "", deliveryError("codex_binary_missing", exec.ErrNotFound)
+}
+
+func daemonReleaseBinary(profile string) string {
+	dir := filepath.Join(profile, "packages/app-server-daemon/releases")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	// Compare numeric components so 0.10.0 precedes 0.9.0. Break ties by name.
+	components := func(name string) []string {
+		return strings.FieldsFunc(name, func(r rune) bool { return r < '0' || r > '9' })
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		order := slices.CompareFunc(components(b.Name()), components(a.Name()), func(x, y string) int {
+			x, y = strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")
+			if len(x) != len(y) {
+				return cmp.Compare(len(x), len(y))
+			}
+			return strings.Compare(x, y)
+		})
+		if order != 0 {
+			return order
+		}
+		return strings.Compare(b.Name(), a.Name())
+	})
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if path := filepath.Join(dir, entry.Name(), "bin/codex"); executable(path) {
+				return path
+			}
+		}
+	}
+	return ""
 }
 
 type stdioProcTransport struct {

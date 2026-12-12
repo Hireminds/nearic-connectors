@@ -363,14 +363,17 @@ func requireDeliveryReason(t *testing.T, err error, reason string) {
 }
 
 func TestResolveCodexBinary(t *testing.T) {
-	home := t.TempDir()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
 	bin := filepath.Join(home, "bin")
+	codexHome := filepath.Join(root, "custom [profile]")
 	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", codexHome)
 	t.Setenv("PATH", bin)
 	t.Setenv("NEARIC_CODEX_BIN", "")
-	install := func(relative string, mode os.FileMode) string {
+	install := func(base, relative string, mode os.FileMode) string {
 		t.Helper()
-		path := filepath.Join(home, relative)
+		path := filepath.Join(base, relative)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -381,36 +384,54 @@ func TestResolveCodexBinary(t *testing.T) {
 	}
 	check := func(override, want string) {
 		t.Helper()
-		if got, err := ResolveCodexBinary(override); got != want || err != nil {
-			t.Fatalf("ResolveCodexBinary(%q) = %q, %v, want %q", override, got, err, want)
+		if got, err := resolveCodexBinary(override, root); got != want || err != nil {
+			t.Fatalf("resolveCodexBinary(%q) = %q, %v, want %q", override, got, err, want)
 		}
 	}
-	npm := install(".npm-global/bin/codex", 0700)
-	local := install(".local/bin/codex", 0600)
-	// A real system installation takes precedence over the test home.
-	const systemApp = "/Applications/Codex.app/Contents/Resources/codex"
-	if !executable(systemApp) && !executable("/opt/homebrew/bin/codex") && !executable("/usr/local/bin/codex") {
-		check("", npm)
-		if err := os.Chmod(local, 0700); err != nil {
-			t.Fatal(err)
+	_, err := resolveCodexBinary("", root)
+	requireDeliveryReason(t, err, "codex_binary_missing")
+
+	// Add candidates in increasing priority, keeping all earlier ones installed.
+	npm := install(home, ".npm-global/bin/codex", 0700)
+	local := install(home, ".local/bin/codex", 0600)
+	check("", npm)
+	if err := os.Chmod(local, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check("", local)
+	check("", install(root, "usr/local/bin/codex", 0700))
+	check("", install(root, "opt/homebrew/bin/codex", 0700))
+
+	const releases = "packages/app-server-daemon/releases/"
+	check("", install(home, ".codex/"+releases+"0.20.0/bin/codex", 0700))
+	check("", install(codexHome, releases+"0.9.0/bin/codex", 0700))
+	newest := install(codexHome, releases+"0.10.0/bin/codex", 0700)
+	install(codexHome, releases+"0.11.0/bin/codex", 0600)
+	check("", newest)
+
+	for _, base := range []string{home, root} {
+		for _, bundle := range []string{
+			"Applications/Codex.app/Contents/Resources/codex",
+			"Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+			"Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+			"Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+			"Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+		} {
+			check("", install(base, bundle, 0700))
 		}
-		check("", local)
 	}
-	bundle := install("Applications/Codex.app/Contents/Resources/codex", 0700)
-	if executable(systemApp) {
-		check("", systemApp)
-	} else {
-		check("", bundle)
-	}
-	cli := install("bin/codex", 0700)
+	cli := install(bin, "codex", 0700)
 	check("", cli)
-	other := install("bin/other-codex", 0700)
+	other := install(bin, "other-codex", 0700)
 	t.Setenv("NEARIC_CODEX_BIN", "other-codex")
 	check("", other)
 	check("codex", cli)
 	check(npm, npm)
-	for _, invalid := range []string{bin, install("not-executable", 0600), "missing-codex"} {
+	for _, invalid := range []string{bin, install(home, "not-executable", 0600), "missing-codex"} {
 		_, err := ResolveCodexBinary(invalid)
+		requireDeliveryReason(t, err, "codex_binary_missing")
+		t.Setenv("NEARIC_CODEX_BIN", invalid)
+		_, err = ResolveCodexBinary("")
 		requireDeliveryReason(t, err, "codex_binary_missing")
 	}
 }
