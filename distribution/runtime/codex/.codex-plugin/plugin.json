@@ -1,9 +1,33 @@
 {
   "name": "nearic",
   "version": "0.1.0",
-  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics.",
-  "author": { "name": "Nearic" },
+  "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
+  "author": {
+    "name": "Nearic",
+    "url": "https://nearic.ru"
+  },
   "license": "MIT",
+  "homepage": "https://nearic.ru",
+  "repository": "https://github.com/Hireminds/nearic-connectors",
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Nearic",
+    "shortDescription": "Connect conversations to your Nearic BOX, manage sessions, and verify live device status.",
+    "longDescription": "Connect each conversation to your Nearic BOX through Nearic Service, switch or transfer named sessions across chats, and run live device connectivity checks.",
+    "developerName": "Nearic",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://nearic.ru",
+    "privacyPolicyURL": "https://nearic.ru/privacy",
+    "termsOfServiceURL": "https://nearic.ru/terms",
+    "defaultPrompt": [
+      "Connect my Nearic BOX to this conversation",
+      "Show my active Nearic session and available sessions",
+      "Ping my Nearic BOX and report firmware and uptime"
+    ],
+    "brandColor": "#070809",
+    "composerIcon": "./assets/nearic-icon.svg",
+    "logo": "./assets/nearic-icon.svg"
+  }
 }

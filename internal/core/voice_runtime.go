@@ -239,6 +239,25 @@ type BindingTarget struct {
 	Platform       string
 }
 
+// PassiveKeyboardEvent represents an agent event emitted by a local keyboard-initiated turn
+// on an active bound conversation so Nearic BOX speaks replies even when the user typed in chat.
+type PassiveKeyboardEvent struct {
+	SessionID      string
+	TurnID         string
+	UserTranscript string
+	Kind           OutboundEventKind
+	Text           string
+}
+
+// PassiveTurnEventSink forwards passive keyboard-turn events to ConnectorVoiceBridge.
+type PassiveTurnEventSink func(ev PassiveKeyboardEvent)
+
+// PassiveTurnObserver is an optional extension implemented by local runtime adapters
+// to observe keyboard-initiated turns on bound conversations without duplicating voice turns.
+type PassiveTurnObserver interface {
+	SyncObservedBindings(ctx context.Context, bindings []BindingTarget, sink PassiveTurnEventSink)
+}
+
 // MultiVoiceAdapter multiplexes a single background daemon across multiple local runtimes (e.g. Codex + Claude Code).
 type MultiVoiceAdapter struct {
 	adapters map[string]VoiceRuntimeAdapter
@@ -325,6 +344,26 @@ func (m *MultiVoiceAdapter) DeliverTurn(
 		return DeliveryRuntimeOffline, errors.New("no matching local runtime adapter for session")
 	}
 	return a.DeliverTurn(ctx, session, turn, emit)
+}
+
+func (m *MultiVoiceAdapter) SyncObservedBindings(ctx context.Context, bindings []BindingTarget, sink PassiveTurnEventSink) {
+	byAdapter := make(map[VoiceRuntimeAdapter][]BindingTarget, len(m.adapters))
+	for _, a := range m.adapters {
+		if a != nil {
+			byAdapter[a] = nil
+		}
+	}
+	for _, b := range bindings {
+		a := m.resolveAdapter(b)
+		if a != nil {
+			byAdapter[a] = append(byAdapter[a], b)
+		}
+	}
+	for a, list := range byAdapter {
+		if obs, ok := a.(PassiveTurnObserver); ok {
+			obs.SyncObservedBindings(ctx, list, sink)
+		}
+	}
 }
 
 func (m *MultiVoiceAdapter) Close() error {

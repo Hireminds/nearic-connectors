@@ -2,5 +2,28 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nearic",
   "version": "0.1.0",
-  "description": "Connect this conversation to a Nearic BOX, manage sessions and request live diagnostics."
+  "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Nearic",
+        "shortDescription": "Connect conversations to your Nearic BOX, manage sessions, and verify live device status.",
+        "longDescription": "Connect each conversation to your Nearic BOX through Nearic Service, switch or transfer named sessions across chats, and run live device connectivity checks.",
+        "developerName": "Nearic",
+        "category": "Productivity",
+        "capabilities": ["Interactive", "Write"],
+        "websiteURL": "https://nearic.ru",
+        "privacyPolicyURL": "https://nearic.ru/privacy",
+        "termsOfServiceURL": "https://nearic.ru/terms",
+        "defaultPrompt": [
+          "Connect my Nearic BOX to this conversation",
+          "Show my active Nearic session and available sessions",
+          "Ping my Nearic BOX and report firmware and uptime"
+        ],
+        "brandColor": "#070809",
+        "composerIcon": "./assets/nearic-icon.svg",
+        "logo": "./assets/nearic-icon.svg"
+      }
+    }
+  }
 }

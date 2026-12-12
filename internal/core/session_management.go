@@ -47,7 +47,8 @@ type pendingView struct {
 }
 type sessionReply struct {
 	MayHaveStarted   bool
-	VoiceWakeCapable bool
+	VoiceWakeCapable *bool `json:"voiceWakeCapable"`
+	BoxVoiceOnline   *bool `json:"boxVoiceOnline"`
 	sessionView
 	Outcome, RequestID, Account, Effect, Transfer, PreviousContextKey, FirmwareVersion string
 	Inbound                                                                            string
@@ -154,6 +155,12 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 			if v.Inbound == "ready" {
 				result["inbound"] = "ready"
 			}
+			if v.VoiceWakeCapable != nil {
+				result["voiceWakeCapable"] = *v.VoiceWakeCapable
+			}
+			if v.BoxVoiceOnline != nil {
+				result["boxVoiceOnline"] = *v.BoxVoiceOnline
+			}
 		} else {
 			list := make([]RuntimeResult, 0, len(v.Sessions))
 			for _, item := range v.Sessions {
@@ -175,6 +182,12 @@ func (s *runtimeSession) present(ns string, q sessionRequest, v sessionReply) (R
 			return nil, errSessionResponse
 		}
 		result["device"], result["channelId"] = v.Device, v.ChannelID
+		if v.VoiceWakeCapable != nil {
+			result["voiceWakeCapable"] = *v.VoiceWakeCapable
+		}
+		if v.BoxVoiceOnline != nil {
+			result["boxVoiceOnline"] = *v.BoxVoiceOnline
+		}
 	case "transfer_required":
 		if (!resuming && q.Action != "connect") || !matchesSelection(q, v) || v.RequestID == "" {
 			return nil, errSessionResponse

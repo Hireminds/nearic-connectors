@@ -263,6 +263,12 @@ bridge.start();
 
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", chunk => {{
+  if (chunk.includes("KEYBOARD_TURN")) {{
+    eventSink({{ stream: "assistant", delta: "Отвечаю голосом на сообщение из веб-чата!", sessionId: "gw-session-a" }});
+    eventSink({{ stream: "lifecycle", phase: "end", sessionId: "gw-session-a" }});
+    eventSink({{ stream: "assistant", delta: "Непривязанный чат молчит", sessionId: "gw-session-b" }});
+    eventSink({{ stream: "lifecycle", phase: "end", sessionId: "gw-session-b" }});
+  }}
   if (chunk.includes("ROTATE_REVISION")) {{
     revision = "rev-after-reset-2";
   }}
@@ -333,6 +339,20 @@ process.stdin.on("data", chunk => {{
             done_ev = server.wait_frame("bridge.agent.event")
             self.assertEqual(done_ev["kind"], "turn_completed")
             self.assertEqual(done_ev["fullText"], "Применил уточнение без тегов!")
+
+            # Owner types a webchat/keyboard prompt on the bound gateway session -> emits origin="keyboard" events!
+            proc.stdin.write("KEYBOARD_TURN\n")
+            proc.stdin.flush()
+            kb_delta = server.wait_frame("bridge.agent.event")
+            self.assertEqual(kb_delta["kind"], "assistant_delta")
+            self.assertEqual(kb_delta["origin"], "keyboard")
+            self.assertEqual(kb_delta["sessionId"], session_a)
+            self.assertEqual(kb_delta["text"], "Отвечаю голосом на сообщение из веб-чата!")
+            kb_done = server.wait_frame("bridge.agent.event")
+            self.assertEqual(kb_done["kind"], "turn_completed")
+            self.assertEqual(kb_done["origin"], "keyboard")
+            self.assertEqual(kb_done["turnId"], kb_delta["turnId"])
+            self.assertEqual(kb_done["fullText"], "Отвечаю голосом на сообщение из веб-чата!")
 
             # Rotate lifecycleRevision (/reset) -> voice delivery to stale revision must be rejected with context_mismatch!
             proc.stdin.write("ROTATE_REVISION\n")

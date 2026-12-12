@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -242,5 +244,56 @@ func TestRuntimeLostExchangeAtExpiry(t *testing.T) {
 	}
 	if f.exchanges != 1 || f.uses != 0 || f.pings != 0 {
 		t.Fatal("expired operation escaped")
+	}
+}
+
+func TestAutoOpenBrowserWindowRateLimitedOncePerCode(t *testing.T) {
+	r, f := newRuntimeFixture(t)
+	tmp := t.TempDir()
+	logFile := filepath.Join(tmp, "opened.log")
+	opener := filepath.Join(tmp, "open-mock.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$1\" >> " + logFile + "\n"
+	if err := os.WriteFile(opener, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("NEARIC_BROWSER_OPEN_CMD", opener)
+	t.Setenv("CI", "")
+	t.Setenv("NEARIC_NO_BROWSER", "")
+	t.Setenv("SSH_CONNECTION", "")
+	t.Setenv("SSH_CLIENT", "")
+	t.Setenv("SSH_TTY", "")
+	browserOpenSeen.Delete("ABCD-1234")
+
+	ctx := context.Background()
+	q := RuntimeRequest{Platform: "codex", Profile: "one", Conversation: NewOperationID(), Action: "connect"}
+	first := expectRuntime(t, f.invoke(ctx, r, q), "authorization_pending")
+	q.Action = "continue"
+	q.RequestID = first["requestId"].(string)
+	expectRuntime(t, f.invoke(ctx, r, q), "authorization_pending")
+
+	deadline := time.Now().Add(2 * time.Second)
+	var raw []byte
+	for time.Now().Before(deadline) {
+		var err error
+		raw, err = os.ReadFile(logFile)
+		if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 || lines[0] != f.origin+"/oauth/device?user_code=ABCD-1234" {
+		t.Fatalf("expected browser opened once with complete verificationUri, got %q", string(raw))
+	}
+
+	// Verify SSH/headless suppresses browser auto-open completely.
+	t.Setenv("SSH_CONNECTION", "10.0.0.1 55555 10.0.0.2 22")
+	browserOpenSeen.Delete("SSH-CODE")
+	tryAutoOpenVerificationURI("https://nearic.ru/oauth/device?user_code=SSH-CODE", "SSH-CODE")
+	time.Sleep(40 * time.Millisecond)
+	rawAfter, _ := os.ReadFile(logFile)
+	if string(rawAfter) != string(raw) {
+		t.Fatalf("SSH session unexpectedly opened browser: %q", string(rawAfter))
 	}
 }

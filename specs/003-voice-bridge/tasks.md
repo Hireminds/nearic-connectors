@@ -48,6 +48,10 @@
 
 - [x] T003 [US1] **Реализовать адресную доставку входящих голосовых реплик в существующий разговор `Codex`, `Claude Code` и `OpenClaw Gateway`.** Создать `internal/codex/voice_adapter.go`, `internal/codex/voice_adapter_test.go`, `internal/claude/voice_adapter.go`, `internal/claude/voice_adapter_test.go`, расширить плагин `distribution/remote/openclaw/index.mjs` (с проверкой `privateSession` и `lifecycleRevision` владельца), добавить команду `nearic voice-bridge` в `cmd/nearic/main.go` и интеграционные тесты в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `InboundVoiceTurn.turnId`, `InboundVoiceTurn.targetSessionId`, `InboundVoiceTurn.transcript`, `InboundVoiceTurn.deliveryStatus`.
 
+### T008
+
+- [x] T008 [US1] **Перевести все плагины маркетплейсов на единое локальное Go-ядро `nearic` (`SQLite`), добавить автооткрытие окна входа на десктопе и выровнять иконку каталога.** Обновить упаковку плагинов в `scripts/package-runtime.py` и `distribution/runtime/` (`plugins/codex` -> `bin/nearic mcp`, `plugins/claude` -> `scripts/nearic mcp` с инжекцией `session_id` из `PreToolUse` без корневой папки `bin/`, `plugins/openclaw` -> `bin/nearic` с проверкой владельца), поддержать контекст `Claude Code` и автооткрытие `verificationUri` в системном браузере на локальном десктопе в `internal/codex/runtime.go` и `internal/core/`, отцентрировать `distribution/remote/codex/assets/nearic-icon.svg` и обновить проверки упаковки в `tests/`.
+
 **Checkpoint**: Входящие устные реплики с колонки сразу запускают ход в существующем разговоре всех трёх клиентов.
 
 ---
@@ -75,6 +79,10 @@
 ### T005
 
 - [x] T005 [US3] **Реализовать нативный потоковый съём текстовых дельт и межтиковых статусов (`inter_tick_progress`) без голосовых тулов и без тегов в чате.** Расширить `internal/core/voice_bridge.go`, `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go` и подписку `agent.events` в `distribution/remote/openclaw/index.mjs`, добавить замеры задержки `< 50 мс` и чистоты истории чата в `tests/cli/test_voice_bridge.py` согласно `data-model.md` для `OutboundDeltaEvent.sessionId`, `OutboundDeltaEvent.turnId`, `OutboundDeltaEvent.kind`, `OutboundDeltaEvent.seq`, `OutboundDeltaEvent.text`.
+
+### T009
+
+- [x] T009 [US3] **Транслировать на колонку клавиатурные ходы активной сессии в `Codex`, `Claude Code` и `OpenClaw` с дедупликацией по ID хода.** Добавить живой наблюдатель транскриптов и событий активных привязанных разговоров в `internal/codex/voice_adapter.go`, `internal/claude/voice_adapter.go`, `internal/core/voice_bridge.go` и `distribution/remote/openclaw/index.mjs` для автоматической отправки `inter_tick_progress`, `assistant_delta` и `turn_completed` всех клавиатурных ходов активной сессии без повторной отправки голосовых ходов и с покрытием в `go test ./...` и `tests/cli/test_voice_bridge.py`.
 
 **Checkpoint**: Стриминг ответов и статусов работает с первых слов с нулевыми накладными расходами основной LLM.
 

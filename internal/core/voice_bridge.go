@@ -82,6 +82,7 @@ type ConnectorVoiceBridge struct {
 	seqByTurn          map[string]int
 	pending            []bufferedCompletion
 	shouldAutoExit     bool
+	runCtx             context.Context
 }
 
 func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, error) {
@@ -184,14 +185,116 @@ func (b *ConnectorVoiceBridge) UpdateBindings(sessions []BridgeSessionBinding) e
 	b.mu.Lock()
 	b.bindings = next
 	ws := b.activeWs
+	rctx := b.runCtx
 	b.mu.Unlock()
+	if rctx != nil {
+		b.syncPassiveObservation(rctx)
+	}
 	if ws != nil {
 		_ = b.sendHello(ws)
 	}
 	return nil
 }
 
+func (b *ConnectorVoiceBridge) syncPassiveObservation(ctx context.Context) {
+	obs, ok := b.opts.Adapter.(PassiveTurnObserver)
+	if !ok {
+		return
+	}
+	b.mu.Lock()
+	effective := b.effectiveBindingsLocked(time.Now())
+	targets := make([]BindingTarget, 0, len(effective))
+	for _, item := range effective {
+		if item.VoiceWakeCapable && strings.TrimSpace(item.ConversationID) != "" {
+			targets = append(targets, BindingTarget{
+				SessionID:      item.SessionID,
+				ConversationID: item.ConversationID,
+				ProjectDir:     item.ProjectDir,
+				Platform:       item.Platform,
+			})
+		}
+	}
+	b.mu.Unlock()
+	obs.SyncObservedBindings(ctx, targets, b.emitPassiveKeyboardEvent)
+}
+
+func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent) {
+	sid := strings.ToLower(strings.TrimSpace(ev.SessionID))
+	tid := strings.ToLower(strings.TrimSpace(ev.TurnID))
+	if !channelUUID.MatchString(sid) || !channelUUID.MatchString(tid) {
+		return
+	}
+	isTerminal := ev.Kind == EventTurnCompleted || ev.Kind == EventTurnFailed
+	b.mu.Lock()
+	if b.inFlightCount[sid] > 0 {
+		b.mu.Unlock()
+		return
+	}
+	binding, ok := b.effectiveBindingsLocked(time.Now())[sid]
+	if !ok {
+		b.mu.Unlock()
+		return
+	}
+	b.seqByTurn[tid]++
+	seq := b.seqByTurn[tid]
+	if isTerminal {
+		delete(b.seqByTurn, tid)
+	}
+	var ws *wsClientConn
+	if b.state == BridgeReady {
+		ws = b.activeWs
+	}
+	b.mu.Unlock()
+
+	payloadObj := map[string]any{
+		"type":      "bridge.agent.event",
+		"origin":    "keyboard",
+		"sessionId": sid,
+		"turnId":    tid,
+		"kind":      string(ev.Kind),
+		"seq":       seq,
+	}
+	if strings.TrimSpace(ev.UserTranscript) != "" {
+		payloadObj["userTranscript"] = strings.TrimSpace(ev.UserTranscript)
+	}
+	if ev.Kind == EventTurnCompleted {
+		payloadObj["fullText"] = ev.Text
+	} else {
+		payloadObj["text"] = ev.Text
+	}
+	encoded, err := json.Marshal(payloadObj)
+	if err != nil {
+		return
+	}
+	if ws != nil {
+		if err := ws.writeFrame(0x1, encoded); err == nil {
+			return
+		}
+	}
+	if isTerminal {
+		b.mu.Lock()
+		b.pending = append(b.pending, bufferedCompletion{
+			payload:   encoded,
+			expiresAt: time.Now().Add(time.Duration(b.ttlMs) * time.Millisecond),
+			binding:   binding,
+		})
+		b.mu.Unlock()
+	}
+}
+
 func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
+	b.mu.Lock()
+	b.runCtx = ctx
+	b.mu.Unlock()
+	b.syncPassiveObservation(ctx)
+	defer func() {
+		b.mu.Lock()
+		b.runCtx = nil
+		b.mu.Unlock()
+		if obs, ok := b.opts.Adapter.(PassiveTurnObserver); ok {
+			obs.SyncObservedBindings(ctx, nil, b.emitPassiveKeyboardEvent)
+		}
+	}()
 	delay := b.opts.ReconnectMinDelay
 	for {
 		if ctx.Err() != nil {
@@ -513,6 +616,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		if needResendHello {
 			_ = b.sendHello(ws)
 		}
+		b.syncPassiveObservation(ctx)
 		if isReadyFrame {
 			b.flushPendingCompletions(ws)
 		}

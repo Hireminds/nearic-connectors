@@ -140,6 +140,9 @@ type VoiceAdapter struct {
 	mu         sync.Mutex
 	workers    map[string]*claudeSessionWorker
 	closed     bool
+
+	obsMu     sync.Mutex
+	observers map[string]context.CancelFunc
 }
 
 func NewVoiceAdapter(spawn func(ctx context.Context, conversationID string) (StreamProcess, error)) *VoiceAdapter {
@@ -182,6 +185,7 @@ func (a *VoiceAdapter) Close() error {
 	}
 	a.mu.Unlock()
 	a.baseCancel()
+	a.stopAllObservers()
 	for _, w := range list {
 		_ = w.proc.Close()
 	}

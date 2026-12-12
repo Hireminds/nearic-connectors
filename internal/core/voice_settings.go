@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,7 +66,14 @@ func presentVoiceSettings(v sessionReply, result RuntimeResult) (RuntimeResult, 
 		return nil, errSessionResponse
 	}
 	result["deviceId"] = v.DeviceID
-	result["voiceWakeCapable"] = v.VoiceWakeCapable
+	if v.VoiceWakeCapable != nil {
+		result["voiceWakeCapable"] = *v.VoiceWakeCapable
+	} else {
+		result["voiceWakeCapable"] = false
+	}
+	if v.BoxVoiceOnline != nil {
+		result["boxVoiceOnline"] = *v.BoxVoiceOnline
+	}
 	if v.SessionVoice != nil {
 		if !ValidVoiceProgressMode(VoiceProgressMode(v.SessionVoice.VoiceProgress)) ||
 			!ValidMidWorkPolicy(MidWorkPolicy(v.SessionVoice.MidWorkPolicy)) {
@@ -106,6 +116,49 @@ func (r *Runtime) VoiceBridgeEndpoint() string {
 		return "ws://" + strings.TrimPrefix(r.origin, "http://") + ConnectorVoiceWSPath
 	}
 	return r.origin + ConnectorVoiceWSPath
+}
+
+// BuildSignedVoiceWSHeaders constructs Ed25519-signed HTTP Upgrade headers for /connector/v1/voice/bridge
+// using the local installation profile in SQLite without exposing the private key outside Go.
+func (r *Runtime) BuildSignedVoiceWSHeaders(ctx context.Context, endpoint string, forceRefresh bool) (map[string]string, error) {
+	if strings.TrimSpace(endpoint) == "" {
+		endpoint = r.VoiceBridgeEndpoint()
+	}
+	auth, _, err := r.LoadVoiceBridgeStateWithOptions(ctx, "auto", forceRefresh)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	httpScheme := "https"
+	if strings.EqualFold(u.Scheme, "ws") || strings.EqualFold(u.Scheme, "http") {
+		httpScheme = "http"
+	}
+	path := u.EscapedPath()
+	if path == "" || path == "/" {
+		path = ConnectorVoiceWSPath
+	}
+	if u.RawQuery != "" {
+		path += "?" + u.RawQuery
+	}
+	out := make(map[string]string, 5)
+	if len(auth.PrivateKey) == ed25519.PrivateKeySize && auth.KeyID != "" {
+		signTarget := fmt.Sprintf("%s://%s%s", httpScheme, u.Host, path)
+		signedReq, err := SignRequestWithMethod(ctx, http.MethodGet, signTarget, "application/json", nil, auth.PrivateKey, auth.KeyID, auth.BearerToken)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range []string{"Authorization", "Content-Type", "Content-Digest", "Signature-Input", "Signature"} {
+			if val := signedReq.Header.Get(h); val != "" {
+				out[h] = val
+			}
+		}
+	} else if auth.BearerToken != "" {
+		out["Authorization"] = "Bearer " + auth.BearerToken
+	}
+	return out, nil
 }
 
 // AcquireVoiceBridgeLock ensures at most one persistent voice-bridge daemon runs per platform on a profile.

@@ -62,11 +62,49 @@ class Handler(BaseHTTPRequestHandler):
         selected = service.active.get(address)
         action = params["action"]
         if action == "status":
-            return self.reply(outcome="status", signedIn=True, **service.channels.get(selected, {}))
-        request = params["requestId"]
+            target = service.channels.get(selected)
+            if selected is not None and target is None:
+                return self.reply(403, outcome="access_denied")
+            extra = {**target, "deviceName": device["name"]} if target else {}
+            return self.reply(outcome="status", signedIn=True, **extra)
+        if action == "sessions":
+            items = [
+                {**item, "deviceName": device["name"], "active": key == selected}
+                for key, item in service.channels.items()
+                if key[0] == address[0]
+            ]
+            return self.reply(outcome="sessions", signedIn=True, sessions=items)
+        request = params.get("requestId", "")
+        if action in ("continue", "readPing"):
+            if not request and action == "continue":
+                request = service.last_request_by_address.get(address, "")
+            saved = service.saved_actions.get(request)
+            if not request or not saved or saved[1] != address:
+                return self.reply(404, outcome="request_not_found")
+            if saved[0] == "connect":
+                key = saved[2]
+                target = service.channels.get(key)
+                if not target:
+                    return self.reply(403, outcome="access_denied")
+                return self.reply(outcome="connected", requestId=request, device=device,
+                                  **{**target, "deviceName": device["name"]})
+            key, ping_reply = saved[2], saved[3]
+            if key not in service.channels:
+                return self.reply(403, outcome="access_denied")
+            return self.reply(**ping_reply)
+        if action == "cancel":
+            return self.reply(outcome="cancelled", requestId=request, mayHaveStarted=False)
         if action == "disconnect":
             service.active.pop(address, None)
+            service.last_request_by_address.pop(address, None)
             return self.reply(outcome="disconnected", requestId=request)
+        if action == "voiceSettings":
+            target = service.channels.get(selected)
+            if selected is None and any(params.get(k) for k in ("voiceProgress", "midWorkPolicy")):
+                return self.reply(409, outcome="connect_required")
+            extra = {**target, "deviceName": device["name"]} if target else {}
+            return self.reply(outcome="voice_settings", requestId=request, deviceId=DEVICE,
+                              voiceWakeCapable=True, boxVoiceOnline=True, **extra)
         if action == "connect":
             key = (address[0], params.get("selectionKey") or address[1])
             target = service.channels.setdefault(key, dict(
@@ -81,15 +119,24 @@ class Handler(BaseHTTPRequestHandler):
                 transfer = str(uuid4())
                 service.challenges[transfer] = (key, address, prior)
                 return self.reply(outcome="transfer_required", requestId=request, transfer=transfer,
-                                  previousContextKey=prior[1], device=device, effect="move_session", **target)
+                                  previousContextKey=prior[1], device=device, effect="move_session",
+                                  **{**target, "deviceName": device["name"]})
             service.active[address] = key
-            return self.reply(outcome="connected", requestId=request, device=device, **target)
+            service.saved_actions[request] = ("connect", address, key)
+            service.last_request_by_address[address] = request
+            return self.reply(outcome="connected", requestId=request, device=device,
+                              **{**target, "deviceName": device["name"]})
         assert action == "ping"
         if selected is None:
             return self.reply(outcome="connect_required")
+        if selected not in service.channels:
+            return self.reply(403, outcome="access_denied")
         service.pings += 1
-        return self.reply(outcome="ok", requestId=request, channelId=service.channels[selected]["channelId"],
+        ping_reply = dict(outcome="ok", requestId=request, channelId=service.channels[selected]["channelId"],
                           firmwareVersion="fixture-firmware", uptimeMs=501)
+        service.saved_actions[request] = ("ping", address, selected, ping_reply)
+        service.last_request_by_address[address] = request
+        return self.reply(**ping_reply)
 
 
 @contextmanager
@@ -105,6 +152,8 @@ def fixture(root):
         service.channels = {}
         service.active = {}
         service.challenges = {}
+        service.saved_actions = {}
+        service.last_request_by_address = {}
         worker = threading.Thread(target=service.serve_forever, daemon=True)
         worker.start()
         try:
