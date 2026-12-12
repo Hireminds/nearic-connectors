@@ -1,41 +1,43 @@
-# Контракт голосового моста коннектора, адаптеров клиентов и управления `voiceSettings`
+# Контракт двустороннего канала `nearic-bridge`, единого ядра CLI во всех плагинах и управления `voiceSettings`
 
 **Фича**: [spec.md](../spec.md) · **Модель данных**: [data-model.md](../data-model.md) · **Шлюз сервиса**: `nearic-service` (`specs/005-voice-channel/contracts/voice-gateway.md`)
 
-## 1. Дуплексный протокол с сервисом (`wss://<service-host>/connector/v1/voice/bridge`)
+## 1. Единое локальное Go-ядро `nearic` и дуплексный протокол (`wss://<service-host>/connector/v1/voice/bridge`)
 
-- **Авторизация**:
-  - Для локального демона `nearic`: подписанный Ed25519 запрос установки (`X-Nearic-Installation`, `X-Nearic-Timestamp`, `X-Nearic-Nonce`, `X-Nearic-Signature`) из защищённого профиля владельца (`0600`).
-  - Для `OpenClaw Gateway`: проверенный OAuth Bearer-токен владельца со скоупом `nearic:sessions` и верифицированным приватным `nearicContext` (`gateway-owner` + `lifecycleRevision`).
-- **Жизненный цикл**:
-  1. `bridge.hello` (`Connector -> Service`) — объявляет `adapter`, список привязанных локальных разговоров (`sessionId`, `sourceKey`, `contextKey`) и фактические возможности (`voiceWakeCapable`, `steer_mid_turn`, `queue_turn`, `interrupt_turn`, `live_deltas`, `inter_tick_progress`).
-  2. `bridge.turn.prewarm` (`Service -> Connector`) — проверка доступности локального сокета/процесса разговора в момент пробуждения колонки.
-  3. `bridge.turn.deliver` (`Service -> Connector`) -> `bridge.turn.ack` (`Connector -> Service`) — доставка реплики владельца с фиксацией `targetSessionId` и возвратом `deliveryStatus`.
-  4. `bridge.agent.event` (`Connector -> Service`) — мгновенная отправка `inter_tick_progress`, `assistant_delta`, `turn_completed` и `turn_failed` с монотонным `seq`.
-  5. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
-
----
-
-## 2. Привязка к рантаймам трёх целевых клиентов Итерации 1
-
-| Клиент | Способ доставки `InboundVoiceTurn` (`idle` / `steer` / `queue` / `interrupt`) | Способ съёма `OutboundDeltaEvent` (`progress` / `delta` / `completed`) |
-|---|---|---|
-| **Codex (Desktop и CLI)** | Локальный JSON-RPC `Codex App Server`: `turn/start` для `idle`, mid-turn user input между шагами тулов для `steer`, отложенный `turn/start` по `turn/completed` для `queue`, `turn/interrupt` для `interrupt`. | События `item/agentMessage/delta` (если в том же тике открывается `tool_call` — `inter_tick_progress`, иначе `assistant_delta`) и `turn/completed`. |
-| **Claude Code** | Двусторонний JSON-поток `--input-format stream-json --output-format stream-json --resume <id>`: запись `user` фрейма в stdin между шагами инструментов (`steer`), после `result` (`queue`) либо сигнал отмены текущего хода (`interrupt`). | Потоковые блоки `stream_event` (`content_block_delta` -> `assistant_delta`, текстовый блок перед `tool_use` -> `inter_tick_progress`, финальный `result` -> `turn_completed`). |
-| **OpenClaw Gateway** | Плагин `distribution/remote/openclaw/index.mjs`: проверка `privateSession` и `lifecycleRevision` владельца, подача реплики в существующий `sessionId` (`steer` / `queue` / `abort`). | Подписка `api.agent.events.registerAgentEventSubscription` на потоки `assistant`, `tool` и `lifecycle` (`end`, `error`). |
-
-На чисто облачных поверхностях без локального демона или персонального `OpenClaw Gateway` адаптер публикует `voiceWakeCapable: false` (`FR-008`).
+- **Единая поставка через `nearic` CLI**:
+  - Все плагины маркетплейсов (`plugins/codex` → `bin/nearic mcp`, `plugins/claude` → `scripts/nearic mcp` + `PreToolUse` `session_id`, `plugins/openclaw` → проверка владельца + `bin/nearic`) и переносимый `skills/nearic/SKILL.md` вызывают один и тот же локальный Go-бинарь `nearic` и разделяют единую базу `SQLite` (`routes.sqlite3`) и единый подписанный Ed25519 профиль установки (`0600`) на хосте исполнения (`Mac`, `Linux`, удалённый `vps`).
+  - Поскольку плагины используют локальный `stdio` запуск `nearic`, площадки автоматически ограничивают их локальными и `vps`-окружениями и не показывают в чисто облачных веб-чатах.
+  - При `authorization_pending` на интерактивном локальном десктопе (без `SSH_CONNECTION` и `CI`) `nearic` автоматически открывает `verificationUri` в системном браузере параллельно с возвратом ссылки в чат.
+- **Авторизация и жизненный цикл `nearic-bridge`**:
+  1. Фоновый процесс `nearic-bridge` поднимается самим Go-ядром автоматически при появлении хотя бы одной подключённой сессии на хосте (`0 → ≥1`) и штатно завершается при `0` оставшихся сессий или `logout` (пользователь никогда не запускает мост вручную).
+  2. `bridge.hello` (`Connector -> Service`) — подписывается ключом Ed25519 установки из `SQLite`, объявляет список привязанных на этом хосте разговоров (`sessionId`, `sourceKey`, `contextKey`) по точным нативным ID из `SQLite` и фактические возможности (`voiceWakeCapable`, `steer_mid_turn`, `queue_turn`, `interrupt_turn`, `live_deltas`, `inter_tick_progress`).
+  3. `bridge.turn.prewarm` (`Service -> Connector`) — проверка доступности локального рантайма разговора в момент пробуждения колонки.
+  4. `bridge.turn.deliver` (`Service -> Connector`) -> `bridge.turn.ack` (`Connector -> Service`) — доставка голосовой реплики владельца с фиксацией `targetSessionId` и возвратом `deliveryStatus`.
+  5. `bridge.agent.event` (`Connector -> Service`) — мгновенная отправка `inter_tick_progress`, `assistant_delta`, `turn_completed` и `turn_failed` с монотонным `seq` для **всех** ходов текущей активной сессии колонки (как голосовых, так и начатых владельцем с клавиатуры в чате, с дедупликацией по ID хода).
+  6. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
 
 ---
 
-## 3. Команды CLI и действие MCP `voiceSettings`
+## 2. Привязка к рантаймам четырёх поддерживаемых поверхностей
+
+| Поверхность | Точка входа плагина / скилла (всё → `nearic` CLI) | Входящая доставка с BOX (`idle` / `steer` / `queue` / `interrupt`) | Исходящий поток на BOX (и голосовые, и клавиатурные ходы активной сессии) |
+|---|---|---|---|
+| **Codex (Desktop и CLI, Mac/Linux/VPS)** | `.mcp.json` (`stdio`: `bin/nearic mcp`, нативный `_meta.threadId` сохраняется в `SQLite`). | Локальный JSON-RPC `Codex App Server` по `threadId` (`turn/start`, mid-turn `steer`, `queue`, `turn/interrupt`). | Прямой поток `Codex App Server` для голосовых ходов + живой наблюдатель транскрипта активного `threadId` для клавиатурных ходов (`commentary` → `inter_tick_progress`, ответ → `assistant_delta` / `turn_completed`, дедупликация активных голосовых ходов). |
+| **Claude Code (Mac/Linux/VPS)** | `.mcp.json` (`stdio`: `scripts/nearic mcp`) + `PreToolUse` (`session_id` сохраняется в `SQLite`). | Двусторонний поток `claude --input-format stream-json --output-format stream-json --resume <session_id>`. | Прямой `stream_event` для голосовых ходов + живой наблюдатель транскрипта активного `session_id` для клавиатурных ходов (текст перед `tool_use` → `inter_tick_progress`, финальный ответ → `assistant_delta` / `turn_completed`, дедупликация). |
+| **OpenClaw Gateway (Mac/Linux/VPS)** | Плагин `index.mjs` проверяет владельца (`currentOwner`) и вызывает `bin/nearic` (`SQLite`). | Подача реплики в верифицированный `sessionId` владельца (`steer` / `queue` / `abort`). | Подписка на события активного `sessionId` в Gateway (`assistant`, `tool`, `lifecycle`) для всех ходов активной сессии. |
+| **Любой локальный агент со `SKILL.md` / CLI** | Вызов `nearic connect` (с `NEARIC_CONTEXT_ID` или `NEARIC_SHELL_ID` в `SQLite`). | Локальный защищённый loopback IPC демона (`nearic voice wait --json`). | Отправка ответа в тот же локальный IPC (`nearic voice reply --turn ID` / активная сессия). |
+
+---
+
+## 3. Команды CLI и действие `voiceSettings`
 
 ### 3.1. CLI `nearic`
 
-- `nearic voice-bridge [--daemon]` — запуск/проверка фонового голосового моста для привязанных локальных сессий профиля владельца.
+- `nearic connect / status / sessions / ping / continue / cancel / disconnect / logout` — единые операции сессий (автоматически управляют фоновым `nearic-bridge`).
 - `nearic voice [--progress off|auto|all] [--policy steer|queue|interrupt] [--wake-word nearic|claw|claude|codex|tamagent]` — чтение и обновление голосовых настроек текущей привязанной сессии и колонки.
+- `nearic voice wait` / `nearic voice reply` — команды локального IPC для неизвестных агентских сред со `SKILL.md`. *(Внутренний флаг запуска фонового процесса моста используется самим бинарём автоматически и в пользовательские инструкции не входит.)*
 
-### 3.2. Действие MCP (`nearic`)
+### 3.2. Действие `nearic_voice_settings` в `nearic mcp`
 
-- В существующем наборе действий сессии добавляется опциональное действие настройки `voiceSettings` (`voiceProgress`, `midWorkPolicy`, `wakeWordId`).
-- **Инвариант чистого чата (`FR-005`, `FR-009`)**: обычный ответ агента **не вызывает** никаких инструментов Nearic и **не содержит** тегов `[voice]`. Инструмент `voiceSettings` вызывается только тогда, когда владелец попросил изменить режим озвучки/имя активации или когда агент в режиме `auto` осознанно переключает детализацию прогресса перед нетипично долгой операцией.
+- В локальном `stdio` сервере `nearic mcp` доступно управляющее действие `nearic_voice_settings` (`voiceProgress`, `midWorkPolicy`, `wakeWordId`).
+- **Инвариант чистого чата (`FR-005`, `FR-009`, `FR-011`)**: никаких инструментов вида `nearic_speak` нет — пока разговор активен на колонке, любой обычный ответ агента (на голос или на сообщение с клавиатуры) автоматически поступает на колонку без вызова тулов и без тегов `[voice]`.

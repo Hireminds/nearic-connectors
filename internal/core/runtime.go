@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type RuntimeRequest struct {
@@ -149,6 +151,22 @@ func (r *Runtime) run(ctx context.Context, req RuntimeRequest, login bool) Runti
 
 func (r *Runtime) Login(ctx context.Context) RuntimeResult { return r.run(ctx, RuntimeRequest{}, true) }
 
+// ValidClaudeConversationID validates a Claude Code or Cowork session identifier.
+func ValidClaudeConversationID(v string) bool {
+	if len(v) == 0 || len(v) > 256 || !utf8.ValidString(v) || strings.TrimSpace(v) != v {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(v), "toolu_") {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 	if (q.Action == "status" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
 		if q.Session != "" || q.Transfer != "" || q.RequestID != "" || q.DeviceID != "" {
@@ -161,7 +179,10 @@ func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 			return outcome("context_unverified")
 		}
 	}
-	if (q.Platform == "codex" || q.Platform == "claude") && !channelUUID.MatchString(q.Conversation) {
+	if q.Platform == "codex" && !channelUUID.MatchString(q.Conversation) {
+		return outcome("context_unverified")
+	}
+	if q.Platform == "claude" && !ValidClaudeConversationID(q.Conversation) {
 		return outcome("context_unverified")
 	}
 	if q.Platform == "terminal" && (q.Profile != "shell" || !channelUUID.MatchString(q.Conversation)) {

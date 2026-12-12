@@ -1,4 +1,4 @@
-"""Check the exact plugin that Desktop syncs from the Git repository."""
+"""Check the exact Claude and Codex runtime marketplace plugin templates and Desktop sync invariants."""
 
 import json
 import os
@@ -16,13 +16,25 @@ class ClaudeMarketplace(unittest.TestCase):
         self.assertEqual(catalog["name"], "nearic")
         entry, = catalog["plugins"]
         self.assertEqual(entry["name"], "nearic")
-        plugin = ROOT / entry["source"]
-        manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+        pinned_plugin = ROOT / entry["source"]
+        manifest = json.loads((pinned_plugin / ".claude-plugin/plugin.json").read_text())
         self.assertEqual(entry["version"], manifest["version"])
-        self.assertFalse((plugin / "bin").exists(), "Desktop rejects top-level bin/")
-        servers = json.loads((plugin / ".mcp.json").read_text())["mcpServers"]
-        self.assertEqual(servers, {"nearic": {"type": "http", "url": "https://nearic.ru/connector/mcp"}})
-        hooks = json.loads((plugin / "hooks/hooks.json").read_text())["hooks"]
+        self.assertFalse((pinned_plugin / "bin").exists(), "Desktop rejects top-level bin/")
+
+        runtime_claude = ROOT / "distribution/runtime/claude"
+        self.assertFalse((runtime_claude / "bin").exists(), "Desktop rejects top-level bin/")
+        servers = json.loads((runtime_claude / ".mcp.json").read_text())["mcpServers"]
+        self.assertEqual(servers, {
+            "nearic": {
+                "command": "sh",
+                "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nearic", "mcp"],
+            },
+        })
+
+        icon_svg = (ROOT / "distribution/runtime/codex/assets/nearic-icon.svg").read_text()
+        self.assertIn("translate(10 10)", icon_svg)
+
+        hooks = json.loads((runtime_claude / "hooks/hooks.json").read_text())["hooks"]
         rule, = hooks["PreToolUse"]
         command, = rule["hooks"]
         for tool, session, mode in (
@@ -33,7 +45,7 @@ class ClaudeMarketplace(unittest.TestCase):
             self.assertRegex(tool, rule["matcher"])
             result = subprocess.run(
                 ["sh", "-c", command["command"]], check=True, text=True, capture_output=True, timeout=10,
-                env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(plugin)},
+                env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(runtime_claude)},
                 input=json.dumps({"hook_event_name": "PreToolUse", "session_id": session, "permission_mode": mode,
                                   "tool_name": tool, "tool_input": {"nearicContext": {"sessionId": "wrong"}}}),
             )

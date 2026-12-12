@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,20 @@ const (
 	voiceSettingsTool = "nearic_voice_settings"
 )
 
+func evalProfilePath(profile string) (string, error) {
+	canonical, err := filepath.EvalSymlinks(profile)
+	if err == nil {
+		return canonical, nil
+	}
+	if os.IsNotExist(err) {
+		parent, perr := filepath.EvalSymlinks(filepath.Dir(profile))
+		if perr == nil {
+			return filepath.Join(parent, filepath.Base(profile)), nil
+		}
+	}
+	return "", err
+}
+
 // RuntimeProfile namespaces conversations by the same Codex home across
 // upgrades, working directories, and CLI and plugin invocations.
 func RuntimeProfile() (string, error) {
@@ -38,11 +53,44 @@ func RuntimeProfile() (string, error) {
 	if !filepath.IsAbs(profile) {
 		return "", errors.New("Codex profile path must be absolute")
 	}
-	return filepath.EvalSymlinks(profile)
+	return evalProfilePath(profile)
 }
 
-// ServeRuntime exposes only the shared channel operations. Host metadata
-// addresses these calls and cannot authorize the signed binding tools.
+// ClaudeRuntimeProfile namespaces Claude Code conversations by CLAUDE_CONFIG_DIR or ~/.claude
+// so MCP calls and Bash CLI invocations share the exact same SQLite routes and installation profile.
+func ClaudeRuntimeProfile() (string, error) {
+	profile := os.Getenv("CLAUDE_CONFIG_DIR")
+	if profile == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		profile = filepath.Join(home, ".claude")
+	}
+	if !filepath.IsAbs(profile) {
+		return "", errors.New("Claude profile path must be absolute")
+	}
+	return evalProfilePath(profile)
+}
+
+func parseClaudeNearicContext(raw json.RawMessage) (string, bool) {
+	var ctxObj struct {
+		Source    string `json:"source"`
+		SessionID string `json:"sessionId"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&ctxObj) != nil || dec.Decode(new(any)) != io.EOF {
+		return "", false
+	}
+	if ctxObj.Source != "claude-code" || !core.ValidClaudeConversationID(ctxObj.SessionID) {
+		return "", false
+	}
+	return ctxObj.SessionID, true
+}
+
+// ServeRuntime exposes only the shared channel operations across local stdio MCP hosts
+// (Codex via _meta.threadId and Claude Code via PreToolUse nearicContext).
 func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version string,
 	handle func(context.Context, core.RuntimeRequest) core.RuntimeResult) error {
 	profile, err := RuntimeProfile()
@@ -69,15 +117,40 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 	}
 	return serveTools(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
 		meta := call.Params.Meta
-		if err != nil || meta.invalid || meta.OpenCodeSession != "" || !threadID.MatchString(meta.ThreadID) {
-			return toolsResult{Outcome: "context_unverified"}, false
+		rawNearicCtx, hasNearicCtx := call.Params.Arguments["nearicContext"]
+		var request core.RuntimeRequest
+		if hasNearicCtx {
+			if meta.invalid || meta.ThreadID != "" || meta.OpenCodeSession != "" {
+				return toolsResult{Outcome: "context_unverified"}, false
+			}
+			claudeSessionID, ok := parseClaudeNearicContext(rawNearicCtx)
+			if !ok {
+				return toolsResult{Outcome: "context_unverified"}, false
+			}
+			claudeProfile, cerr := ClaudeRuntimeProfile()
+			if cerr != nil {
+				return toolsResult{Outcome: "context_unverified"}, false
+			}
+			op, ok := byName[call.Params.Name]
+			if !ok {
+				return toolsResult{Outcome: "invalid_arguments"}, false
+			}
+			request = core.RuntimeRequest{Platform: "claude", Profile: claudeProfile, Conversation: claudeSessionID, Action: op.action}
+		} else {
+			if err != nil || meta.invalid || meta.OpenCodeSession != "" || !threadID.MatchString(meta.ThreadID) {
+				return toolsResult{Outcome: "context_unverified"}, false
+			}
+			op, ok := byName[call.Params.Name]
+			if !ok {
+				return toolsResult{Outcome: "invalid_arguments"}, false
+			}
+			request = core.RuntimeRequest{Platform: "codex", Profile: profile, Conversation: meta.ThreadID, Action: op.action}
 		}
-		op, ok := byName[call.Params.Name]
-		if !ok {
-			return toolsResult{Outcome: "invalid_arguments"}, false
-		}
-		request := core.RuntimeRequest{Platform: "codex", Profile: profile, Conversation: meta.ThreadID, Action: op.action}
+		op := byName[call.Params.Name]
 		for name, raw := range call.Params.Arguments {
+			if name == "nearicContext" {
+				continue
+			}
 			var value string
 			if !slices.Contains(op.fields, name) || json.Unmarshal(raw, &value) != nil || value == "" || strings.TrimSpace(value) != value {
 				return toolsResult{Outcome: "invalid_arguments"}, false

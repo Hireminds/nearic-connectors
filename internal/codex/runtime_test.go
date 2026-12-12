@@ -100,3 +100,62 @@ func TestRuntimeSelectionKeepsActualCaller(t *testing.T) {
 		t.Fatalf("unexpected challenge result %+v, failed=%v", result, failed)
 	}
 }
+
+func TestRuntimeSupportsClaudeCodePreToolContextWithoutSchemaLeak(t *testing.T) {
+	codexDir := t.TempDir()
+	claudeDir := t.TempDir()
+	t.Setenv("CODEX_HOME", codexDir)
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+	canonicalClaude, err := filepath.EvalSymlinks(claudeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. tools/list must NOT advertise nearicContext so Codex strict schema checks stay unchanged.
+	var listOut bytes.Buffer
+	err = ServeRuntime(context.Background(), strings.NewReader(`{"id":1,"method":"tools/list"}`), &listOut, "fixture", func(_ context.Context, _ core.RuntimeRequest) core.RuntimeResult {
+		return core.RuntimeResult{"outcome": "ok"}
+	})
+	if err != nil || strings.Contains(listOut.String(), "nearicContext") {
+		t.Fatalf("tools/list leaked nearicContext: %v %s", err, listOut.String())
+	}
+
+	// 2. Valid Claude Code UUID and Cowork session_* IDs route to Platform="claude" without _meta.threadId.
+	for _, sid := range []string{"00000000-0000-4000-8000-000000000099", "session_01J9COWORK12345678"} {
+		input := `{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"session":"Клиент","nearicContext":{"source":"claude-code","sessionId":"` + sid + `"}}}}`
+		var out bytes.Buffer
+		var got []core.RuntimeRequest
+		err := ServeRuntime(context.Background(), strings.NewReader(input), &out, "fixture", func(_ context.Context, q core.RuntimeRequest) core.RuntimeResult {
+			got = append(got, q)
+			return core.RuntimeResult{"outcome": "connected"}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, failed := decodeToolResult(t, json.NewDecoder(&out))
+		if failed || res.Outcome != "connected" || len(got) != 1 {
+			t.Fatalf("unexpected claude mcp result: %+v failed=%v got=%+v", res, failed, got)
+		}
+		if got[0].Platform != "claude" || got[0].Profile != canonicalClaude || got[0].Conversation != sid || got[0].Session != "Клиент" {
+			t.Fatalf("unexpected claude RuntimeRequest: %+v", got[0])
+		}
+	}
+
+	// 3. Spoofed source, toolu_ IDs, unknown fields, or conflicting Codex _meta.threadId must fail closed.
+	for _, bad := range []string{
+		`{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"nearicContext":{"source":"web","sessionId":"00000000-0000-4000-8000-000000000099"}}}}`,
+		`{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"nearicContext":{"source":"claude-code","sessionId":"toolu_12345"}}}}`,
+		`{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"nearicContext":{"source":"claude-code","sessionId":"00000000-0000-4000-8000-000000000099","extra":1}}}}`,
+		`{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"nearicContext":{"source":"claude-code","sessionId":"00000000-0000-4000-8000-000000000099"}},"_meta":{"threadId":"00000000-0000-4000-8000-000000000001"}}}`,
+	} {
+		var out bytes.Buffer
+		_ = ServeRuntime(context.Background(), strings.NewReader(bad), &out, "fixture", func(_ context.Context, _ core.RuntimeRequest) core.RuntimeResult {
+			t.Fatal("spoofed call reached runtime")
+			return nil
+		})
+		res, failed := decodeToolResult(t, json.NewDecoder(&out))
+		if !failed || res.Outcome != "context_unverified" {
+			t.Fatalf("expected context_unverified, got %+v failed=%v", res, failed)
+		}
+	}
+}

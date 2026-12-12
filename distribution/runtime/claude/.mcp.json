@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nearic": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nearic", "mcp"]
+    }
+  }
+}

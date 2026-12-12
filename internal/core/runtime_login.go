@@ -85,6 +85,7 @@ func (s *runtimeSession) invitation() RuntimeResult {
 	if link == "" {
 		link = a.Prompt.VerificationURI
 	}
+	tryAutoOpenVerificationURI(link, a.Prompt.UserCode)
 	return RuntimeResult{
 		"outcome": "authorization_pending", "verificationUri": link, "userCode": a.Prompt.UserCode,
 		"installationId": s.p.ID, "fingerprint": s.fingerprint,

@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -249,5 +252,79 @@ func TestClaudeVoiceAdapterIsolationSteerQueueAndCleanDeltas(t *testing.T) {
 	}
 	if finalText := <-steerDone; !strings.Contains(finalText, "И проверь macOS JXA") {
 		t.Fatalf("steered prompt missing in final output: %q", finalText)
+	}
+}
+
+func TestClaudeVoiceAdapterObservesKeyboardTurnsAndPreToolProgress(t *testing.T) {
+	claudeCfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeCfg)
+	projDir := filepath.Join(claudeCfg, "projects", "-workspace-nearic")
+	if err := os.MkdirAll(projDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	const nearicSessionID = "cccccccc-dddd-4eee-8fff-000000000000"
+	jsonlPath := filepath.Join(projDir, convID+".jsonl")
+
+	// Historical entry prior to connect -> must not replay!
+	oldLine := `{"type":"assistant","uuid":"u0","message":{"id":"m0","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Старый ответ до подключения"}]}}` + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(oldLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewVoiceAdapter(func(context.Context, string) (StreamProcess, error) {
+		return nil, io.ErrUnexpectedEOF
+	})
+	defer adapter.Close()
+
+	events := make(chan core.PassiveKeyboardEvent, 16)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	adapter.SyncObservedBindings(ctx, []core.BindingTarget{{
+		SessionID:      nearicSessionID,
+		ConversationID: convID,
+		Platform:       "claude",
+	}}, func(ev core.PassiveKeyboardEvent) {
+		events <- ev
+	})
+
+	time.Sleep(60 * time.Millisecond)
+	f, err := os.OpenFile(jsonlPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Claude Code multi-record flush: user prompt -> pre-tool text (stop_reason null) -> tool_use -> final end_turn!
+	lines := `{"type":"user","uuid":"u1","message":{"role":"user","content":"проверь сборку"}}` + "\n" +
+		`{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","stop_reason":null,"content":[{"type":"text","text":"Запускаю проверку сборки..."}]}}` + "\n" +
+		`{"type":"assistant","uuid":"a2","message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1"}]}}` + "\n" +
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"OK"}]}}` + "\n" +
+		`{"type":"assistant","uuid":"a3","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Сборка прошла без ошибок!"}]}}` + "\n"
+	if _, err := f.WriteString(lines); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	var got []core.PassiveKeyboardEvent
+	for len(got) < 3 {
+		select {
+		case ev := <-events:
+			if strings.Contains(ev.Text, "Старый ответ") {
+				t.Fatalf("replayed historical turn before connect: %+v", ev)
+			}
+			got = append(got, ev)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for Claude keyboard turn events, got %+v", got)
+		}
+	}
+	if got[0].Kind != core.EventInterTickProgress || got[0].Text != "Запускаю проверку сборки..." {
+		t.Fatalf("unexpected progress event: %+v", got[0])
+	}
+	if got[1].Kind != core.EventAssistantDelta || got[1].Text != "Сборка прошла без ошибок!" || got[1].UserTranscript != "проверь сборку" {
+		t.Fatalf("unexpected delta event: %+v", got[1])
+	}
+	if got[2].Kind != core.EventTurnCompleted || got[2].Text != "Сборка прошла без ошибок!" || got[2].TurnID != got[0].TurnID {
+		t.Fatalf("unexpected completed event: %+v", got[2])
 	}
 }

@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -274,4 +277,79 @@ func TestCodexVoiceAdapterThreadIsolationSteerBetweenTicksAndDeltaLatency(t *tes
 		t.Fatalf("expected interrupted context in steer input, got %v", fake.steered)
 	}
 	fake.mu.Unlock()
+}
+
+func TestCodexVoiceAdapterObservesKeyboardTurnsWithoutReplayingHistory(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	sessDir := filepath.Join(codexHome, "sessions", "2026", "12", "12")
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "55555555-6666-4777-8888-999999999999"
+	const nearicSessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	jsonlPath := filepath.Join(sessDir, "rollout-2026-12-12-"+convID+".jsonl")
+
+	// Pre-populate historical turn BEFORE connect -> must NOT be spoken!
+	history := `{"type":"event_msg","payload":{"type":"task_started","turn_id":"11111111-1111-4111-8111-111111111111"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","id":"msg_old","content":[{"type":"output_text","text":"Старое сообщение до подключения"}]}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"11111111-1111-4111-8111-111111111111","last_agent_message":"Старое сообщение до подключения"}}` + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(history), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewVoiceAdapter(func(context.Context) (AppServerTransport, error) {
+		return nil, errors.New("unused")
+	})
+	defer adapter.Close()
+
+	events := make(chan core.PassiveKeyboardEvent, 16)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	adapter.SyncObservedBindings(ctx, []core.BindingTarget{{
+		SessionID:      nearicSessionID,
+		ConversationID: convID,
+		Platform:       "codex",
+	}}, func(ev core.PassiveKeyboardEvent) {
+		events <- ev
+	})
+
+	time.Sleep(60 * time.Millisecond)
+	f, err := os.OpenFile(jsonlPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveTurn := `{"type":"event_msg","payload":{"type":"task_started","turn_id":"22222222-2222-4222-8222-222222222222"}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"user","id":"u1","content":[{"type":"input_text","text":"скажи мне что-нибудь"}]}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","id":"c1","content":[{"type":"output_text","text":"Проверяю статус колонки..."}]}}` + "\n" +
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","id":"f1","content":[{"type":"output_text","text":"Привет, Антон! Я на связи вслух."}]}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"22222222-2222-4222-8222-222222222222","last_agent_message":"Привет, Антон! Я на связи вслух."}}` + "\n"
+	if _, err := f.WriteString(liveTurn); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	var got []core.PassiveKeyboardEvent
+	for len(got) < 3 {
+		select {
+		case ev := <-events:
+			if strings.Contains(ev.Text, "Старое сообщение") {
+				t.Fatalf("replayed historical turn before connect: %+v", ev)
+			}
+			got = append(got, ev)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for Codex keyboard turn events, got %+v", got)
+		}
+	}
+	if got[0].Kind != core.EventInterTickProgress || got[0].Text != "Проверяю статус колонки..." {
+		t.Fatalf("unexpected progress event: %+v", got[0])
+	}
+	if got[1].Kind != core.EventAssistantDelta || got[1].Text != "Привет, Антон! Я на связи вслух." || got[1].UserTranscript != "скажи мне что-нибудь" {
+		t.Fatalf("unexpected delta event: %+v", got[1])
+	}
+	if got[2].Kind != core.EventTurnCompleted || got[2].Text != "Привет, Антон! Я на связи вслух." || got[2].TurnID != "22222222-2222-4222-8222-222222222222" {
+		t.Fatalf("unexpected completed event: %+v", got[2])
+	}
 }

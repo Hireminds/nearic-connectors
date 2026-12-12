@@ -186,7 +186,13 @@ func syncDaemonForOutcome(q core.RuntimeRequest, result core.RuntimeResult) {
 		if q.Platform == "codex" || q.Platform == "claude" || q.Platform == "portable" || q.Platform == "terminal" {
 			_ = core.StartVoiceBridgeBackground("")
 		}
-	case "signed_out", "access_revoked":
+	case "status", "voice_settings":
+		if sid, _ := result["sessionId"].(string); strings.TrimSpace(sid) != "" {
+			if q.Platform == "codex" || q.Platform == "claude" || q.Platform == "portable" || q.Platform == "terminal" {
+				_ = core.StartVoiceBridgeBackground("")
+			}
+		}
+	case "logged_out", "signed_out", "access_revoked":
 		core.StopVoiceBridgeDaemon()
 	}
 }
@@ -234,7 +240,9 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 	stopOnly := false
 	autoExit := false
 	jsonOut := false
-	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--stop] [--check] [--json]"
+	wsHeadersOnly := false
+	forceRefresh := false
+	const usage = "usage: nearic voice-bridge [--adapter auto|codex|claude_code] [--daemon] [--auto-exit] [--ensure] [--stop] [--check] [--ws-headers] [--force-refresh] [--json]"
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--daemon":
@@ -246,6 +254,10 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 			stopOnly = true
 		case "--check":
 			checkOnly = true
+		case "--ws-headers":
+			wsHeadersOnly = true
+		case "--force-refresh":
+			forceRefresh = true
 		case "--json":
 			jsonOut = true
 		case "--adapter":
@@ -275,6 +287,30 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 	runtime, err := core.NewRuntime(origin, client)
 	if err != nil {
 		return err
+	}
+
+	if wsHeadersOnly {
+		endpoint := os.Getenv("NEARIC_VOICE_WS_URL")
+		if endpoint == "" {
+			endpoint = runtime.VoiceBridgeEndpoint()
+		}
+		hdrs, herr := runtime.BuildSignedVoiceWSHeaders(ctx, endpoint, forceRefresh)
+		if herr != nil {
+			outcomeName := "temporarily_unavailable"
+			if errors.Is(herr, core.ErrVoiceAuthRevoked) {
+				outcomeName = "auth_revoked"
+			} else if errors.Is(herr, core.ErrVoiceAuthRequired) {
+				outcomeName = "authentication_required"
+			}
+			return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{
+				"outcome": outcomeName,
+			})
+		}
+		return json.NewEncoder(os.Stdout).Encode(core.RuntimeResult{
+			"outcome": "ok",
+			"wsUrl":   endpoint,
+			"headers": hdrs,
+		})
 	}
 
 	if ensureOnly {

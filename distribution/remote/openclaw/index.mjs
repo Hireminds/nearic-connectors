@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
@@ -115,7 +115,7 @@ function encodeMaskedWsFrame(opcode, payloadBuf) {
   return out;
 }
 
-function openNodeBridgeSocket(wsUrl, token, handlers) {
+function openNodeBridgeSocket(wsUrl, authOrHeaders, handlers) {
   const parsed = new URL(wsUrl);
   const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
   const mod = isSecure ? https : http;
@@ -124,6 +124,9 @@ function openNodeBridgeSocket(wsUrl, token, handlers) {
   const targetPath = (!parsed.pathname || parsed.pathname === "/")
     ? "/connector/v1/voice/bridge" + parsed.search
     : parsed.pathname + parsed.search;
+  const extraHeaders = typeof authOrHeaders === "string"
+    ? { Authorization: `Bearer ${authOrHeaders}` }
+    : (authOrHeaders && typeof authOrHeaders === "object" ? authOrHeaders : {});
 
   let socket = null;
   let closed = false;
@@ -166,7 +169,7 @@ function openNodeBridgeSocket(wsUrl, token, handlers) {
       Connection: "Upgrade",
       "Sec-WebSocket-Key": key,
       "Sec-WebSocket-Version": "13",
-      Authorization: `Bearer ${token}`,
+      ...extraHeaders,
     },
   });
 
@@ -334,6 +337,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
   const {
     wsUrl,
     getAccessToken,
+    getUpgradeAuth,
     reconnectDelayMs = 150,
     maxReconnectDelayMs = 5000,
     pendingCompletionTtlMs = 30_000,
@@ -448,6 +452,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     if (!slot || !slot.busy) {
       slot = {
         busy: true,
+        voiceInitiated: true,
         inTool: false,
         pinnedNearicSessionId: pinnedSessionId,
         voiceTurnId: turnId,
@@ -501,6 +506,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
           sessionId: binding.gatewaySessionId,
         });
         slot.busy = true;
+        slot.voiceInitiated = true;
         slot.pinnedNearicSessionId = pinnedSessionId;
         slot.voiceTurnId = turnId;
         slot.fullText = "";
@@ -544,6 +550,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     }
     const mode = slot.busy ? "steer" : "idle";
     slot.busy = true;
+    slot.voiceInitiated = true;
     slot.pinnedNearicSessionId = pinnedSessionId;
     slot.voiceTurnId = turnId;
     slot.fullText = "";
@@ -586,6 +593,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
         continue;
       }
       slot.busy = true;
+      slot.voiceInitiated = true;
       slot.pinnedNearicSessionId = nextQueued.pinnedSessionId;
       slot.voiceTurnId = nextQueued.turnId;
       slot.fullText = "";
@@ -613,11 +621,37 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     slot.busy = false;
   }
 
+  function findBindingByGatewaySession(gwSessionId) {
+    for (const b of bindings.values()) {
+      if (b.gatewaySessionId === gwSessionId) return b;
+    }
+    return null;
+  }
+
   function handleGatewayAgentEvent(event) {
     const gwSessionId = event?.sessionId;
     if (!id(gwSessionId)) return;
-    const slot = activeRunsByGatewaySession.get(gwSessionId);
-    if (!slot || !slot.busy) return;
+    let slot = activeRunsByGatewaySession.get(gwSessionId);
+    if (!slot || !slot.busy) {
+      const bound = findBindingByGatewaySession(gwSessionId);
+      if (!bound) return;
+      if (event.stream === "lifecycle" && (event.phase === "end" || event.phase === "error") &&
+          typeof event.fullText !== "string") {
+        return;
+      }
+      slot = {
+        busy: true,
+        voiceInitiated: false,
+        inTool: false,
+        pinnedNearicSessionId: bound.nearicSessionId,
+        voiceTurnId: randomUUID().toLowerCase(),
+        fullText: "",
+        toolWaiters: [],
+        queue: [],
+      };
+      activeRunsByGatewaySession.set(gwSessionId, slot);
+    }
+    const originMeta = slot.voiceInitiated ? {} : { origin: "keyboard" };
 
     if (event.stream === "tool") {
       if (event.phase === "start") {
@@ -625,6 +659,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
         if (typeof event.commentary === "string" && event.commentary.trim()) {
           sendJson({
             type: "bridge.agent.event",
+            ...originMeta,
             sessionId: slot.pinnedNearicSessionId,
             turnId: slot.voiceTurnId,
             kind: "inter_tick_progress",
@@ -644,6 +679,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       if (event.phase === "commentary" && typeof event.text === "string" && event.text.trim()) {
         sendJson({
           type: "bridge.agent.event",
+          ...originMeta,
           sessionId: slot.pinnedNearicSessionId,
           turnId: slot.voiceTurnId,
           kind: "inter_tick_progress",
@@ -654,6 +690,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
         slot.fullText += event.delta;
         sendJson({
           type: "bridge.agent.event",
+          ...originMeta,
           sessionId: slot.pinnedNearicSessionId,
           turnId: slot.voiceTurnId,
           kind: "assistant_delta",
@@ -667,12 +704,17 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     if (event.stream === "lifecycle" && (event.phase === "end" || event.phase === "error")) {
       const finalKind = event.phase === "error" ? "turn_failed" : "turn_completed";
       const fullText = typeof event.fullText === "string" ? event.fullText : slot.fullText;
+      if (!slot.voiceInitiated && !fullText && finalKind === "turn_completed") {
+        slot.busy = false;
+        return;
+      }
       const completedTurnId = slot.voiceTurnId;
       const seq = nextSeq(completedTurnId);
       seqByTurn.delete(completedTurnId);
 
       sendJson({
         type: "bridge.agent.event",
+        ...originMeta,
         sessionId: slot.pinnedNearicSessionId,
         turnId: completedTurnId,
         kind: finalKind,
@@ -706,20 +748,32 @@ export function createOpenClawVoiceBridge(hostControl, options) {
   async function connectLoop(forceRefresh = false) {
     if (stopped || state === "auth_revoked") return;
     state = "connecting";
-    let token = null;
+    let upgradeUrl = wsUrl;
+    let authPayload = null;
     try {
-      token = await getAccessToken({ forceRefresh });
+      if (typeof getUpgradeAuth === "function") {
+        const resolved = await getUpgradeAuth({ forceRefresh });
+        if (!resolved) {
+          state = "auth_revoked";
+          stopped = true;
+          return;
+        }
+        upgradeUrl = resolved.wsUrl || wsUrl;
+        authPayload = resolved.headers || resolved.token || null;
+      } else {
+        authPayload = await getAccessToken({ forceRefresh });
+      }
     } catch {
       state = "disconnected";
       scheduleReconnect();
       return;
     }
-    if (!token) {
+    if (!authPayload) {
       state = "auth_revoked";
       stopped = true;
       return;
     }
-    const sock = openNodeBridgeSocket(wsUrl, token, {
+    const sock = openNodeBridgeSocket(upgradeUrl, authPayload, {
       onOpen() {
         sendHello();
       },

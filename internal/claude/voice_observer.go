@@ -1,0 +1,408 @@
+package claude
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Hireminds/nearic-connectors/internal/core"
+)
+
+func (w *claudeSessionWorker) isBusy() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.busy || len(w.queue) > 0
+}
+
+// IsVoiceTurnActive reports whether a voice-initiated turn is currently executing on the conversation.
+func (a *VoiceAdapter) IsVoiceTurnActive(convID string) bool {
+	norm := strings.ToLower(strings.TrimSpace(convID))
+	a.mu.Lock()
+	w := a.workers[norm]
+	a.mu.Unlock()
+	return w != nil && w.isBusy()
+}
+
+func (a *VoiceAdapter) stopAllObservers() {
+	a.obsMu.Lock()
+	defer a.obsMu.Unlock()
+	for k, cancel := range a.observers {
+		delete(a.observers, k)
+		cancel()
+	}
+}
+
+// SyncObservedBindings watches local Claude Code conversation JSONL files for bound sessions
+// so keyboard-initiated turns stream speech events to Nearic BOX without duplicating voice turns.
+func (a *VoiceAdapter) SyncObservedBindings(
+	ctx context.Context,
+	bindings []core.BindingTarget,
+	sink core.PassiveTurnEventSink,
+) {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	if closed || sink == nil {
+		a.stopAllObservers()
+		return
+	}
+
+	desired := make(map[string]core.BindingTarget, len(bindings))
+	for _, b := range bindings {
+		convID := strings.TrimSpace(b.ConversationID)
+		if !core.ValidClaudeConversationID(convID) || strings.TrimSpace(b.SessionID) == "" {
+			continue
+		}
+		b.ConversationID = convID
+		b.SessionID = strings.ToLower(strings.TrimSpace(b.SessionID))
+		key := b.SessionID + ":" + strings.ToLower(convID)
+		desired[key] = b
+	}
+
+	a.obsMu.Lock()
+	if a.observers == nil {
+		a.observers = make(map[string]context.CancelFunc)
+	}
+	for k, cancel := range a.observers {
+		if _, keep := desired[k]; !keep {
+			delete(a.observers, k)
+			cancel()
+		}
+	}
+	for k, target := range desired {
+		if _, running := a.observers[k]; running {
+			continue
+		}
+		watchCtx, cancel := context.WithCancel(ctx)
+		a.observers[k] = cancel
+		go a.watchConversationJSONL(watchCtx, target, sink)
+	}
+	a.obsMu.Unlock()
+}
+
+func findClaudeTranscriptFile(convID string) string {
+	var roots []string
+	if cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
+		roots = append(roots, filepath.Join(cfgDir, "projects"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, filepath.Join(home, ".claude", "projects"))
+	}
+	targetName := strings.ToLower(convID) + ".jsonl"
+	var found string
+	var latestMod time.Time
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if strings.ToLower(d.Name()) == targetName {
+				if info, ierr := d.Info(); ierr == nil {
+					if found == "" || info.ModTime().After(latestMod) {
+						found = path
+						latestMod = info.ModTime()
+					}
+				} else if found == "" {
+					found = path
+				}
+			}
+			return nil
+		})
+	}
+	return found
+}
+
+type claudePassiveTurnState struct {
+	turnID        string
+	userText      string
+	pendingMsgID  string
+	pendingText   string
+	pendingAt     time.Time
+	seenProgress  map[string]bool
+	seenCompleted map[string]bool
+}
+
+func (s *claudePassiveTurnState) reset() {
+	s.turnID = ""
+	s.userText = ""
+	s.pendingMsgID = ""
+	s.pendingText = ""
+	s.pendingAt = time.Time{}
+	s.seenProgress = make(map[string]bool)
+	s.seenCompleted = make(map[string]bool)
+}
+
+func (s *claudePassiveTurnState) ensureTurnID() string {
+	if s.turnID == "" {
+		s.turnID = core.NewOperationID()
+	}
+	if s.seenProgress == nil {
+		s.seenProgress = make(map[string]bool)
+	}
+	if s.seenCompleted == nil {
+		s.seenCompleted = make(map[string]bool)
+	}
+	return s.turnID
+}
+
+func (s *claudePassiveTurnState) flushPendingFinalIfDue(now time.Time, sessionID string, sink core.PassiveTurnEventSink) {
+	if s.pendingText == "" || s.pendingAt.IsZero() || now.Sub(s.pendingAt) < 320*time.Millisecond {
+		return
+	}
+	txt := s.pendingText
+	msgID := s.pendingMsgID
+	s.pendingText = ""
+	s.pendingMsgID = ""
+	s.pendingAt = time.Time{}
+	tid := s.ensureTurnID()
+	if s.seenCompleted[msgID+":"+txt] {
+		return
+	}
+	s.seenCompleted[msgID+":"+txt] = true
+	sink(core.PassiveKeyboardEvent{
+		SessionID:      sessionID,
+		TurnID:         tid,
+		UserTranscript: s.userText,
+		Kind:           core.EventAssistantDelta,
+		Text:           txt,
+	})
+	sink(core.PassiveKeyboardEvent{
+		SessionID:      sessionID,
+		TurnID:         tid,
+		UserTranscript: s.userText,
+		Kind:           core.EventTurnCompleted,
+		Text:           txt,
+	})
+	s.reset()
+}
+
+func (a *VoiceAdapter) watchConversationJSONL(
+	ctx context.Context,
+	target core.BindingTarget,
+	sink core.PassiveTurnEventSink,
+) {
+	path := findClaudeTranscriptFile(target.ConversationID)
+	var offset int64
+	if path != "" {
+		if st, err := os.Stat(path); err == nil {
+			offset = st.Size()
+		}
+	}
+
+	var partial bytes.Buffer
+	state := &claudePassiveTurnState{}
+	state.reset()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if a.IsVoiceTurnActive(target.ConversationID) {
+				state.reset()
+			} else {
+				state.flushPendingFinalIfDue(now, target.SessionID, sink)
+			}
+		}
+
+		if path == "" {
+			path = findClaudeTranscriptFile(target.ConversationID)
+			if path == "" {
+				continue
+			}
+			offset = 0
+		}
+
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if st.Size() < offset {
+			offset = 0
+			partial.Reset()
+		}
+		if st.Size() == offset {
+			continue
+		}
+
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			continue
+		}
+		chunk, err := io.ReadAll(io.LimitReader(f, 2*1024*1024))
+		_ = f.Close()
+		if len(chunk) == 0 && err != nil {
+			continue
+		}
+		offset += int64(len(chunk))
+		partial.Write(chunk)
+
+		voiceActive := a.IsVoiceTurnActive(target.ConversationID)
+		now := time.Now()
+		for {
+			raw := partial.Bytes()
+			nl := bytes.IndexByte(raw, '\n')
+			if nl < 0 {
+				break
+			}
+			line := append([]byte(nil), raw[:nl]...)
+			partial.Next(nl + 1)
+			if voiceActive {
+				state.reset()
+				continue
+			}
+			a.consumeClaudeTranscriptLine(target.SessionID, line, now, state, sink)
+		}
+	}
+}
+
+func (a *VoiceAdapter) consumeClaudeTranscriptLine(
+	sessionID string,
+	line []byte,
+	now time.Time,
+	state *claudePassiveTurnState,
+	sink core.PassiveTurnEventSink,
+) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return
+	}
+	var entry struct {
+		Type    string `json:"type"`
+		UUID    string `json:"uuid"`
+		Message struct {
+			ID         string          `json:"id"`
+			Role       string          `json:"role"`
+			StopReason string          `json:"stop_reason"`
+			Content    json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &entry) != nil {
+		return
+	}
+
+	parseContent := func(raw json.RawMessage) (text string, hasToolUse bool, hasToolResult bool) {
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			return strings.TrimSpace(str), false, false
+		}
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &blocks) != nil {
+			return "", false, false
+		}
+		var parts []string
+		for _, b := range blocks {
+			switch b.Type {
+			case "tool_use":
+				hasToolUse = true
+			case "tool_result":
+				hasToolResult = true
+			case "text":
+				if t := strings.TrimSpace(b.Text); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n")), hasToolUse, hasToolResult
+	}
+
+	switch entry.Type {
+	case "user":
+		txt, _, hasToolResult := parseContent(entry.Message.Content)
+		if !hasToolResult && txt != "" {
+			state.reset()
+			state.ensureTurnID()
+			state.userText = txt
+		}
+
+	case "assistant":
+		txt, hasToolUse, _ := parseContent(entry.Message.Content)
+		if entry.Message.StopReason == "tool_use" {
+			hasToolUse = true
+		}
+		msgID := entry.Message.ID
+		if msgID == "" {
+			msgID = entry.UUID
+		}
+
+		if hasToolUse {
+			progressTxt := txt
+			if progressTxt == "" && state.pendingText != "" {
+				progressTxt = state.pendingText
+			}
+			state.pendingText = ""
+			state.pendingMsgID = ""
+			state.pendingAt = time.Time{}
+			if progressTxt == "" {
+				return
+			}
+			tid := state.ensureTurnID()
+			pkey := msgID + ":" + progressTxt
+			if state.seenProgress[pkey] {
+				return
+			}
+			state.seenProgress[pkey] = true
+			sink(core.PassiveKeyboardEvent{
+				SessionID:      sessionID,
+				TurnID:         tid,
+				UserTranscript: state.userText,
+				Kind:           core.EventInterTickProgress,
+				Text:           progressTxt,
+			})
+			return
+		}
+
+		if txt == "" {
+			return
+		}
+
+		if entry.Message.StopReason == "end_turn" || entry.Message.StopReason == "stop_sequence" {
+			state.pendingText = ""
+			state.pendingMsgID = ""
+			state.pendingAt = time.Time{}
+			tid := state.ensureTurnID()
+			ckey := msgID + ":" + txt
+			if state.seenCompleted[ckey] {
+				return
+			}
+			state.seenCompleted[ckey] = true
+			sink(core.PassiveKeyboardEvent{
+				SessionID:      sessionID,
+				TurnID:         tid,
+				UserTranscript: state.userText,
+				Kind:           core.EventAssistantDelta,
+				Text:           txt,
+			})
+			sink(core.PassiveKeyboardEvent{
+				SessionID:      sessionID,
+				TurnID:         tid,
+				UserTranscript: state.userText,
+				Kind:           core.EventTurnCompleted,
+				Text:           txt,
+			})
+			state.reset()
+			return
+		}
+
+		// StopReason is empty/null (intermediate content-block flush): hold briefly to see if tool_use follows.
+		state.ensureTurnID()
+		state.pendingMsgID = msgID
+		state.pendingText = txt
+		state.pendingAt = now
+	}
+}

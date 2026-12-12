@@ -138,6 +138,9 @@ type VoiceAdapter struct {
 	activeByConv  map[string]*activeCodexTurn
 	queueByConv   map[string][]queuedCodexTurn
 	closed        bool
+
+	obsMu     sync.Mutex
+	observers map[string]context.CancelFunc
 }
 
 type rpcWireReply struct {
@@ -182,6 +185,7 @@ func (a *VoiceAdapter) Close() error {
 	}
 	a.mu.Unlock()
 	a.baseCancel()
+	a.stopAllObservers()
 	if tr != nil {
 		return tr.Close()
 	}
