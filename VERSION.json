@@ -1,7 +1,11 @@
 {
-  "revision": "fb9d85564dd7a2f45c9ee116d3ab79ece9f38fd4",
-  "version": "0.5.0-preview.gfb9d85564dd7",
-  "endpoint": "https://nearic.ru/connector/mcp",
-  "scope": "nearic:sessions",
-  "marketplace": "nearic"
+  "revision": "a9ea156e765fca75ba17d771b8d7d13e41b297ac",
+  "version": "0.5.1-preview.ga9ea156e765f",
+  "go": "go1.27.4",
+  "binaries": {
+    "linux-amd64": "b9636f7f3a34b17ba04367bf2ea94e9e6831c88073cf278de2dbe8251ade3b89",
+    "linux-arm64": "f69285232af9ecae7509db7cd052d65f20a80f9afa1d33f260a0e08f68150c41",
+    "darwin-amd64": "92759420c30bb3df476550e395bc2145190c11a73613d23f69e43e597484b50a",
+    "darwin-arm64": "b9e6d8a07f63f9b652ab8cc05e71353e11088959c0483be4ce30752bc66d0c2b"
+  }
 }

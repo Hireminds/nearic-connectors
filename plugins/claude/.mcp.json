@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "nearic": {
-      "type": "http",
-      "url": "https://nearic.ru/connector/mcp"
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nearic", "mcp"]
     }
   }
 }
