@@ -1,5 +1,5 @@
 // macOS ships JavaScript for Automation independently of the developer tools.
-var TOOL_PATTERN = /^mcp__(?:plugin_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|claude_ai_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|[Nn]earic)__nearic_(?:use|session_status|sessions|continue|cancel|status|disconnect|logout)$/;
+var TOOL_PATTERN = /^mcp__(?:plugin_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|claude_ai_[A-Za-z0-9_-]*[Nn]earic[A-Za-z0-9_-]*|[Nn]earic)__nearic_(?:use|session_status|sessions|continue|cancel|status|disconnect|logout|voice_settings|box_demo)$/;
 
 function run() {
     ObjC.import("Foundation");
