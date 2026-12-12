@@ -1,6 +1,6 @@
 {
   "name": "nearic",
-  "version": "0.5.1-preview.ga9ea156e765f",
+  "version": "0.5.2-preview.g690bceff3fc0",
   "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
   "author": {
     "name": "Nearic",
@@ -30,7 +30,7 @@
       "Ping my Nearic BOX and report firmware and uptime"
     ],
     "brandColor": "#070809",
-    "composerIcon": "./assets/nearic-icon.svg",
-    "logo": "./assets/nearic-icon.svg"
+    "composerIcon": "./assets/nearic-mark.svg",
+    "logo": "./assets/nearic-mark.svg"
   }
 }
