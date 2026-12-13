@@ -121,10 +121,17 @@ type queuedClaudeTurn struct {
 	emit core.VoiceTurnEventSink
 }
 
+const (
+	defaultClaudeSteerToolWait = 800 * time.Millisecond
+	defaultClaudeInterruptWait = 10 * time.Second
+)
+
 type claudeSessionWorker struct {
-	convID  string
-	proc    StreamProcess
-	writeMu sync.Mutex
+	convID        string
+	proc          StreamProcess
+	steerToolWait time.Duration
+	interruptWait time.Duration
+	writeMu       sync.Mutex
 
 	mu            sync.Mutex
 	busy          bool
@@ -159,6 +166,8 @@ type VoiceAdapter struct {
 	channelDisabled bool
 	channelTimeout  time.Duration
 	confirmWindow   time.Duration
+	steerToolWait   time.Duration
+	interruptWait   time.Duration
 	chMu            sync.Mutex
 	chConvs         map[string]*channelConv
 }
@@ -178,6 +187,8 @@ func NewVoiceAdapterWithDir(spawn func(ctx context.Context, conversationID, proj
 		workers:        make(map[string]*claudeSessionWorker),
 		channelTimeout: defaultChannelTimeout,
 		confirmWindow:  defaultConfirmWindow,
+		steerToolWait:  defaultClaudeSteerToolWait,
+		interruptWait:  defaultClaudeInterruptWait,
 		chConvs:        make(map[string]*channelConv),
 	}
 }
@@ -235,9 +246,15 @@ func (a *VoiceAdapter) ensureWorker(_ context.Context, convID, projectDir string
 	if err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	steerWait := a.steerToolWait
+	intWait := a.interruptWait
+	a.mu.Unlock()
 	w := &claudeSessionWorker{
-		convID: norm,
-		proc:   proc,
+		convID:        norm,
+		proc:          proc,
+		steerToolWait: steerWait,
+		interruptWait: intWait,
 	}
 	w.toolCond = sync.NewCond(&w.mu)
 	w.idleCond = sync.NewCond(&w.mu)
@@ -389,6 +406,16 @@ func (w *claudeSessionWorker) deliver(
 				"subtype": "interrupt",
 			},
 		})
+		intDur := w.interruptWait
+		if intDur <= 0 {
+			intDur = defaultClaudeInterruptWait
+		}
+		intDeadline := time.Now().Add(intDur)
+		intTimer := time.AfterFunc(intDur, func() {
+			w.mu.Lock()
+			w.idleCond.Broadcast()
+			w.mu.Unlock()
+		})
 		stopIdleWake := context.AfterFunc(ctx, func() {
 			w.mu.Lock()
 			w.idleCond.Broadcast()
@@ -396,8 +423,12 @@ func (w *claudeSessionWorker) deliver(
 		})
 		w.mu.Lock()
 		for w.busy && !w.closed && ctx.Err() == nil {
+			if !time.Now().Before(intDeadline) {
+				break
+			}
 			w.idleCond.Wait()
 		}
+		intTimer.Stop()
 		stopIdleWake()
 		if ctx.Err() != nil {
 			w.mu.Unlock()
@@ -406,6 +437,11 @@ func (w *claudeSessionWorker) deliver(
 		if w.closed {
 			w.mu.Unlock()
 			return core.DeliveryRuntimeOffline, io.ErrClosedPipe
+		}
+		if w.busy {
+			w.queue = append(w.queue, queuedClaudeTurn{turn: turn, emit: emit})
+			w.mu.Unlock()
+			return core.DeliveryQueued, nil
 		}
 
 		w.busy = true
@@ -422,15 +458,29 @@ func (w *claudeSessionWorker) deliver(
 		}
 		return core.DeliveryInterruptedAndStarted, nil
 
-	default: // PolicySteer: wait for all active tool steps to complete before injecting user message!
+	default: // PolicySteer: wait up to steerToolWait for active tool steps to complete, otherwise queue without blocking ACK.
+		waitDur := w.steerToolWait
+		if waitDur <= 0 {
+			waitDur = defaultClaudeSteerToolWait
+		}
+		deadline := time.Now().Add(waitDur)
+		wakeTimer := time.AfterFunc(waitDur, func() {
+			w.mu.Lock()
+			w.toolCond.Broadcast()
+			w.mu.Unlock()
+		})
 		stopToolWake := context.AfterFunc(ctx, func() {
 			w.mu.Lock()
 			w.toolCond.Broadcast()
 			w.mu.Unlock()
 		})
 		for w.activeTools > 0 && w.busy && !w.closed && ctx.Err() == nil {
+			if !time.Now().Before(deadline) {
+				break
+			}
 			w.toolCond.Wait()
 		}
+		wakeTimer.Stop()
 		stopToolWake()
 		if ctx.Err() != nil {
 			w.mu.Unlock()
@@ -439,6 +489,11 @@ func (w *claudeSessionWorker) deliver(
 		if w.closed {
 			w.mu.Unlock()
 			return core.DeliveryRuntimeOffline, io.ErrClosedPipe
+		}
+		if w.activeTools > 0 && w.busy {
+			w.queue = append(w.queue, queuedClaudeTurn{turn: turn, emit: emit})
+			w.mu.Unlock()
+			return core.DeliveryQueued, nil
 		}
 		w.busy = true
 		w.resetTurnBuffersLocked(emit)

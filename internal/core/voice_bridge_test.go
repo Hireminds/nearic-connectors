@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -873,5 +874,212 @@ func TestVoiceBridgeResendsHelloForChangedSession(t *testing.T) {
 				t.Fatal("unnecessary hello for unchanged session")
 			}
 		})
+	}
+}
+
+func TestVoiceBridgePreservesBindingsAndSurvivesTransientRouteStatusTimeout(t *testing.T) {
+	item := BridgeSessionBinding{
+		SessionID:        NewOperationID(),
+		SourceKey:        NewOperationID(),
+		ContextKey:       NewOperationID(),
+		Platform:         "codex",
+		ConversationID:   NewOperationID(),
+		VoiceWakeCapable: true,
+	}
+
+	var snapMu sync.Mutex
+	currentSnap := VoiceBridgeStateSnapshot{
+		Bindings: nil,
+		UnresolvedRoutes: []UnresolvedVoiceRoute{{
+			SourceKey:  item.SourceKey,
+			ContextKey: item.ContextKey,
+			Platform:   "codex",
+		}},
+	}
+	var zeroExits atomic.Int32
+	turnHold := make(chan struct{})
+	turnStarted := make(chan struct{}, 1)
+
+	adapter := &stubVoiceAdapter{
+		kind: AdapterAuto,
+		onDeliver: func(_ context.Context, _ BindingTarget, _ InboundVoiceTurn, emit VoiceTurnEventSink) (VoiceDeliveryStatus, error) {
+			select {
+			case turnStarted <- struct{}{}:
+			default:
+			}
+			<-turnHold
+			emit(EventTurnCompleted, "done")
+			return DeliveryInjectedSteer, nil
+		},
+	}
+
+	b, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Adapter:              adapter,
+		AuthProvider:         func(context.Context) (VoiceBridgeAuth, error) { return VoiceBridgeAuth{}, nil },
+		InitialSessions:      []BridgeSessionBinding{item},
+		ExitWhenZeroSessions: true,
+		UnresolvedRetryDelay: 20 * time.Millisecond,
+		ReloadLocalSnapshot: func(context.Context) (VoiceBridgeStateSnapshot, error) {
+			snapMu.Lock()
+			defer snapMu.Unlock()
+			return currentSnap, nil
+		},
+		OnZeroSessions: func() {
+			zeroExits.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	_ = server.SetDeadline(time.Now().Add(4 * time.Second))
+	ws := &wsClientConn{conn: client}
+	peer := &testWsPeer{conn: server, br: bufio.NewReader(server)}
+	b.mu.Lock()
+	b.activeWs = ws
+	b.state = BridgeReady
+	b.mu.Unlock()
+
+	// 1. Start an in-flight turn, then trigger bridge.sessions.sync while route status times out.
+	deliverRaw, _ := json.Marshal(map[string]any{
+		"type":       "bridge.turn.deliver",
+		"turnId":     NewOperationID(),
+		"sessionId":  item.SessionID,
+		"transcript": "проверь статус",
+	})
+	if err := b.handleServerJSON(context.Background(), ws, deliverRaw, nil); err != nil {
+		t.Fatal(err)
+	}
+	<-turnStarted
+
+	syncRaw, _ := json.Marshal(map[string]any{
+		"type":             "bridge.sessions.sync",
+		"activeSessionIds": []string{item.SessionID},
+	})
+	if err := b.handleServerJSON(context.Background(), ws, syncRaw, nil); err != nil {
+		t.Fatalf("transient route timeout must not return ErrVoiceNoBoundSessions: %v", err)
+	}
+
+	b.mu.Lock()
+	preservedCount := len(b.bindings)
+	autoExitArmed := b.shouldAutoExit
+	b.mu.Unlock()
+	if preservedCount != 1 || autoExitArmed {
+		t.Fatalf("expected binding preserved and shouldAutoExit=false, got bindings=%d autoExit=%v", preservedCount, autoExitArmed)
+	}
+
+	// 2. Finish the in-flight turn; activeWs must remain open and OnZeroSessions must stay 0.
+	close(turnHold)
+	ev1 := peer.readJSON(t)
+	ev2 := peer.readJSON(t)
+	if (ev1["type"] != "bridge.agent.event" && ev2["type"] != "bridge.agent.event") ||
+		(ev1["type"] != "bridge.turn.ack" && ev2["type"] != "bridge.turn.ack") {
+		t.Fatalf("expected completion event and ack, got %v and %v", ev1, ev2)
+	}
+	if zeroExits.Load() != 0 {
+		t.Fatalf("expected 0 auto-exits, got %d", zeroExits.Load())
+	}
+}
+
+func TestVoiceBridgeResolvesInitialUnresolvedRoutesInBackground(t *testing.T) {
+	serverDone := make(chan struct{})
+	defer close(serverDone)
+	peers := make(chan *testWsPeer, 2)
+	wsURL := startTestBridgeServer(t, 0, func(p *testWsPeer) {
+		peers <- p
+		<-serverDone
+	})
+
+	item := BridgeSessionBinding{
+		SessionID:        NewOperationID(),
+		SourceKey:        NewOperationID(),
+		ContextKey:       NewOperationID(),
+		Platform:         "codex",
+		ConversationID:   NewOperationID(),
+		VoiceWakeCapable: true,
+	}
+
+	var snapMu sync.Mutex
+	currentSnap := VoiceBridgeStateSnapshot{
+		UnresolvedRoutes: []UnresolvedVoiceRoute{{
+			SourceKey:  item.SourceKey,
+			ContextKey: item.ContextKey,
+			Platform:   "codex",
+		}},
+	}
+	var zeroExits atomic.Int32
+
+	b, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint:                wsURL,
+		Adapter:                 &stubVoiceAdapter{kind: AdapterAuto},
+		AuthProvider:            func(context.Context) (VoiceBridgeAuth, error) { return VoiceBridgeAuth{BearerToken: "ok"}, nil },
+		InitialUnresolvedRoutes: currentSnap.UnresolvedRoutes,
+		UnresolvedRetryDelay:    20 * time.Millisecond,
+		ExitWhenZeroSessions:    true,
+		ReloadLocalSnapshot: func(context.Context) (VoiceBridgeStateSnapshot, error) {
+			snapMu.Lock()
+			defer snapMu.Unlock()
+			return currentSnap, nil
+		},
+		OnZeroSessions: func() {
+			zeroExits.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- b.Run(ctx) }()
+
+	peer := <-peers
+	hello0 := peer.readJSON(t)
+	if hello0["type"] != "bridge.hello" || len(hello0["sessions"].([]any)) != 0 {
+		t.Fatalf("expected initial empty hello while route is unresolved, got %v", hello0)
+	}
+	if err := peer.writeJSON(map[string]any{"type": "bridge.ready", "acceptedSessions": []any{}}); err != nil {
+		t.Fatal(err)
+	}
+	// Even if server sends bridge.sessions.sync while route is still unresolved, daemon must not exit.
+	if err := peer.writeJSON(map[string]any{"type": "bridge.sessions.sync", "activeSessionIds": []string{item.SessionID}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Network recovers: background retry resolves item and sends updated bridge.hello.
+	snapMu.Lock()
+	currentSnap = VoiceBridgeStateSnapshot{Bindings: []BridgeSessionBinding{item}}
+	snapMu.Unlock()
+
+	hello1 := peer.readJSON(t)
+	if hello1["type"] != "bridge.hello" || len(hello1["sessions"].([]any)) != 1 {
+		t.Fatalf("expected background retry to register resolved session, got %v", hello1)
+	}
+	if zeroExits.Load() != 0 {
+		t.Fatalf("unexpected OnZeroSessions during recovery: %d", zeroExits.Load())
+	}
+
+	// Genuine unbind afterwards exits cleanly with status nil and invokes OnZeroSessions once.
+	snapMu.Lock()
+	currentSnap = VoiceBridgeStateSnapshot{}
+	snapMu.Unlock()
+	if err := peer.writeJSON(map[string]any{"type": "bridge.sessions.sync", "activeSessionIds": []string{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case rerr := <-runDone:
+		if rerr != nil {
+			t.Fatalf("expected nil clean exit on genuine zero sessions, got %v", rerr)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for genuine zero-session exit")
+	}
+	if zeroExits.Load() != 1 {
+		t.Fatalf("expected OnZeroSessions called once, got %d", zeroExits.Load())
 	}
 }
