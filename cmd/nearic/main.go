@@ -24,11 +24,19 @@ var version = "development"
 var claudeSessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func main() {
+	core.SetBuildVersion(version)
 	// SIGTERM (StopVoiceBridgeDaemon, launchd, systemd) cancels ctx so the voice bridge clears its
 	// PID records and exits with status 0; a repeated signal falls back to the default action.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	context.AfterFunc(ctx, stop)
+	if len(os.Args) > 1 && os.Args[1] == "wrap" {
+		code, err := core.RunWrapCLI(ctx, os.Args[2:], customServiceClient)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "nearic wrap:", err)
+		}
+		os.Exit(code)
+	}
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "nearic:", err)
 		os.Exit(1)
@@ -36,10 +44,21 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		fmt.Println("nearic --version | voice | voice-bridge | wrap | {admission|check|login} INSTALLATION | codex INSTALLATION [resume THREAD] PROMPT")
+		fmt.Println(core.VoiceCLIUsage)
+		fmt.Println(core.WrapUsage)
+		return nil
+	}
 	if len(args) >= 1 && args[0] == "voice-bridge" {
 		return runVoiceBridge(ctx, args[1:])
 	}
 	if len(args) >= 1 && args[0] == "voice" {
+		if core.IsVoiceCLIAction(args[1:]) {
+			status := core.RuntimeRequest{Action: "status"}
+			populateHostConversationAddress(&status)
+			return core.RunVoiceCLIAction(ctx, args[1:], status, customServiceClient)
+		}
 		return runVoiceSettings(ctx, args[1:])
 	}
 	if len(args) == 1 {
@@ -72,7 +91,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return codex.RunSSH(ctx, os.Stdin, os.Stdout, os.Stderr, version, args)
 	}
-	return errors.New("usage: nearic --version | voice | voice-bridge | {admission|check|login} INSTALLATION | codex INSTALLATION [resume THREAD] PROMPT")
+	return errors.New("usage: nearic --version | voice | voice-bridge | wrap | {admission|check|login} INSTALLATION | codex INSTALLATION [resume THREAD] PROMPT")
 }
 
 func customServiceClient(caFile string) (*http.Client, error) {
@@ -310,6 +329,8 @@ func populateHostConversationAddress(q *core.RuntimeRequest) {
 	portableEnv := hasEnv("NEARIC_CONTEXT_PROFILE", "NEARIC_CONTEXT_ID")
 
 	switch {
+	case os.Getenv("NEARIC_WRAPPED") == "1" && os.Getenv("NEARIC_CONTEXT_PROFILE") != "" && os.Getenv("NEARIC_CONTEXT_ID") != "":
+		q.Platform, q.Profile, q.Conversation = "portable", os.Getenv("NEARIC_CONTEXT_PROFILE"), os.Getenv("NEARIC_CONTEXT_ID")
 	case (claudeEnv && codexEnv) || (portableEnv && (claudeEnv || codexEnv)):
 		q.Platform = "conflict"
 	case claudeEnv:

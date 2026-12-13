@@ -1,6 +1,6 @@
 ---
 name: nearic
-description: Use Nearic CLI to connect this conversation to a Nearic BOX, sign in, choose or transfer a session, check account or device status, continue a request, or disconnect. Use for requests such as “Подключи мою Nearic BOX” and “Пингани мой Nearic”.
+description: Use Nearic CLI to connect this conversation to a Nearic BOX, sign in, choose or transfer a session, check account or device status, continue a request, handle voice turns, or disconnect. Use for requests such as “Подключи мою Nearic BOX” and “Пингани мой Nearic”.
 ---
 
 Use the installed `nearic` command on the execution host. Keep this request on that path, including after an error. Reply in the user's language. Run the requested action directly. Skip routine login and status checks. If the executable is missing, offer the [CLI installation instructions](https://github.com/Hireminds/nearic-connectors/blob/main/distribution/CLI.md) for that host. No plugin is required.
@@ -19,8 +19,9 @@ Use the installed `nearic` command on the execution host. Keep this request on t
 | Stop waiting when asked | `nearic cancel --request-id ID --json` |
 | Detach this conversation, keeping sign-in | `nearic disconnect --json` |
 | Read or change voice progress, mid-work policy, or wake word | `nearic voice [--progress off\|auto\|all] [--policy steer\|queue\|interrupt] [--wake-word ID] --json` |
-| Wait for next spoken turn from BOX in hosts without a native voice adapter | `nearic voice wait --json` |
-| Send spoken reply back to BOX for a turn received via `nearic voice wait` | `nearic voice reply --turn TURN_ID "REPLY" --json` |
+| Wait in the background for one spoken turn in a standalone host | `nearic voice wait --json` |
+| Send a final spoken answer in a standalone host | `nearic voice reply "REPLY" --json` |
+| Give a brief update before a long step in a standalone host | `nearic voice progress "STATUS" --json` |
 | Start or inspect the local voice bridge for open conversations | `nearic voice-bridge [--adapter auto\|codex\|claude_code] [--check] --json` |
 | Sign out all conversations of this CLI profile | `nearic logout --json` |
 
@@ -28,16 +29,21 @@ Confirm the scope before logout if intent is unclear. Logout leaves independent 
 
 ## Manage sessions and keep conversations separate
 
-1. **Automatic per-conversation session vs explicit `--session`:** Run `nearic connect --json` without `--session` for normal use; Nearic Service binds an isolated session to this conversation's host context automatically. Pass `--session NAME` (or a `sessionId` from `nearic sessions --json`) **only** when the owner explicitly names or picks a session — explicit `--session` always takes priority. Once connected, all subsequent commands (`nearic ping --json`, `nearic status --json`, `nearic disconnect --json`) use the active session automatically without repeating `--session`.
-2. **Host conversation context:** Codex and Claude Code supply native conversation context automatically. Other hosts supply an isolated pair of `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID` per conversation, or run inside a dedicated Bash/Zsh shell initialized by Nearic (`NEARIC_SHELL_ID`). Never invent, request, copy, or override a native host ID, and never share one shell across two different conversations or infer a session from the project directory, chat history, or last active chat.
-3. **Transient one-launch shells:** If the host context lasts only one launch, let the owner know that the next launch will need `nearic connect` again, and offer a memorable named session (`nearic connect --session NAME --json`) so they can reattach in one command without signing in again. With no isolated context at all, or on `context_unverified`, stop before dispatch and suggest a dedicated Nearic-enabled Bash/Zsh shell or a host adapter setting `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID`.
-4. **Keep repository and cross-chat memory clean:** Never store session IDs, shell IDs, tokens, or pairing invitations in repository files, `AGENTS.md`, `CLAUDE.md`, or cross-chat global memory. Only this `SKILL.md` file belongs in a repository.
-5. **Natural voice dialogue & clean chat history:** Connecting a conversation (`nearic_use` in plugin hosts or `nearic connect --json` via CLI) automatically starts the local `nearic-bridge` daemon under the hood (and stops it automatically when 0 bound sessions remain on this machine):
-   - In **Codex**, **Claude Code**, and **OpenClaw**, both spoken utterances from BOX and keyboard-typed prompts in the currently active connected conversation stream spoken responses back to BOX automatically — never look for a separate `nearic_speak` tool and never call `nearic voice reply` in those hosts.
-   - In **other local/VPS agent environments** that use this standalone CLI skill without a native plugin/adapter, receive incoming voice turns with `nearic voice wait --json` (returns `turnId` and `transcript`) and send the spoken reply back to BOX with `nearic voice reply --turn TURN_ID "REPLY" --json` (Nearic Service summarizes long/code replies automatically).
-   - Never insert `[voice]` tags or `"details are in chat"` stamps into your response.
-   - When producing a long multi-page specification, Markdown table, or report, finish the document with `2–3` clear concluding sentences stating the main recommendation and next question for the owner so the voice gateway can speak a natural summary.
-   - Use `nearic_voice_settings` (or `nearic voice --progress off|auto|all --json`) when the owner asks to inspect or change voice settings, or when switching `voiceProgress` between a long multi-step refactor (`all` / `auto`) and quiet conversational Q&A (`off`); change `midWorkPolicy` (`steer`, `queue`, `interrupt`) or `wakeWordId` (`nearic`, `claw`, `claude`, `codex`, `tamagent`) only when requested by the owner.
+- Run `nearic connect --json` for this conversation. Use `--session NAME` or a returned session ID only when the owner explicitly chooses it. Later commands use the active binding automatically.
+- Keep the host's native conversation ID, its isolated `NEARIC_CONTEXT_PROFILE` and `NEARIC_CONTEXT_ID` pair, or a dedicated Nearic Bash/Zsh shell (`NEARIC_SHELL_ID`). Never invent, request, copy, or override a native ID. Never share shells across conversations or infer an address from a directory, history, or another chat.
+- If `nearic connect --json` returns `context_unverified` and each command runs in a fresh subshell without native IDs or `NEARIC_CONTEXT_ID`, generate one fresh UUID v4 for this conversation. Keep it only in this conversation's memory. Retry connect and prefix **every** Nearic command here, including background calls, with `NEARIC_CONTEXT_PROFILE=skill NEARIC_CONTEXT_ID=<UUID>` using that same value. Skip this fallback if the owner explicitly chose `--session NAME` or `NEARIC_SHELL_ID` is present.
+- If context remains unverified, stop and suggest a dedicated shell or a host adapter. A transient context needs a new connection on the next launch. Offer a named session for easy reattachment. Never save IDs, tokens, or invitations in repository files, agent instructions, or cross-chat memory. Only this `SKILL.md` belongs in the repository.
+
+## Voice while connected
+
+Connecting starts the local bridge automatically. Choose the first matching case.
+
+1. **`NEARIC_WRAPPED=1`** — the wrapper delivers spoken input. Never call `nearic voice wait`. Answer in chat and send `nearic voice reply "REPLY" --json` for spoken and typed prompts. Before long multi-step work you may send `nearic voice progress "STATUS" --json`.
+2. **Codex, Claude Code, or OpenClaw** — native transport handles spoken and keyboard turns automatically. Never call `nearic voice wait`, `nearic voice reply`, or `nearic voice progress`.
+3. **Other hosts with background commands** — immediately after connecting, start one `nearic voice wait --json` in the background without a timeout. On `voice_turn`, respond to the `transcript` in chat. If interrupted, use `interruptedSpokenPrefix` and `interruptedPlayedMs` to tell what the owner already heard. Send `nearic voice reply "REPLY" --json` and immediately start the next background wait. Send the same reply command for keyboard prompts while connected, leaving the existing wait in place. Use `nearic voice progress "STATUS" --json` sparingly before long steps. Stop listening on `session_disconnected` or `bridge_stopped`.
+4. **Hosts without background commands** — never block chat with a foreground wait. Explain that background voice wake requires launching the agent CLI inside `nearic wrap -- <cmd>`. You can still speak answers with `nearic voice reply "REPLY" --json`.
+
+Never run streaming `nearic voice listen` in a regular shell tool call. Only the owner launches `nearic wrap` from a terminal outside the chat. Keep chat text natural, without `[voice]` tags or "details are in chat" stamps. End long reports with two or three sentences giving the recommendation and next question. Change progress mode, mid-work policy, or wake word only when requested.
 
 ## Guide sign-in
 

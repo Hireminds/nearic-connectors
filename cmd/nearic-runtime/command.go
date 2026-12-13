@@ -60,7 +60,12 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 	thread := os.Getenv("CODEX_THREAD_ID")
 	nativeCodex := present("CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI", "CODEX_TOOL_CALL_ID")
 	portable := present("NEARIC_CONTEXT_PROFILE", "NEARIC_CONTEXT_ID")
+	// `nearic wrap` owns its terminal: a host agent running inside it (and inheriting its own
+	// address variables) is addressed by the wrapper's conversation, which receives voice input.
+	wrapped := os.Getenv("NEARIC_WRAPPED") == "1" && os.Getenv("NEARIC_CONTEXT_PROFILE") != "" && os.Getenv("NEARIC_CONTEXT_ID") != ""
 	switch {
+	case wrapped:
+		q.Platform, q.Profile, q.Conversation = "portable", os.Getenv("NEARIC_CONTEXT_PROFILE"), os.Getenv("NEARIC_CONTEXT_ID")
 	case (claude && nativeCodex) || (portable && (claude || nativeCodex)):
 		q.Platform = "conflict" // Incomplete address, rejected even for profile-wide commands.
 	case claude:

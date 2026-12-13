@@ -58,6 +58,10 @@ def parser():
     voice.add_argument("--wake-word", choices=("nearic", "claw", "claude", "codex", "tamagent"), help="слово активации споттера BOX")
     voice.add_argument("--device", metavar="DEVICE_ID", help="идентификатор BOX")
     voice.add_argument("--json", action="store_true", help="вывести ответ в JSON")
+    voice.add_argument("operation", nargs=argparse.REMAINDER, help="wait, listen, reply или progress с параметрами CLI")
+    wrap = commands.add_parser("wrap", help="запустить CLI с голосовым вводом через PTY", allow_abbrev=False)
+    wrap.add_argument("--session", metavar="NAME_OR_ID")
+    wrap.add_argument("child", nargs=argparse.REMAINDER, help="команда и её аргументы")
     vb = commands.add_parser("voice-bridge", help="запустить фоновый голосовой мост локальных сессий", allow_abbrev=False)
     vb.add_argument("--adapter", choices=("auto", "codex", "claude_code"), default=None, help="целевой локальный рантайм (по умолчанию auto)")
     vb.add_argument("--daemon", action="store_true", help="держать постоянный голосовой мост")
@@ -81,7 +85,7 @@ def connector(args, cli, *, legacy_owner_login=False):
         print("Установите Nearic в разделе «Плагины» приложения. "
               "Затем подключите Nearic через браузер в Codex Desktop или командой nearic login.")
         return
-    voice_command = args.command in ("voice", "voice-bridge")
+    voice_command = args.command in ("voice", "voice-bridge", "wrap")
     chat_command = args.command in ("init", "ping", "mcp") or voice_command
     if legacy_owner_login and sys.platform != "linux":
         cli.error("Прежний nearic owner login для привязки доступен на Linux. Для пинга используйте nearic login.")
@@ -140,6 +144,15 @@ def connector(args, cli, *, legacy_owner_login=False):
             command.extend(["--device", args.device])
         if args.json:
             command.append("--json")
+        if args.operation:
+            if args.operation[0] not in ("wait", "listen", "reply", "progress") or len(command) != 1:
+                cli.error("Укажите голосовую команду отдельно от настроек.")
+            command.extend(args.operation)
+    elif args.command == "wrap":
+        command = ["wrap"]
+        if args.session:
+            command.extend(["--session", args.session])
+        command.extend(args.child)
     elif args.command == "voice-bridge":
         command = ["voice-bridge"]
         if args.adapter:

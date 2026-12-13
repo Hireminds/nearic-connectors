@@ -93,6 +93,16 @@ func parseClaudeNearicContext(raw json.RawMessage) (string, bool) {
 // (Codex via _meta.threadId and Claude Code via PreToolUse nearicContext).
 func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version string,
 	handle func(context.Context, core.RuntimeRequest) core.RuntimeResult) error {
+	return ServeRuntimeWithChannel(ctx, in, out, version, handle, nil)
+}
+
+// ServeRuntimeWithChannel is ServeRuntime with an optional push channel that learns each
+// verified Claude conversation and is closed when stdio ends.
+func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, version string,
+	handle func(context.Context, core.RuntimeRequest) core.RuntimeResult, host ChannelHost) error {
+	if host != nil {
+		defer host.Close()
+	}
 	profile, err := RuntimeProfile()
 	type operation struct {
 		name, action, description string
@@ -115,7 +125,7 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		tools = append(tools, tool{op.name, op.description, schema(nil, op.fields...)})
 		byName[op.name] = op
 	}
-	return serveTools(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
+	return serveToolsHost(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
 		meta := call.Params.Meta
 		rawNearicCtx, hasNearicCtx := call.Params.Arguments["nearicContext"]
 		var request core.RuntimeRequest
@@ -136,6 +146,9 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 				return toolsResult{Outcome: "invalid_arguments"}, false
 			}
 			request = core.RuntimeRequest{Platform: "claude", Profile: claudeProfile, Conversation: claudeSessionID, Action: op.action}
+			if host != nil {
+				host.ObserveConversation("claude", claudeSessionID)
+			}
 		} else {
 			if err != nil || meta.invalid || meta.OpenCodeSession != "" || !threadID.MatchString(meta.ThreadID) {
 				return toolsResult{Outcome: "context_unverified"}, false
@@ -186,5 +199,5 @@ func ServeRuntime(ctx context.Context, in io.Reader, out io.Writer, version stri
 		default:
 			return result, successfulOutcome(outcome)
 		}
-	})
+	}, host)
 }

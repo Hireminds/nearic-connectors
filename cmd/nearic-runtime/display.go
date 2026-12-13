@@ -19,8 +19,12 @@ const help = `Nearic CLI
   nearic cancel                   Отменить запрос
   nearic disconnect               Отключить текущий разговор
   nearic voice                    Настроить озвучивание шагов, политику вброса и имя активации
-  nearic voice wait               Ждать входящую голосовую реплику с BOX (для произвольных сред)
-  nearic voice reply --turn ID    Отправить ответ обратно на BOX
+  nearic voice wait [--timeout SEC] Ждать одну реплику с BOX (0 или без флага — бессрочно)
+  nearic voice reply [--turn ID] TEXT     Отправить ответ на BOX
+  nearic voice progress [--turn ID] TEXT  Передать промежуточный статус
+  nearic voice listen [--json]    Получать реплики с BOX непрерывно в формате NDJSON
+  Для wait, listen, reply и progress можно указать --session ID, для отправки текста — --stdin.
+  nearic wrap [--session NAME_OR_ID] -- КОМАНДА   Запустить CLI с голосовым вводом через PTY
   nearic voice-bridge             Запустить фоновый голосовой мост для открытых разговоров
   nearic login                    Войти без подключения BOX
   nearic logout                   Выйти во всех разговорах профиля

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +498,12 @@ func (b *ConnectorVoiceBridge) flushPendingCompletions(ws *wsClientConn) {
 	}
 }
 
+func sameVoiceRegistration(a, b BridgeSessionBinding) bool {
+	return a.SessionID == b.SessionID && a.SourceKey == b.SourceKey && a.ContextKey == b.ContextKey &&
+		a.Platform == b.Platform && a.ConversationID == b.ConversationID &&
+		a.VoiceWakeCapable == b.VoiceWakeCapable && slices.Equal(a.Capabilities, b.Capabilities)
+}
+
 func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClientConn, raw []byte, wasReady *bool) error {
 	var msg struct {
 		Type             string                `json:"type"`
@@ -539,8 +546,8 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 				if len(nextLocal) != len(b.bindings) {
 					needResendHello = true
 				} else {
-					for sid := range nextLocal {
-						if _, ok := b.bindings[sid]; !ok {
+					for sid, next := range nextLocal {
+						if !sameVoiceRegistration(b.bindings[sid], next) {
 							needResendHello = true
 							break
 						}
@@ -590,9 +597,9 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 				}
 			}
 			b.mu.Lock()
-			for sid := range nextDisc {
+			for sid, next := range nextDisc {
 				if _, inLocal := b.bindings[sid]; !inLocal {
-					if _, inPrev := b.discoveredBindings[sid]; !inPrev {
+					if !sameVoiceRegistration(b.discoveredBindings[sid], next) {
 						needResendHello = true
 					}
 				}
@@ -768,26 +775,41 @@ func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
 	if errors.Is(err, errAdapterMissing) {
 		return "adapter_missing"
 	}
+	if errors.Is(err, errCLINoWaiter) {
+		return "cli_no_waiter"
+	}
 	var diagnostic interface{ Reason() string }
 	if errors.As(err, &diagnostic) {
 		reason := diagnostic.Reason()
 		switch reason {
 		case "codex_binary_missing", "codex_spawn_failed", "codex_dial_failed",
 			"codex_initialize_failed", "codex_thread_resume_failed", "codex_turn_start_failed",
-			"codex_steer_failed", "rpc_timeout", "transport_closed":
+			"codex_steer_failed", "rpc_timeout", "transport_closed", deliveryNoteCodexThreadLockedQueued:
 			return reason
 		}
 	}
 	return ""
 }
 
+// deliveryNoteCodexThreadLockedQueued accompanies a positive delivery that
+// went through Codex's own queue. Only the diagnostic log records it.
+const deliveryNoteCodexThreadLockedQueued = "codex_thread_locked_queued"
+
 func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, status VoiceDeliveryStatus, reason string, started time.Time) {
+	logReason := reason
 	switch status {
 	case DeliveryStartedIdle, DeliveryInjectedSteer, DeliveryQueued, DeliveryInterruptedAndStarted:
 		reason = ""
+		if logReason != deliveryNoteCodexThreadLockedQueued {
+			logReason = ""
+		}
 	case DeliveryContextMismatch, DeliveryRuntimeOffline:
 	default:
 		status = DeliveryRuntimeOffline
+	}
+	if reason == deliveryNoteCodexThreadLockedQueued {
+		// A note is not a failure reason.
+		reason, logReason = "", ""
 	}
 	// Do not reflect arbitrary strings supplied in malformed ID fields.
 	if !channelUUID.MatchString(turn.TurnID) {
@@ -799,7 +821,7 @@ func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, 
 	duration := time.Since(started).Milliseconds()
 	b.logEvent(bridgeLogEntry{
 		Event: "bridge.turn_ack", TurnID: turn.TurnID, SessionID: turn.TargetSessionID,
-		DeliveryStatus: status, Reason: reason, DurationMs: &duration,
+		DeliveryStatus: status, Reason: logReason, DurationMs: &duration,
 	})
 	if ws != nil {
 		_ = ws.sendJSON(struct {

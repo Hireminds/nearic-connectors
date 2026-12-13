@@ -6,7 +6,7 @@
 
 **Tests**: Каждая задача включает модульные тесты Go (`internal/.../*_test.go`) и интеграционные проверки на фикстурах трёх целевых поверхностей Итерации 1 (`Codex`, `Claude Code`, `OpenClaw Gateway`) в `tests/cli/test_voice_bridge.py` согласно Конституции (`Принцип I`, `Принцип V`).
 
-**Organization**: Задачи сгруппированы по фазам и пользовательским историям (`US1..US4`) и снабжены якорями `### T001..T007` для прямой привязки из Linear.
+**Organization**: Задачи сгруппированы по фазам и пользовательским историям (`US1..US4`) и снабжены якорями `### T001..T014` для прямой привязки из Linear.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -51,6 +51,26 @@
 ### T008
 
 - [x] T008 [US1] **Перевести все плагины маркетплейсов на единое локальное Go-ядро `nearic` (`SQLite`), добавить автооткрытие окна входа на десктопе и выровнять иконку каталога.** Обновить упаковку плагинов в `scripts/package-runtime.py` и `distribution/runtime/` (`plugins/codex` -> `bin/nearic mcp`, `plugins/claude` -> `scripts/nearic mcp` с инжекцией `session_id` из `PreToolUse` без корневой папки `bin/`, `plugins/openclaw` -> `bin/nearic` с проверкой владельца), поддержать контекст `Claude Code` и автооткрытие `verificationUri` в системном браузере на локальном десктопе в `internal/codex/runtime.go` и `internal/core/`, отцентрировать `distribution/remote/codex/assets/nearic-icon.svg` и обновить проверки упаковки в `tests/`.
+
+### T010
+
+- [x] T010 [US1] [US4] **Исправить голосовой канал самостоятельного CLI (`FR-013`): `VoiceWakeCapable` для `terminal`/`portable`, бессрочный `nearic voice wait` (`cli_no_waiter`), `nearic voice reply`/`progress` без `--turn` и правила `SKILL.md`.** Обновить `internal/core/voice_settings.go`, `internal/core/voice_cli_adapter.go`, `internal/core/voice_cli.go`, `cmd/nearic-runtime/main.go`, `cmd/nearic/main.go`, `skills/nearic/SKILL.md`, `distribution/CLI.md` и `distribution/SKILLS.md` согласно `data-model.md` для `ConnectorVoiceBridge.voiceWakeCapable`, `InboundVoiceTurn.deliveryStatus` и `OutboundDeltaEvent.kind`.
+
+### T011
+
+- [x] T011 [US1] **Реализовать универсальный потоковый приём `nearic voice listen` (NDJSON) и прозрачную PTY-обёртку `nearic wrap` (`FR-013`).** Создать `internal/core/voice_listen.go`, `internal/core/voice_wrap.go`, `internal/core/voice_wrap_linux.go`, `internal/core/voice_wrap_darwin.go` и подключить общую FIFO-очередь подписчиков в `internal/core/voice_cli_adapter.go`, `cmd/nearic-runtime/` и `cmd/nearic/` согласно `data-model.md` для `InboundVoiceTurn.turnId`, `InboundVoiceTurn.targetSessionId`, `InboundVoiceTurn.transcript`.
+
+### T012
+
+- [x] T012 [US1] [US2] **Перевести адаптер `Codex` на `WebSocket-over-Unix` к `app-server-control.sock`, добавить учёт внешних ходов, освобождение блокировки `--stdio` и временный `thread/queue/add` fallback (`FR-015`).** Создать `internal/codex/appserver_ws.go` и `internal/codex/voice_lock_queue.go`, расширить `internal/codex/voice_adapter.go`, `internal/codex/voice_observer.go` и `distribution/CODEX.md` согласно `data-model.md` для `InboundVoiceTurn.deliveryStatus`, `InboundVoiceTurn.midWorkPolicy` и `OutboundDeltaEvent.turnId`.
+
+### T013
+
+- [x] T013 [US1] [US3] **Перевести голосовой вход открытой сессии `Claude Code` на штатный MCP-канал `notifications/claude/channel` с подтверждением доставки и резервным `--resume` (`FR-016`).** Создать `internal/claude/channel*.go`, `internal/claude/voice_channel.go`, `internal/claude/claude_exe.go`, расширить `internal/codex/mcp.go`, `internal/codex/runtime.go`, `internal/claude/voice_adapter.go`, `internal/claude/voice_observer.go` и `distribution/CLAUDE.md` согласно `data-model.md` для `InboundVoiceTurn.deliveryStatus` и `OutboundDeltaEvent.turnId`.
+
+### T014
+
+- [x] T014 [US1] **Защитить `voice-bridge.stamp` от автоматического даунгрейда и пересинхронизировать `bridge.hello` при смене параметров привязки (`FR-014`).** Обновить `internal/core/voice_daemon.go`, `internal/core/voice_bridge.go`, `internal/core/voice_bridge_log.go`, `internal/core/session_management.go` и `internal/core/voice_settings.go` согласно `data-model.md` для `ConnectorVoiceBridge.voiceWakeCapable` и `ConnectorVoiceBridge.sessionId`.
 
 **Checkpoint**: Входящие устные реплики с колонки сразу запускают ход в существующем разговоре всех трёх клиентов.
 

@@ -315,6 +315,7 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		})
 		reply, err := s.postSessions(ctx, body)
 		if err != nil {
+			logRouteStatusError(rt.routePlatform, err)
 			continue
 		}
 		if reply.Outcome == "access_revoked" {
@@ -330,13 +331,14 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 			resolvedPlat = platformByConv[convNorm]
 		}
 		bindings = append(bindings, BridgeSessionBinding{
-			SessionID:        reply.SessionID,
-			SourceKey:        srcKey,
-			ContextKey:       rt.contextKey,
-			ConversationID:   rt.native,
-			ProjectDir:       projectDirByConv[convNorm],
-			Platform:         resolvedPlat,
-			VoiceWakeCapable: resolvedPlat == "codex" || resolvedPlat == "claude",
+			SessionID:      reply.SessionID,
+			SourceKey:      srcKey,
+			ContextKey:     rt.contextKey,
+			ConversationID: rt.native,
+			ProjectDir:     projectDirByConv[convNorm],
+			Platform:       resolvedPlat,
+			VoiceWakeCapable: resolvedPlat == "codex" || resolvedPlat == "claude" ||
+				resolvedPlat == "terminal" || resolvedPlat == "portable",
 		})
 	}
 	return auth, bindings, nil

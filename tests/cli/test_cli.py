@@ -166,6 +166,20 @@ class DispatchTests(unittest.TestCase):
         self.assertIn(str(cli.PACKAGE / "marketplace"), target.getvalue())
         self.assertIn("nearic login", target.getvalue())
 
+    def test_standalone_voice_actions_preserve_arguments(self):
+        binary = str(cli.PACKAGE / "bin/nearic-connector")
+        with patch.object(cli.sys, "platform", "linux"), patch.object(os, "execv") as run:
+            for args in (
+                ["voice", "wait", "--timeout", "0", "--json"],
+                ["voice", "listen", "--session", "abc", "--json"],
+                ["voice", "reply", "--stdin", "--turn", "abc"],
+                ["voice", "progress", "Проверяю сборку", "--json"],
+                ["wrap", "--session", "demo", "--", "agent", "--json"],
+            ):
+                with self.subTest(args=args):
+                    cli.main(args)
+                    self.assertEqual(run.call_args.args, (binary, [binary, *args]))
+
     def test_voice_and_voice_bridge_dispatch_and_skill_sync(self):
         binary = str(cli.PACKAGE / "bin/nearic-connector")
         with patch.object(cli.sys, "platform", "linux"), patch.dict(os.environ, NEARIC_INSTALL="/private profile"):

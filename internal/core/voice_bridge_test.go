@@ -796,3 +796,82 @@ func TestVoiceBridgeAutostartEnvironment(t *testing.T) {
 		t.Fatal("unexpected empty environment rendering")
 	}
 }
+
+func TestVoiceBridgeResendsHelloForChangedSession(t *testing.T) {
+	for _, source := range []string{"local", "discovered"} {
+		t.Run(source, func(t *testing.T) {
+			useTestBridgeProfile(t)
+			item := BridgeSessionBinding{
+				SessionID: NewOperationID(), SourceKey: NewOperationID(), ContextKey: NewOperationID(),
+				Platform: "terminal", ConversationID: "current",
+			}
+			opts := VoiceBridgeOptions{
+				Adapter:      &stubVoiceAdapter{kind: AdapterAuto},
+				AuthProvider: func(context.Context) (VoiceBridgeAuth, error) { return VoiceBridgeAuth{}, nil },
+			}
+			if source == "local" {
+				opts.InitialSessions = []BridgeSessionBinding{item}
+				opts.ReloadLocalSessions = func(context.Context) ([]BridgeSessionBinding, error) {
+					return []BridgeSessionBinding{item}, nil
+				}
+			} else {
+				opts.DiscoverAccountSessions = func([]AccountSessionHint) []BridgeSessionBinding {
+					return []BridgeSessionBinding{item}
+				}
+			}
+			b, err := NewConnectorVoiceBridge(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			_ = server.SetDeadline(time.Now().Add(3 * time.Second))
+			ws := &wsClientConn{conn: client}
+			peer := &testWsPeer{conn: server, br: bufio.NewReader(server)}
+			msg, _ := json.Marshal(map[string]any{
+				"type": "bridge.sessions.sync", "accountSessions": []AccountSessionHint{{SessionID: item.SessionID}},
+			})
+			syncHello := func() {
+				t.Helper()
+				done := make(chan error, 1)
+				go func() { done <- b.handleServerJSON(context.Background(), ws, msg, nil) }()
+				hello := peer.readJSON(t)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				session := hello["sessions"].([]any)[0].(map[string]any)
+				if hello["type"] != "bridge.hello" || session["sessionId"] != item.SessionID ||
+					session["voiceWakeCapable"] != item.VoiceWakeCapable || session["contextKey"] != item.ContextKey ||
+					session["platform"] != nil || session["conversationId"] != nil {
+					t.Fatalf("invalid re-registration: %v", hello)
+				}
+			}
+			if source == "discovered" {
+				syncHello()
+			}
+			item.VoiceWakeCapable = true
+			syncHello()
+			item.Platform = "portable"
+			syncHello()
+			item.ConversationID = "next"
+			syncHello()
+			item.ContextKey = NewOperationID()
+			syncHello()
+			item.VoiceWakeCapable = false
+			syncHello()
+
+			// An unchanged sync must not write another frame.
+			done := make(chan error, 1)
+			go func() { done <- b.handleServerJSON(context.Background(), ws, msg, nil) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("unnecessary hello for unchanged session")
+			}
+		})
+	}
+}
