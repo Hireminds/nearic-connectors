@@ -77,10 +77,10 @@ nearic_install() (
         *) echo 'Поддерживаются macOS и Linux на ARM64 и x86-64.' >&2; exit 1 ;;
     esac
     case "$target" in
-        linux-amd64) expected=bc2d3680d3eb412bdc151cce24af3de210c74213c339222448cbec63904f9228 ;;
-        linux-arm64) expected=b07b3e0856c0b7e863f3cabcc176a2885cc751c80e9790c3080927f343d7e867 ;;
-        darwin-amd64) expected=5618953691bb746f867756e0933343915099d02648f289947d9be3a70f52a64e ;;
-        darwin-arm64) expected=fba28a1885e8d8ba36f2235c937ed255945cd2eedbd165293d5091b2587b5349 ;;
+        linux-amd64) expected=59a71c26dc18f80dc9c4b90c45950c865547319ba869bf949dd120f149c4e03e ;;
+        linux-arm64) expected=de8bb43524fc63d120b3519379bb3cea4de069f922ffd2c9e3b85d2e69c23838 ;;
+        darwin-amd64) expected=f0d2cda9a42196a8a356c0d9da549461693b77d41f3e6fb4902e7f428c467a54 ;;
+        darwin-arm64) expected=73115669c7742f368a47dd249f6f61544f89f94c0f467c3ed26d5637df20e0b0 ;;
     esac
     base="$HOME/.local/share/nearic/runtime"
     mkdir -p "$bin" "$base"
@@ -92,7 +92,7 @@ nearic_install() (
     trap 'rm -rf "$stage"; if [ -n "$pending" ]; then rm -rf "$pending"; fi' EXIT
     directory="$pending"
     binary="$directory/nearic"
-    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.3-preview.g2a6afb2e7c7d/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
+    fetch "https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.4-preview.g4f432d81bd77/nearic-cli-$target.tar.gz" "$stage/cli.tar.gz" "$expected"
     if ! uv=$(command -v uv); then
         fetch "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$uv_target.tar.gz" "$stage/uv.tar.gz" "$uv_sha"
         tar -xzf "$stage/uv.tar.gz" -C "$stage" "uv-$uv_target/uv"
