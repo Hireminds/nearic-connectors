@@ -111,7 +111,8 @@ func run(ctx context.Context, args []string) error {
 		// A client plugin update restarts the MCP server from the new binary; replace a stale
 		// running voice bridge before serving. This writes nothing to the JSON-RPC stdio.
 		_ = core.UpgradeVoiceBridgeIfRunning("")
-		return codex.ServeRuntime(ctx, os.Stdin, os.Stdout, version, handleWithBridge)
+		// Claude Code sessions also receive voice turns as notifications/claude/channel.
+		return codex.ServeRuntimeWithChannel(ctx, os.Stdin, os.Stdout, version, handleWithBridge, claude.NewChannelServer())
 	case "bridge":
 		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 65536))
 		decoder.DisallowUnknownFields()

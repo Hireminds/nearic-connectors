@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
@@ -50,6 +51,13 @@ type execClaudeProcess struct {
 	stderr *boundedBuffer
 }
 
+func (p *execClaudeProcess) Pid() int {
+	if p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
 func (p *execClaudeProcess) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
 func (p *execClaudeProcess) Write(b []byte) (int, error) { return p.stdin.Write(b) }
 func (p *execClaudeProcess) Close() error {
@@ -68,10 +76,9 @@ func SpawnClaudeStreamProcess(ctx context.Context, claudeBin, conversationID str
 }
 
 // SpawnClaudeStreamProcessInDir launches Claude Code inside the resolved conversation project directory so `--resume` finds its session store.
+// It is the fallback for conversations without a live interactive session on the Claude channel.
 func SpawnClaudeStreamProcessInDir(ctx context.Context, claudeBin, conversationID, projectDir string, extraArgs ...string) (StreamProcess, error) {
-	if strings.TrimSpace(claudeBin) == "" {
-		claudeBin = "claude"
-	}
+	claudeBin = ResolveClaudeExecutable(claudeBin)
 	args := []string{
 		"--print",
 		"--input-format", "stream-json",
@@ -82,6 +89,9 @@ func SpawnClaudeStreamProcessInDir(ctx context.Context, claudeBin, conversationI
 	}
 	args = append(args, extraArgs...)
 	cmd := exec.CommandContext(ctx, claudeBin, args...)
+	// The headless worker loads the Nearic plugin too; its `nearic mcp` must not claim the
+	// conversation's channel, which belongs to the interactive session.
+	cmd.Env = append(claudeChildEnv(claudeBin), channelDisableEnv+"=off")
 	if dir := strings.TrimSpace(projectDir); dir != "" {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			cmd.Dir = dir
@@ -116,20 +126,20 @@ type claudeSessionWorker struct {
 	proc    StreamProcess
 	writeMu sync.Mutex
 
-	mu             sync.Mutex
-	busy           bool
-	activeTools    int
-	inThinking     bool
-	toolCond       *sync.Cond
-	idleCond       *sync.Cond
-	activeEmit     core.VoiceTurnEventSink
-	tickText       strings.Builder
-	msgText        strings.Builder
-	fullText       strings.Builder
-	sawCommentary  bool
-	emittedText    bool
-	queue          []queuedClaudeTurn
-	closed         bool
+	mu            sync.Mutex
+	busy          bool
+	activeTools   int
+	inThinking    bool
+	toolCond      *sync.Cond
+	idleCond      *sync.Cond
+	activeEmit    core.VoiceTurnEventSink
+	tickText      strings.Builder
+	msgText       strings.Builder
+	fullText      strings.Builder
+	sawCommentary bool
+	emittedText   bool
+	queue         []queuedClaudeTurn
+	closed        bool
 }
 
 // VoiceAdapter delivers voice turns into existing Claude Code sessions via bidirectional stream-json.
@@ -143,6 +153,14 @@ type VoiceAdapter struct {
 
 	obsMu     sync.Mutex
 	observers map[string]context.CancelFunc
+
+	// Live interactive sessions receive turns over the Claude channel of their `nearic mcp`.
+	channelDir      string
+	channelDisabled bool
+	channelTimeout  time.Duration
+	confirmWindow   time.Duration
+	chMu            sync.Mutex
+	chConvs         map[string]*channelConv
 }
 
 func NewVoiceAdapter(spawn func(ctx context.Context, conversationID string) (StreamProcess, error)) *VoiceAdapter {
@@ -154,10 +172,13 @@ func NewVoiceAdapter(spawn func(ctx context.Context, conversationID string) (Str
 func NewVoiceAdapterWithDir(spawn func(ctx context.Context, conversationID, projectDir string) (StreamProcess, error)) *VoiceAdapter {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &VoiceAdapter{
-		spawn:      spawn,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		workers:    make(map[string]*claudeSessionWorker),
+		spawn:          spawn,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		workers:        make(map[string]*claudeSessionWorker),
+		channelTimeout: defaultChannelTimeout,
+		confirmWindow:  defaultConfirmWindow,
+		chConvs:        make(map[string]*channelConv),
 	}
 }
 
@@ -186,6 +207,7 @@ func (a *VoiceAdapter) Close() error {
 	a.mu.Unlock()
 	a.baseCancel()
 	a.stopAllObservers()
+	a.failChannelTurns()
 	for _, w := range list {
 		_ = w.proc.Close()
 	}
@@ -239,6 +261,11 @@ func (a *VoiceAdapter) ensureWorker(_ context.Context, convID, projectDir string
 }
 
 func (a *VoiceAdapter) Prewarm(ctx context.Context, session core.BindingTarget) error {
+	// An open interactive session takes turns over its channel; a headless worker would
+	// only compete with it.
+	if a.HasLiveChannel(session.ConversationID) {
+		return nil
+	}
 	_, err := a.ensureWorker(ctx, session.ConversationID, session.ProjectDir)
 	return err
 }
@@ -253,11 +280,33 @@ func (a *VoiceAdapter) DeliverTurn(
 	if !claudeUUID.MatchString(norm) {
 		return core.DeliveryContextMismatch, errors.New("invalid claude conversation UUID")
 	}
+	// Path A: the conversation is open in an interactive Claude Code session.
+	if status, ok := a.deliverViaChannel(session, norm, turn, emit); ok {
+		return status, nil
+	}
+	// Path B: closed or headless conversation through `claude --print --resume`.
+	return a.deliverViaWorker(ctx, session, norm, turn, emit)
+}
+
+func (a *VoiceAdapter) deliverViaWorker(
+	ctx context.Context,
+	session core.BindingTarget,
+	norm string,
+	turn core.InboundVoiceTurn,
+	emit core.VoiceTurnEventSink,
+) (core.VoiceDeliveryStatus, error) {
 	w, err := a.ensureWorker(ctx, norm, session.ProjectDir)
 	if err != nil {
 		return core.DeliveryRuntimeOffline, err
 	}
 	return w.deliver(ctx, turn, emit)
+}
+
+func (w *claudeSessionWorker) pid() int {
+	if p, ok := w.proc.(interface{ Pid() int }); ok {
+		return p.Pid()
+	}
+	return 0
 }
 
 func (w *claudeSessionWorker) isClosed() bool {

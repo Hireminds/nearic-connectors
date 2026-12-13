@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,13 +19,20 @@ func (w *claudeSessionWorker) isBusy() bool {
 	return w.busy || len(w.queue) > 0
 }
 
-// IsVoiceTurnActive reports whether a voice-initiated turn is currently executing on the conversation.
+// IsVoiceTurnActive reports whether a voice-initiated turn is currently executing on the
+// conversation, either in a headless `--resume` worker or over the live Claude channel.
 func (a *VoiceAdapter) IsVoiceTurnActive(convID string) bool {
 	norm := strings.ToLower(strings.TrimSpace(convID))
 	a.mu.Lock()
 	w := a.workers[norm]
 	a.mu.Unlock()
-	return w != nil && w.isBusy()
+	if w != nil && w.isBusy() {
+		return true
+	}
+	if conv := a.lookupChannelConv(norm); conv != nil {
+		return conv.isActive()
+	}
+	return false
 }
 
 func (a *VoiceAdapter) stopAllObservers() {
@@ -187,15 +193,7 @@ func (a *VoiceAdapter) watchConversationJSONL(
 	target core.BindingTarget,
 	sink core.PassiveTurnEventSink,
 ) {
-	path := findClaudeTranscriptFile(target.ConversationID)
-	var offset int64
-	if path != "" {
-		if st, err := os.Stat(path); err == nil {
-			offset = st.Size()
-		}
-	}
-
-	var partial bytes.Buffer
+	tail := newJSONLTail(target.ConversationID)
 	state := &claudePassiveTurnState{}
 	state.reset()
 	ticker := time.NewTicker(150 * time.Millisecond)
@@ -213,62 +211,24 @@ func (a *VoiceAdapter) watchConversationJSONL(
 			}
 		}
 
-		if path == "" {
-			path = findClaudeTranscriptFile(target.ConversationID)
-			if path == "" {
-				continue
-			}
-			offset = 0
-		}
-
-		st, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if st.Size() < offset {
-			offset = 0
-			partial.Reset()
-		}
-		if st.Size() == offset {
-			continue
-		}
-
-		f, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			_ = f.Close()
-			continue
-		}
-		chunk, err := io.ReadAll(io.LimitReader(f, 2*1024*1024))
-		_ = f.Close()
-		if len(chunk) == 0 && err != nil {
-			continue
-		}
-		offset += int64(len(chunk))
-		partial.Write(chunk)
-
-		voiceActive := a.IsVoiceTurnActive(target.ConversationID)
 		now := time.Now()
-		for {
-			raw := partial.Bytes()
-			nl := bytes.IndexByte(raw, '\n')
-			if nl < 0 {
-				break
-			}
-			line := append([]byte(nil), raw[:nl]...)
-			partial.Next(nl + 1)
-			if voiceActive {
+		for _, line := range tail.poll() {
+			// A line of a voice turn delivered over the Claude channel is spoken on that
+			// voice turn's sink and must never be re-voiced as a keyboard turn.
+			if a.routeChannelLine(target.ConversationID, line, now) {
 				state.reset()
 				continue
 			}
-			a.consumeClaudeTranscriptLine(target.SessionID, line, now, state, sink)
+			if a.IsVoiceTurnActive(target.ConversationID) {
+				state.reset()
+				continue
+			}
+			consumeClaudeTranscriptLine(target.SessionID, line, now, state, sink)
 		}
 	}
 }
 
-func (a *VoiceAdapter) consumeClaudeTranscriptLine(
+func consumeClaudeTranscriptLine(
 	sessionID string,
 	line []byte,
 	now time.Time,
