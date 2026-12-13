@@ -73,6 +73,12 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "voice" && len(args) >= 2 && (args[1] == "wait" || args[1] == "reply") {
 		return runVoiceCLIAction(ctx, args[1:])
 	}
+	if args[0] == "voice" && len(args) >= 2 && args[1] == "listen" {
+		return runVoiceListenCLI(ctx, args[2:])
+	}
+	if args[0] == "wrap" {
+		return runWrapCLI(ctx, args[1:])
+	}
 	single := len(args)%2 == 0 && args[len(args)-1] == "--json"
 	if single {
 		args = args[:len(args)-1]
@@ -478,20 +484,7 @@ func runVoiceCLIAction(ctx context.Context, args []string) error {
 			}
 		}
 		if sessionID == "" {
-			if statusReq, err := commandRequest([]string{"status"}); err == nil && statusReq.Platform != "" && statusReq.Platform != "conflict" {
-				origin := os.Getenv("NEARIC_ORIGIN")
-				if origin == "" {
-					origin = "https://nearic.ru"
-				}
-				if client, cerr := serviceClient(os.Getenv("NEARIC_CA_FILE")); cerr == nil {
-					if rt, rerr := core.NewRuntime(origin, client); rerr == nil {
-						res := rt.Handle(ctx, statusReq)
-						if sid, ok := res["sessionId"].(string); ok && strings.TrimSpace(sid) != "" {
-							sessionID = strings.TrimSpace(sid)
-						}
-					}
-				}
-			}
+			sessionID = boundSessionID(ctx)
 		}
 		turn, err := core.WaitVoiceTurnCLI(ctx, sessionID, timeout)
 		if err != nil {

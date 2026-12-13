@@ -21,6 +21,8 @@ const help = `Nearic CLI
   nearic voice                    Настроить озвучивание шагов, политику вброса и имя активации
   nearic voice wait               Ждать входящую голосовую реплику с BOX (для произвольных сред)
   nearic voice reply --turn ID    Отправить ответ обратно на BOX
+  nearic voice listen             Непрерывно получать голосовые реплики с BOX (NDJSON с --json)
+  nearic wrap -- КОМАНДА          Запустить CLI в терминале с голосовым вводом с BOX
   nearic voice-bridge             Запустить фоновый голосовой мост для открытых разговоров
   nearic login                    Войти без подключения BOX
   nearic logout                   Выйти во всех разговорах профиля

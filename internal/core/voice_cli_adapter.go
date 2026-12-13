@@ -55,6 +55,7 @@ type activeCLITurn struct {
 
 type cliWaiter struct {
 	sessionID string
+	seq       uint64
 	ch        chan CLIVoiceTurn
 }
 
@@ -70,6 +71,9 @@ type CLIVoiceAdapter struct {
 	closed      bool
 	inbox       []queuedCLITurn
 	waiters     []*cliWaiter
+	listeners   []*cliListener // `nearic voice listen` streams, see voice_listen.go.
+	subSeq      uint64
+	done        chan struct{}
 	activeTurns map[string]activeCLITurn
 }
 
@@ -115,13 +119,16 @@ func newCLIVoiceAdapterAt(ipcPath string) (*CLIVoiceAdapter, error) {
 		ipcPath:     ipcPath,
 		token:       token,
 		ln:          ln,
+		done:        make(chan struct{}),
 		activeTurns: make(map[string]activeCLITurn),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wait", a.handleWait)
+	mux.HandleFunc("/listen", a.handleListen)
 	mux.HandleFunc("/reply", a.handleReply)
 	mux.HandleFunc("/progress", a.handleProgress)
+	// No WriteTimeout: `/wait` and the `/listen` NDJSON stream are long-lived responses.
 	a.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -218,16 +225,10 @@ func (a *CLIVoiceAdapter) DeliverTurn(
 		expiresAt: now.Add(cliActiveTurnTTL),
 	}
 
-	// Deliver immediately to the first matching waiting `nearic voice wait` client.
-	for i, w := range a.waiters {
-		if w.sessionID == "" || strings.EqualFold(w.sessionID, sid) {
-			a.waiters = append(a.waiters[:i], a.waiters[i+1:]...)
-			select {
-			case w.ch <- cliTurn:
-				return DeliveryStartedIdle, nil
-			default:
-			}
-		}
+	// Deliver immediately and exactly once to the longest-waiting matching `nearic voice wait`
+	// or `nearic voice listen` subscriber.
+	if a.dispatchLocked(cliTurn) {
+		return DeliveryStartedIdle, nil
 	}
 
 	a.inbox = append(a.inbox, queuedCLITurn{
@@ -278,6 +279,7 @@ func (a *CLIVoiceAdapter) handleWait(w http.ResponseWriter, r *http.Request) {
 	}
 	waiter := &cliWaiter{
 		sessionID: sid,
+		seq:       a.nextSubscriberSeqLocked(),
 		ch:        make(chan CLIVoiceTurn, 1),
 	}
 	a.waiters = append(a.waiters, waiter)
@@ -295,6 +297,8 @@ func (a *CLIVoiceAdapter) handleWait(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(CLIVoiceTurn{Outcome: "timeout"})
 	case <-r.Context().Done():
+		a.removeWaiter(waiter)
+	case <-a.done:
 		a.removeWaiter(waiter)
 	}
 }
@@ -369,6 +373,7 @@ func (a *CLIVoiceAdapter) Close() error {
 		return nil
 	}
 	a.closed = true
+	close(a.done) // Ends `/wait` and `/listen` streams so Shutdown does not wait for them.
 	a.mu.Unlock()
 
 	if a.ipcPath != "" {
