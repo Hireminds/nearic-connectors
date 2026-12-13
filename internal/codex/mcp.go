@@ -25,7 +25,22 @@ type rpcRequest struct {
 		Name            string
 		Arguments       map[string]json.RawMessage
 		Meta            hostMetadata `json:"_meta"`
+		ClientInfo      struct {
+			Name string `json:"name"`
+		} `json:"clientInfo"`
 	}
+}
+
+// ChannelHost is an optional host-specific push channel (Claude Code
+// notifications/claude/channel) that shares the serialized MCP stdout.
+type ChannelHost interface {
+	// Initialize returns experimental capabilities and server instructions for the
+	// connecting client, or nothing to keep the initialize result unchanged. notify
+	// writes one JSON-RPC notification line serialized with every reply.
+	Initialize(clientName string, notify func(method string, params any) error) (experimental map[string]any, instructions string)
+	// ObserveConversation reports the verified host conversation of a tool call.
+	ObserveConversation(platform, conversation string)
+	Close() error
 }
 
 // A malformed host field denies this call but must still produce an MCP
@@ -137,6 +152,10 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, version string, too
 }
 
 func serveTools(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) (any, bool)) error {
+	return serveToolsHost(ctx, in, out, version, tools, callTool, nil)
+}
+
+func serveToolsHost(ctx context.Context, in io.Reader, out io.Writer, version string, tools []tool, callTool func(context.Context, rpcRequest) (any, bool), host ChannelHost) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if stream, ok := in.(io.ReadCloser); ok {
@@ -165,16 +184,34 @@ func serveTools(ctx context.Context, in io.Reader, out io.Writer, version string
 			cancel(err)
 		}
 	}()
+	// Replies and asynchronous notifications share one encoder; each Encode is a single
+	// newline-terminated Write under the mutex, so lines never interleave.
 	encoder := json.NewEncoder(out)
 	var output sync.Mutex
+	outputClosed := false
 	write := func(reply map[string]any) {
 		output.Lock()
 		defer output.Unlock()
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !outputClosed {
 			if err := encoder.Encode(reply); err != nil {
 				cancel(err)
 			}
 		}
+	}
+	notify := func(method string, params any) error {
+		output.Lock()
+		defer output.Unlock()
+		if outputClosed {
+			return io.ErrClosedPipe
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := encoder.Encode(map[string]any{"jsonrpc": "2.0", "method": method, "params": params}); err != nil {
+			cancel(err)
+			return err
+		}
+		return nil
 	}
 	callReply := func(call rpcRequest, reply map[string]any) {
 		result, success := callTool(ctx, call)
@@ -213,7 +250,18 @@ readRequests:
 			case "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05":
 				protocol = call.Params.ProtocolVersion
 			}
-			reply["result"] = map[string]any{"protocolVersion": protocol, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "nearic", "version": version}}
+			capabilities := map[string]any{"tools": map[string]any{}}
+			result := map[string]any{"protocolVersion": protocol, "capabilities": capabilities, "serverInfo": map[string]string{"name": "nearic", "version": version}}
+			if host != nil {
+				experimental, instructions := host.Initialize(call.Params.ClientInfo.Name, notify)
+				if len(experimental) > 0 {
+					capabilities["experimental"] = experimental
+				}
+				if instructions != "" {
+					result["instructions"] = instructions
+				}
+			}
+			reply["result"] = result
 		case "ping":
 			reply["result"] = map[string]any{}
 		case "tools/list":
@@ -241,6 +289,9 @@ readRequests:
 		write(reply)
 	}
 	pending.Wait()
+	output.Lock()
+	outputClosed = true
+	output.Unlock()
 	return context.Cause(ctx)
 }
 

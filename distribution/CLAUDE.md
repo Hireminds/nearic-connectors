@@ -22,4 +22,14 @@ claude plugin install nearic --marketplace Hireminds/nearic-connectors
 
 Если колонок несколько, выберите нужную. В других чатах того же подключения вход сохраняется.
 
+## Голос в открытом чате
+
+Реплика с BOX попадает в тот же разговор, который открыт в Claude Code, и ответ озвучивается на колонке. Для этого Claude Code использует каналы (research preview). Пока Nearic не входит в список одобренных каналов, запускайте сессию с флагом разработки и подтвердите запрос при старте:
+
+```sh
+claude --dangerously-load-development-channels plugin:nearic@nearic
+```
+
+Каналы требуют входа через аккаунт claude.ai или ключ Claude Console. В организациях Team и Enterprise их должен включить администратор (`channelsEnabled`). Без флага или когда чат закрыт, Nearic передаёт реплику в разговор через фоновый `claude --print --resume`; в открытом окне без флага ответ появится после повторного открытия разговора.
+
 [Установка для проекта или из папки](AGENT-ADAPTERS.md#claude-code) · [Все способы подключения](../README.md#quick-start)
