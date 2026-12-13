@@ -770,3 +770,69 @@ func TestCodexLockedTurnSurvivesBindingChange(t *testing.T) {
 		t.Fatalf("lost original reply: %+v", ev)
 	}
 }
+
+func TestCodexSteerClearsBackgroundToolsAndBoundsForegroundToolWait(t *testing.T) {
+	target := core.BindingTarget{SessionID: tierSession, ConversationID: tierConv}
+
+	t.Run("background tool cleared on next agentMessage", func(t *testing.T) {
+		srv := newScriptedAppServer(defaultTierHandler("Учёл мгновенно"))
+		adapter := NewVoiceAdapter(srv.dial(false, nil))
+		adapter.steerToolWait = 5 * time.Second
+		defer adapter.Close()
+		if err := adapter.Prewarm(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+		srv.notify("turn/started", map[string]any{"threadId": tierConv, "turn": map[string]any{"id": "kb-bg", "status": "inProgress"}})
+		waitUntil(t, "foreign turn", func() bool { id, _, _ := foreignState(adapter); return id == "kb-bg" })
+		// Background PTY command starts and never sends item/completed until the end of the session.
+		srv.notify("item/started", map[string]any{"threadId": tierConv, "item": map[string]any{"id": "exec-bg", "type": "commandExecution"}})
+		waitUntil(t, "background tool tracked", func() bool { return adapter.IsInToolCall(tierConv) })
+		// Model moves on to a new commentary/message tick while background PTY stays alive.
+		srv.notify("item/started", map[string]any{"threadId": tierConv, "item": map[string]any{"id": "msg-next", "type": "agentMessage", "phase": "commentary"}})
+		waitUntil(t, "background tool cleared on fresh tick", func() bool { return !adapter.IsInToolCall(tierConv) })
+
+		started := time.Now()
+		emit, events := eventRecorder()
+		status, err := adapter.DeliverTurn(context.Background(), target, tierTurn("aaaaaaaa-1111-4111-8111-111111111111", "Быстрый steer", core.PolicySteer), emit)
+		if err != nil || status != core.DeliveryInjectedSteer {
+			t.Fatalf("expected immediate injected_steer, got %v %v", status, err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("steer blocked on background tool for %v", elapsed)
+		}
+		if ev := waitEvent(t, events, core.EventTurnCompleted); ev.Text != "Учёл голосом" {
+			t.Fatalf("unexpected completion: %+v", ev)
+		}
+	})
+
+	t.Run("long foreground tool step does not block steer ACK forever", func(t *testing.T) {
+		srv := newScriptedAppServer(defaultTierHandler("После долгой сборки"))
+		adapter := NewVoiceAdapter(srv.dial(false, nil))
+		adapter.steerToolWait = 35 * time.Millisecond
+		defer adapter.Close()
+		if err := adapter.Prewarm(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+		srv.notify("turn/started", map[string]any{"threadId": tierConv, "turn": map[string]any{"id": "kb-long", "status": "inProgress"}})
+		waitUntil(t, "foreign turn", func() bool { id, _, _ := foreignState(adapter); return id == "kb-long" })
+		srv.notify("item/started", map[string]any{"threadId": tierConv, "item": map[string]any{"id": "tool-long", "type": "commandExecution"}})
+		waitUntil(t, "long tool tracked", func() bool { return adapter.IsInToolCall(tierConv) })
+
+		started := time.Now()
+		emit, events := eventRecorder()
+		status, err := adapter.DeliverTurn(context.Background(), target, tierTurn("bbbbbbbb-2222-4222-8222-222222222222", "Уточнение во время сборки", core.PolicySteer), emit)
+		if err != nil || status != core.DeliveryInjectedSteer {
+			t.Fatalf("expected bounded injected_steer, got %v %v", status, err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("steer ACK blocked for %v", elapsed)
+		}
+		call := srv.nextCall(t, "turn/steer")
+		if call.Params["expectedTurnId"] != "kb-long" {
+			t.Fatalf("unexpected steer target: %v", call.Params)
+		}
+		if ev := waitEvent(t, events, core.EventTurnCompleted); ev.Text != "Учёл голосом" {
+			t.Fatalf("unexpected completion: %+v", ev)
+		}
+	})
+}

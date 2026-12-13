@@ -209,14 +209,14 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 		if core.IsVoiceBridgeDaemonRunning("auto") {
 			return nil
 		}
-		_, bindings, lerr := rt.LoadVoiceBridgeState(ctx, "auto")
+		snap, lerr := rt.LoadVoiceBridgeSnapshot(ctx, "auto", false)
 		if lerr != nil {
 			if errors.Is(lerr, core.ErrVoiceAuthRequired) || errors.Is(lerr, core.ErrVoiceAuthRevoked) {
 				core.StopVoiceBridgeDaemon()
 			}
 			return nil
 		}
-		if len(bindings) == 0 && len(core.ScanLocalConversations("auto")) == 0 {
+		if len(snap.Bindings) == 0 && len(snap.UnresolvedRoutes) == 0 && len(core.ScanLocalConversations("auto")) == 0 {
 			return nil
 		}
 		return core.StartVoiceBridgeBackground("")
@@ -228,7 +228,8 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 	}
 	defer closeAdapter()
 
-	_, bindings, err := rt.LoadVoiceBridgeState(ctx, platform)
+	initialSnap, err := rt.LoadVoiceBridgeSnapshot(ctx, platform, false)
+	bindings := initialSnap.Bindings
 	if err != nil {
 		if autoExit && (errors.Is(err, core.ErrVoiceAuthRequired) || errors.Is(err, core.ErrVoiceAuthRevoked)) {
 			core.UninstallVoiceBridgeAutostart()
@@ -273,29 +274,29 @@ func runVoiceBridge(ctx context.Context, args []string) error {
 		Endpoint:  endpoint,
 		TLSConfig: rt.VoiceBridgeTLSConfig(),
 		AuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
-			auth, latest, lerr := rt.LoadVoiceBridgeState(c, platform)
+			snap, lerr := rt.LoadVoiceBridgeSnapshot(c, platform, false)
 			if lerr == nil && bridge != nil {
-				_ = bridge.UpdateBindings(latest)
+				_ = bridge.MergeBindingsSnapshot(snap.Bindings, snap.UnresolvedRoutes)
 			}
-			return auth, lerr
+			return snap.Auth, lerr
 		},
 		RefreshAuthProvider: func(c context.Context) (core.VoiceBridgeAuth, error) {
-			auth, latest, lerr := rt.LoadVoiceBridgeStateWithOptions(c, platform, true)
+			snap, lerr := rt.LoadVoiceBridgeSnapshot(c, platform, true)
 			if lerr == nil && bridge != nil {
-				_ = bridge.UpdateBindings(latest)
+				_ = bridge.MergeBindingsSnapshot(snap.Bindings, snap.UnresolvedRoutes)
 			}
-			return auth, lerr
+			return snap.Auth, lerr
 		},
-		ReloadLocalSessions: func(c context.Context) ([]core.BridgeSessionBinding, error) {
-			_, latest, lerr := rt.LoadVoiceBridgeState(c, platform)
-			return latest, lerr
+		ReloadLocalSnapshot: func(c context.Context) (core.VoiceBridgeStateSnapshot, error) {
+			return rt.LoadVoiceBridgeSnapshot(c, platform, false)
 		},
 		DiscoverAccountSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
 			return core.MatchAccountSessionsToLocal(platform, accountSessions, core.ScanLocalConversations(platform))
 		},
-		Adapter:              adapter,
-		InitialSessions:      bindings,
-		ExitWhenZeroSessions: autoExit,
+		Adapter:                 adapter,
+		InitialSessions:         bindings,
+		InitialUnresolvedRoutes: initialSnap.UnresolvedRoutes,
+		ExitWhenZeroSessions:    autoExit,
 		OnZeroSessions: func() {
 			core.UninstallVoiceBridgeAutostart()
 			core.ClearVoiceBridgePID()

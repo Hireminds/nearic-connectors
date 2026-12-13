@@ -328,3 +328,74 @@ func TestClaudeVoiceAdapterObservesKeyboardTurnsAndPreToolProgress(t *testing.T)
 		t.Fatalf("unexpected completed event: %+v", got[2])
 	}
 }
+
+func TestClaudeVoiceAdapterSteerQueuesWhenToolExceedsWaitWindow(t *testing.T) {
+	rt := newFakeClaudeStreamRuntime()
+	// Pre-fill steerWritten so the first multi-step turn can finish even when the second turn queues instead of steering mid-stream.
+	rt.steerWritten <- "(без steer)"
+
+	adapter := NewVoiceAdapter(func(_ context.Context, _ string) (StreamProcess, error) {
+		c1, c2 := net.Pipe()
+		go rt.serve(c2)
+		return c1, nil
+	})
+	adapter.steerToolWait = 35 * time.Millisecond
+	defer adapter.Close()
+
+	target := core.BindingTarget{
+		SessionID:      "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		ConversationID: "11111111-2222-4333-8444-555555555555",
+		Platform:       "claude",
+	}
+
+	progCh := make(chan string, 1)
+	firstDone := make(chan string, 1)
+	if st, err := adapter.DeliverTurn(context.Background(), target, core.InboundVoiceTurn{
+		TurnID:          "11111111-1111-4111-8111-111111111111",
+		TargetSessionID: target.SessionID,
+		Transcript:      "Выполни многошаговый аудит",
+		MidWorkPolicy:   core.PolicySteer,
+	}, func(kind core.OutboundEventKind, text string) {
+		if kind == core.EventInterTickProgress {
+			select {
+			case progCh <- text:
+			default:
+			}
+		}
+		if kind == core.EventTurnCompleted {
+			firstDone <- text
+		}
+	}); err != nil || st != core.DeliveryStartedIdle {
+		t.Fatalf("start first turn: %v %v", st, err)
+	}
+	<-rt.toolStarted
+	<-progCh
+
+	// Hold the tool past steerToolWait; DeliverTurn must return DeliveryQueued promptly instead of hanging.
+	started := time.Now()
+	secondDone := make(chan string, 1)
+	st2, err := adapter.DeliverTurn(context.Background(), target, core.InboundVoiceTurn{
+		TurnID:          "22222222-2222-4222-8222-222222222222",
+		TargetSessionID: target.SessionID,
+		Transcript:      "Следующий вопрос в очередь",
+		MidWorkPolicy:   core.PolicySteer,
+	}, func(kind core.OutboundEventKind, text string) {
+		if kind == core.EventTurnCompleted {
+			secondDone <- text
+		}
+	})
+	if err != nil || st2 != core.DeliveryQueued {
+		t.Fatalf("expected queued fallback on long tool, got %v %v", st2, err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("Claude steer ACK blocked for %v", elapsed)
+	}
+
+	close(rt.releaseTool)
+	if <-firstDone == "" {
+		t.Fatal("first turn produced empty completion")
+	}
+	if got := <-secondDone; got != "Чистый ответ Claude без тегов." {
+		t.Fatalf("queued turn did not execute after long tool turn completed: %q", got)
+	}
+}

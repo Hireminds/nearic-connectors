@@ -72,6 +72,10 @@
 
 - [x] T014 [US1] **Защитить `voice-bridge.stamp` от автоматического даунгрейда и пересинхронизировать `bridge.hello` при смене параметров привязки (`FR-014`).** Обновить `internal/core/voice_daemon.go`, `internal/core/voice_bridge.go`, `internal/core/voice_bridge_log.go`, `internal/core/session_management.go` и `internal/core/voice_settings.go` согласно `data-model.md` для `ConnectorVoiceBridge.voiceWakeCapable` и `ConnectorVoiceBridge.sessionId`.
 
+### T015
+
+- [x] T015 [US1] [US2] **Предотвратить автовыход `nearic voice-bridge` при транзитном сбое проверки статуса маршрута (`FR-014`) и ограничить ожидание границы инструмента в `PolicySteer` (`FR-003`).** Добавить учёт неразрешённых локальных маршрутов и фоновый повтор в `internal/core/voice_settings.go`, `internal/core/voice_bridge.go`, `cmd/nearic-runtime/main.go` и `cmd/nearic/main.go`, очистку фоновых PTY-инструментов при новом `agentMessage` и досекундное окно ожидания шага инструмента (`800 мс`) в `internal/codex/voice_adapter.go` и `internal/claude/voice_adapter.go` с регрессионными проверками в `internal/core/voice_bridge_test.go`, `internal/codex/voice_tiers_test.go` и `internal/claude/voice_adapter_test.go`.
+
 **Checkpoint**: Входящие устные реплики с колонки сразу запускают ход в существующем разговоре всех трёх клиентов.
 
 ---

@@ -124,7 +124,7 @@ func (r *Runtime) BuildSignedVoiceWSHeaders(ctx context.Context, endpoint string
 	if strings.TrimSpace(endpoint) == "" {
 		endpoint = r.VoiceBridgeEndpoint()
 	}
-	auth, _, err := r.LoadVoiceBridgeStateWithOptions(ctx, "auto", forceRefresh)
+	auth, err := r.LoadVoiceBridgeAuth(ctx, forceRefresh)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +184,29 @@ func AcquireVoiceBridgeLock(platform string) (*os.File, error) {
 	return f, nil
 }
 
+// UnresolvedVoiceRoute identifies a local SQLite conversation route whose
+// server session status could not be confirmed due to a transient error.
+type UnresolvedVoiceRoute struct {
+	SourceKey  string
+	ContextKey string
+	Platform   string
+}
+
+// VoiceBridgeStateSnapshot carries authenticated credentials, confirmed active
+// session bindings, and any local routes whose status lookup failed transiently.
+type VoiceBridgeStateSnapshot struct {
+	Auth             VoiceBridgeAuth
+	Bindings         []BridgeSessionBinding
+	UnresolvedRoutes []UnresolvedVoiceRoute
+}
+
+// LoadVoiceBridgeAuth refreshes or loads installation credentials under runtime.lock
+// without querying individual session routes over HTTP.
+func (r *Runtime) LoadVoiceBridgeAuth(ctx context.Context, forceRefresh bool) (VoiceBridgeAuth, error) {
+	snap, err := r.loadVoiceBridgeSnapshot(ctx, "auto", forceRefresh, false)
+	return snap.Auth, err
+}
+
 // LoadVoiceBridgeState authenticates using the local installation profile and enumerates bound sessions for the target platform.
 func (r *Runtime) LoadVoiceBridgeState(ctx context.Context, platform string) (VoiceBridgeAuth, []BridgeSessionBinding, error) {
 	return r.LoadVoiceBridgeStateWithOptions(ctx, platform, false)
@@ -196,13 +219,34 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 	platform string,
 	forceRefresh bool,
 ) (VoiceBridgeAuth, []BridgeSessionBinding, error) {
+	snap, err := r.LoadVoiceBridgeSnapshot(ctx, platform, forceRefresh)
+	return snap.Auth, snap.Bindings, err
+}
+
+// LoadVoiceBridgeSnapshot authenticates and enumerates bound local sessions while
+// recording routes that failed status lookup transiently so callers never mistake
+// a network timeout for zero bound sessions.
+func (r *Runtime) LoadVoiceBridgeSnapshot(
+	ctx context.Context,
+	platform string,
+	forceRefresh bool,
+) (VoiceBridgeStateSnapshot, error) {
+	return r.loadVoiceBridgeSnapshot(ctx, platform, forceRefresh, true)
+}
+
+func (r *Runtime) loadVoiceBridgeSnapshot(
+	ctx context.Context,
+	platform string,
+	forceRefresh bool,
+	includeRoutes bool,
+) (VoiceBridgeStateSnapshot, error) {
 	dir, err := privateRouteDirectory()
 	if err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	defer lock.Close()
 	for {
@@ -211,47 +255,52 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 			break
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) || waitForPoll(ctx, 25*time.Millisecond) != nil {
-			return VoiceBridgeAuth{}, nil, errors.New("profile lock temporarily unavailable")
+			return VoiceBridgeStateSnapshot{}, errors.New("profile lock temporarily unavailable")
 		}
 	}
 
 	db, err := OpenRoutes(ctx)
 	if err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	defer db.Close()
 
 	s := runtimeSession{Runtime: r, db: db}
 	if err := s.load(ctx); err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	if s.p.Token.GrantID == "" || s.p.Pending != nil || s.p.Token.Scope != runtimeScope {
-		return VoiceBridgeAuth{}, nil, ErrVoiceAuthRequired
+		return VoiceBridgeStateSnapshot{}, ErrVoiceAuthRequired
 	}
 	if _, err := s.expireAndRecover(ctx); err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	if forceRefresh {
 		s.p.Expires = time.Time{}
 	}
 	authRes, err := s.refresh(ctx)
 	if err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 	if authRes["outcome"] != "authorized" {
 		if authRes["outcome"] == "access_revoked" {
-			return VoiceBridgeAuth{}, nil, ErrVoiceAuthRevoked
+			return VoiceBridgeStateSnapshot{}, ErrVoiceAuthRevoked
 		}
-		return VoiceBridgeAuth{}, nil, ErrVoiceAuthRequired
+		return VoiceBridgeStateSnapshot{}, ErrVoiceAuthRequired
 	}
 	if _, err := s.completeImport(ctx); err != nil {
-		return VoiceBridgeAuth{}, nil, err
+		return VoiceBridgeStateSnapshot{}, err
 	}
 
-	auth := VoiceBridgeAuth{
-		BearerToken: s.p.Token.AccessToken,
-		PrivateKey:  s.p.Key,
-		KeyID:       s.p.KeyID,
+	snap := VoiceBridgeStateSnapshot{
+		Auth: VoiceBridgeAuth{
+			BearerToken: s.p.Token.AccessToken,
+			PrivateKey:  s.p.Key,
+			KeyID:       s.p.KeyID,
+		},
+	}
+	if !includeRoutes {
+		return snap, nil
 	}
 
 	normPlatform := normalizePlatformKey(platform)
@@ -276,7 +325,7 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		s.origin, s.p.ID, s.fingerprint,
 	)
 	if err != nil {
-		return auth, nil, err
+		return snap, err
 	}
 	type localRoute struct {
 		ns, native, contextKey, routePlatform string
@@ -286,7 +335,7 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		var item localRoute
 		if err := rows.Scan(&item.ns, &item.native, &item.contextKey); err != nil {
 			rows.Close()
-			return auth, nil, err
+			return snap, err
 		}
 		var pair []string
 		if json.Unmarshal([]byte(item.ns), &pair) == nil && len(pair) == 2 {
@@ -303,7 +352,6 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 	}
 	rows.Close()
 
-	var bindings []BridgeSessionBinding
 	for _, rt := range routes {
 		srcKey, err := s.source(rt.ns)
 		if err != nil || srcKey == "" {
@@ -316,11 +364,16 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		reply, err := s.postSessions(ctx, body)
 		if err != nil {
 			logRouteStatusError(rt.routePlatform, err)
+			snap.UnresolvedRoutes = append(snap.UnresolvedRoutes, UnresolvedVoiceRoute{
+				SourceKey:  srcKey,
+				ContextKey: rt.contextKey,
+				Platform:   rt.routePlatform,
+			})
 			continue
 		}
 		if reply.Outcome == "access_revoked" {
 			_, _ = s.clearAccess("access_revoked")
-			return VoiceBridgeAuth{}, nil, ErrVoiceAuthRevoked
+			return VoiceBridgeStateSnapshot{}, ErrVoiceAuthRevoked
 		}
 		if reply.Outcome != "status" || reply.SessionID == "" {
 			continue
@@ -330,7 +383,7 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 		if resolvedPlat == "" {
 			resolvedPlat = platformByConv[convNorm]
 		}
-		bindings = append(bindings, BridgeSessionBinding{
+		snap.Bindings = append(snap.Bindings, BridgeSessionBinding{
 			SessionID:      reply.SessionID,
 			SourceKey:      srcKey,
 			ContextKey:     rt.contextKey,
@@ -341,5 +394,5 @@ func (r *Runtime) LoadVoiceBridgeStateWithOptions(
 				resolvedPlat == "terminal" || resolvedPlat == "portable",
 		})
 	}
-	return auth, bindings, nil
+	return snap, nil
 }

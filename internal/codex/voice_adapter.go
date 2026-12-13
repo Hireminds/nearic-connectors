@@ -309,7 +309,11 @@ const (
 
 // defaultForeignIdleGrace bounds how long a keyboard turn stays tracked after
 // its thread reported idle without a turn/completed.
-const defaultForeignIdleGrace = 2 * time.Second
+const (
+	defaultForeignIdleGrace = 2 * time.Second
+	defaultSteerToolWait    = 800 * time.Millisecond
+	defaultInterruptWait    = 10 * time.Second
+)
 
 // VoiceAdapter connects ConnectorVoiceBridge to existing conversations in Codex App Server.
 type VoiceAdapter struct {
@@ -332,6 +336,8 @@ type VoiceAdapter struct {
 	idleGrace        time.Duration
 	prewarmGrace     time.Duration
 	foreignIdleGrace time.Duration
+	steerToolWait    time.Duration
+	interruptWait    time.Duration
 	busy             int
 	idleTimer        *time.Timer
 	idleDeadline     time.Time
@@ -382,6 +388,8 @@ func NewVoiceAdapter(dial func(ctx context.Context) (AppServerTransport, error))
 		idleGrace:        defaultStdioIdleGrace,
 		prewarmGrace:     defaultStdioPrewarmGrace,
 		foreignIdleGrace: defaultForeignIdleGrace,
+		steerToolWait:    defaultSteerToolWait,
+		interruptWait:    defaultInterruptWait,
 		lockQueueTTL:     defaultLockQueueTTL,
 		lockQueued:       make(map[string][]*lockQueuedTurn),
 		voiceAppTurns:    make(map[string]time.Time),
@@ -719,9 +727,18 @@ func (a *VoiceAdapter) DeliverTurn(
 				return core.DeliveryRuntimeOffline, err
 			}
 		}
+		intWait := a.interruptWait
+		if intWait <= 0 {
+			intWait = defaultInterruptWait
+		}
+		intTimer := time.NewTimer(intWait)
 		select {
 		case <-prevDone:
+			intTimer.Stop()
+		case <-intTimer.C:
+			a.clearTurnState(convID, running)
 		case <-ctx.Done():
+			intTimer.Stop()
 			return core.DeliveryRuntimeOffline, rpcContextError(ctx)
 		}
 
@@ -735,7 +752,17 @@ func (a *VoiceAdapter) DeliverTurn(
 		}
 		return core.DeliveryInterruptedAndStarted, nil
 
-	default: // PolicySteer: wait for turn initialization and active tool step boundary, then steer!
+	default: // PolicySteer: wait up to steerToolWait for active foreground tool boundary, then steer or queue without blocking ACK.
+		waitDur := a.steerToolWait
+		if waitDur <= 0 {
+			waitDur = defaultSteerToolWait
+		}
+		deadline := time.Now().Add(waitDur)
+		wakeTimer := time.AfterFunc(waitDur, func() {
+			a.mu.Lock()
+			running.toolStepCond.Broadcast()
+			a.mu.Unlock()
+		})
 		stopWake := context.AfterFunc(ctx, func() {
 			a.mu.Lock()
 			running.toolStepCond.Broadcast()
@@ -743,8 +770,12 @@ func (a *VoiceAdapter) DeliverTurn(
 		})
 		for (running.appTurnID == "" || len(running.activeTools) > 0) &&
 			a.activeByConv[convID] == running && !a.closed && ctx.Err() == nil {
+			if !time.Now().Before(deadline) {
+				break
+			}
 			running.toolStepCond.Wait()
 		}
+		wakeTimer.Stop()
 		stopWake()
 		if ctx.Err() != nil {
 			a.mu.Unlock()
@@ -764,6 +795,15 @@ func (a *VoiceAdapter) DeliverTurn(
 				return core.DeliveryRuntimeOffline, err
 			}
 			return core.DeliveryInjectedSteer, nil
+		}
+		if running.appTurnID == "" {
+			// Running turn still has no server turn ID after steerToolWait; queue cleanly so ACK returns immediately.
+			a.queueByConv[convID] = append(a.queueByConv[convID], queuedCodexTurn{
+				turn: turn,
+				emit: emit,
+			})
+			a.mu.Unlock()
+			return core.DeliveryQueued, nil
 		}
 
 		prevVoiceTurnID := running.voiceTurnID
@@ -1192,9 +1232,17 @@ func (a *VoiceAdapter) handleNotification(method string, rawParams json.RawMessa
 		a.mu.Lock()
 		st := a.activeByConv[convID]
 		if st != nil {
-			if p.Item.Type == "agentMessage" && p.Item.Phase == "commentary" {
-				st.commentaryItem[p.Item.ID] = true
-				st.commentaryBuf[p.Item.ID] = &strings.Builder{}
+			if p.Item.Type == "agentMessage" {
+				// Starting a new assistant message proves the model entered a fresh reasoning tick;
+				// any residual entries in activeTools belong to background PTY commands that already yielded.
+				if len(st.activeTools) > 0 {
+					clear(st.activeTools)
+					st.toolStepCond.Broadcast()
+				}
+				if p.Item.Phase == "commentary" {
+					st.commentaryItem[p.Item.ID] = true
+					st.commentaryBuf[p.Item.ID] = &strings.Builder{}
+				}
 			} else if isToolItemType(p.Item.Type) {
 				toolKey := p.Item.ID
 				if toolKey == "" {

@@ -53,12 +53,15 @@ type VoiceBridgeOptions struct {
 	AuthProvider            func(ctx context.Context) (VoiceBridgeAuth, error)
 	RefreshAuthProvider     func(ctx context.Context) (VoiceBridgeAuth, error)
 	ReloadLocalSessions     func(ctx context.Context) ([]BridgeSessionBinding, error)
+	ReloadLocalSnapshot     func(ctx context.Context) (VoiceBridgeStateSnapshot, error)
 	DiscoverAccountSessions func(accountSessions []AccountSessionHint) []BridgeSessionBinding
 	Adapter                 VoiceRuntimeAdapter
 	InitialSessions         []BridgeSessionBinding
+	InitialUnresolvedRoutes []UnresolvedVoiceRoute
 	PendingCompletionTtlMs  int
 	ReconnectMinDelay       time.Duration
 	ReconnectMaxDelay       time.Duration
+	UnresolvedRetryDelay    time.Duration
 	ExitWhenZeroSessions    bool
 	OnZeroSessions          func()
 	OnStateChange           func(BridgeConnectionState)
@@ -72,20 +75,23 @@ type bufferedCompletion struct {
 
 // ConnectorVoiceBridge maintains the persistent duplex WebSocket link to Nearic Service.
 type ConnectorVoiceBridge struct {
-	opts               VoiceBridgeOptions
-	logPath            string
-	ttlMs              int
-	mu                 sync.Mutex
-	state              BridgeConnectionState
-	bindings           map[string]BridgeSessionBinding
-	discoveredBindings map[string]BridgeSessionBinding
-	inFlightCount      map[string]int
-	inFlightBindings   map[string]BridgeSessionBinding
-	activeWs           *wsClientConn
-	seqByTurn          map[string]int
-	pending            []bufferedCompletion
-	shouldAutoExit     bool
-	runCtx             context.Context
+	opts                VoiceBridgeOptions
+	logPath             string
+	ttlMs               int
+	mu                  sync.Mutex
+	state               BridgeConnectionState
+	bindings            map[string]BridgeSessionBinding
+	discoveredBindings  map[string]BridgeSessionBinding
+	unresolvedRoutes    []UnresolvedVoiceRoute
+	unresolvedRetryWake chan struct{}
+	sawActiveFilter     bool
+	inFlightCount       map[string]int
+	inFlightBindings    map[string]BridgeSessionBinding
+	activeWs            *wsClientConn
+	seqByTurn           map[string]int
+	pending             []bufferedCompletion
+	shouldAutoExit      bool
+	runCtx              context.Context
 }
 
 func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, error) {
@@ -108,18 +114,22 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 	if opts.ReconnectMaxDelay <= 0 {
 		opts.ReconnectMaxDelay = 3 * time.Second
 	}
-	b := &ConnectorVoiceBridge{
-		opts:               opts,
-		logPath:            voiceBridgeLogPath(),
-		ttlMs:              ttl,
-		state:              BridgeDisconnected,
-		bindings:           make(map[string]BridgeSessionBinding),
-		discoveredBindings: make(map[string]BridgeSessionBinding),
-		inFlightCount:      make(map[string]int),
-		inFlightBindings:   make(map[string]BridgeSessionBinding),
-		seqByTurn:          make(map[string]int),
+	if opts.UnresolvedRetryDelay <= 0 {
+		opts.UnresolvedRetryDelay = 2 * time.Second
 	}
-	if err := b.UpdateBindings(opts.InitialSessions); err != nil {
+	b := &ConnectorVoiceBridge{
+		opts:                opts,
+		logPath:             voiceBridgeLogPath(),
+		ttlMs:               ttl,
+		state:               BridgeDisconnected,
+		bindings:            make(map[string]BridgeSessionBinding),
+		discoveredBindings:  make(map[string]BridgeSessionBinding),
+		unresolvedRetryWake: make(chan struct{}, 1),
+		inFlightCount:       make(map[string]int),
+		inFlightBindings:    make(map[string]BridgeSessionBinding),
+		seqByTurn:           make(map[string]int),
+	}
+	if err := b.MergeBindingsSnapshot(opts.InitialSessions, opts.InitialUnresolvedRoutes); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -177,17 +187,96 @@ func (b *ConnectorVoiceBridge) effectiveBindingsLocked(now time.Time) map[string
 	return merged
 }
 
-func (b *ConnectorVoiceBridge) UpdateBindings(sessions []BridgeSessionBinding) error {
+func (b *ConnectorVoiceBridge) canAutoExitZeroLocked() bool {
+	return len(b.bindings)+len(b.discoveredBindings) == 0 && len(b.unresolvedRoutes) == 0
+}
+
+func (b *ConnectorVoiceBridge) signalUnresolvedRetry() {
+	select {
+	case b.unresolvedRetryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *ConnectorVoiceBridge) mergeBindingsSnapshot(
+	sessions []BridgeSessionBinding,
+	unresolved []UnresolvedVoiceRoute,
+) (bool, error) {
 	next := make(map[string]BridgeSessionBinding, len(sessions))
 	for _, raw := range sessions {
 		item, err := b.normalizeBinding(raw)
 		if err != nil {
-			return err
+			return false, err
 		}
 		next[item.SessionID] = item
 	}
+	unresolvedKeys := make(map[string]bool, len(unresolved))
+	for _, ur := range unresolved {
+		if ur.SourceKey != "" && ur.ContextKey != "" {
+			unresolvedKeys[ur.SourceKey+"\x00"+ur.ContextKey] = true
+		}
+	}
+
 	b.mu.Lock()
+	for sid, prev := range b.bindings {
+		if _, ok := next[sid]; !ok && prev.SourceKey != "" && prev.ContextKey != "" {
+			if unresolvedKeys[prev.SourceKey+"\x00"+prev.ContextKey] {
+				next[sid] = prev
+			}
+		}
+	}
+	changed := len(next) != len(b.bindings)
+	if !changed {
+		for sid, item := range next {
+			if !sameVoiceRegistration(b.bindings[sid], item) {
+				changed = true
+				break
+			}
+		}
+	}
 	b.bindings = next
+	b.unresolvedRoutes = append([]UnresolvedVoiceRoute(nil), unresolved...)
+	if !b.canAutoExitZeroLocked() {
+		b.shouldAutoExit = false
+	}
+	hasUnresolved := len(b.unresolvedRoutes) > 0
+	b.mu.Unlock()
+
+	if hasUnresolved {
+		b.signalUnresolvedRetry()
+	}
+	return changed, nil
+}
+
+// MergeBindingsSnapshot updates local bindings while preserving previously confirmed
+// sessions whose route status lookup failed transiently.
+func (b *ConnectorVoiceBridge) MergeBindingsSnapshot(
+	sessions []BridgeSessionBinding,
+	unresolved []UnresolvedVoiceRoute,
+) error {
+	changed, err := b.mergeBindingsSnapshot(sessions, unresolved)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	ws := b.activeWs
+	rctx := b.runCtx
+	b.mu.Unlock()
+	if rctx != nil {
+		b.syncPassiveObservation(rctx)
+	}
+	if changed && ws != nil {
+		_ = b.sendHello(ws)
+	}
+	return nil
+}
+
+func (b *ConnectorVoiceBridge) UpdateBindings(sessions []BridgeSessionBinding) error {
+	_, err := b.mergeBindingsSnapshot(sessions, nil)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
 	ws := b.activeWs
 	rctx := b.runCtx
 	b.mu.Unlock()
@@ -291,13 +380,108 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 	}
 }
 
+func (b *ConnectorVoiceBridge) reloadLocalSnapshot(ctx context.Context) (VoiceBridgeStateSnapshot, bool, error) {
+	if b.opts.ReloadLocalSnapshot != nil {
+		snap, err := b.opts.ReloadLocalSnapshot(ctx)
+		return snap, true, err
+	}
+	if b.opts.ReloadLocalSessions != nil {
+		list, err := b.opts.ReloadLocalSessions(ctx)
+		return VoiceBridgeStateSnapshot{Bindings: list}, true, err
+	}
+	return VoiceBridgeStateSnapshot{}, false, nil
+}
+
+func (b *ConnectorVoiceBridge) unresolvedRetryLoop(ctx context.Context) {
+	maxDelay := 15 * time.Second
+	if b.opts.UnresolvedRetryDelay > maxDelay {
+		maxDelay = b.opts.UnresolvedRetryDelay
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.unresolvedRetryWake:
+		}
+		delay := b.opts.UnresolvedRetryDelay
+		for ctx.Err() == nil {
+			b.mu.Lock()
+			pendingRoutes := len(b.unresolvedRoutes)
+			b.mu.Unlock()
+			if pendingRoutes == 0 {
+				break
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			snap, ok, err := b.reloadLocalSnapshot(ctx)
+			if !ok {
+				return
+			}
+			if err != nil {
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+				continue
+			}
+			changed, merr := b.mergeBindingsSnapshot(snap.Bindings, snap.UnresolvedRoutes)
+			if merr != nil {
+				break
+			}
+			var wsToHello *wsClientConn
+			var wsToClose *wsClientConn
+			b.mu.Lock()
+			if changed && b.activeWs != nil {
+				wsToHello = b.activeWs
+			}
+			if b.opts.ExitWhenZeroSessions && b.sawActiveFilter && b.canAutoExitZeroLocked() {
+				b.shouldAutoExit = true
+				if len(b.inFlightCount) == 0 && len(b.pending) == 0 {
+					wsToClose = b.activeWs
+				}
+			}
+			stillUnresolved := len(b.unresolvedRoutes) > 0
+			b.mu.Unlock()
+
+			b.syncPassiveObservation(ctx)
+			if wsToHello != nil && wsToClose == nil {
+				_ = b.sendHello(wsToHello)
+			}
+			if wsToClose != nil {
+				_ = wsToClose.Close()
+			}
+			if !stillUnresolved {
+				break
+			}
+			delay *= 2
+			if delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}
+}
+
 func (b *ConnectorVoiceBridge) Run(ctx context.Context) error {
 	b.mu.Lock()
 	b.runCtx = ctx
 	count := len(b.bindings)
+	hasUnresolved := len(b.unresolvedRoutes) > 0
 	b.mu.Unlock()
 	b.logEvent(bridgeLogEntry{Event: "bridge.start", SessionCount: &count})
 	b.syncPassiveObservation(ctx)
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+	if b.opts.ReloadLocalSnapshot != nil || b.opts.ReloadLocalSessions != nil {
+		go b.unresolvedRetryLoop(loopCtx)
+		if hasUnresolved {
+			b.signalUnresolvedRetry()
+		}
+	}
 	defer func() {
 		b.mu.Lock()
 		b.runCtx = nil
@@ -423,7 +607,7 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 		opcode, payload, err := ws.readMessage()
 		if err != nil {
 			b.mu.Lock()
-			autoExit := b.shouldAutoExit && len(b.inFlightCount) == 0 && len(b.bindings)+len(b.discoveredBindings) == 0
+			autoExit := b.shouldAutoExit && len(b.inFlightCount) == 0 && b.canAutoExitZeroLocked()
 			b.mu.Unlock()
 			if autoExit {
 				return ErrVoiceNoBoundSessions
@@ -534,27 +718,11 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		}
 		needResendHello := false
 
-		if !isReadyFrame && b.opts.ReloadLocalSessions != nil {
-			if latestLocal, lerr := b.opts.ReloadLocalSessions(ctx); lerr == nil {
-				nextLocal := make(map[string]BridgeSessionBinding, len(latestLocal))
-				for _, rawItem := range latestLocal {
-					if normItem, nerr := b.normalizeBinding(rawItem); nerr == nil {
-						nextLocal[normItem.SessionID] = normItem
-					}
-				}
-				b.mu.Lock()
-				if len(nextLocal) != len(b.bindings) {
+		if !isReadyFrame {
+			if snap, ok, lerr := b.reloadLocalSnapshot(ctx); ok && lerr == nil {
+				if changed, merr := b.mergeBindingsSnapshot(snap.Bindings, snap.UnresolvedRoutes); merr == nil && changed {
 					needResendHello = true
-				} else {
-					for sid, next := range nextLocal {
-						if !sameVoiceRegistration(b.bindings[sid], next) {
-							needResendHello = true
-							break
-						}
-					}
 				}
-				b.bindings = nextLocal
-				b.mu.Unlock()
 			}
 		}
 
@@ -573,6 +741,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 
 		if activeFilter != nil {
 			b.mu.Lock()
+			b.sawActiveFilter = true
 			for sid := range b.bindings {
 				if !activeFilter[sid] {
 					delete(b.bindings, sid)
@@ -628,14 +797,14 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			entry.Event = "bridge.ready"
 			entry.AcceptedCount = &accepted
 		}
-		if b.opts.ExitWhenZeroSessions && activeFilter != nil && totalLocal == 0 {
+		if b.opts.ExitWhenZeroSessions && activeFilter != nil && b.canAutoExitZeroLocked() {
 			if inFlight == 0 && len(b.pending) == 0 {
 				b.mu.Unlock()
 				b.logEvent(entry)
 				return ErrVoiceNoBoundSessions
 			}
 			b.shouldAutoExit = true
-		} else if totalLocal > 0 {
+		} else if !b.canAutoExitZeroLocked() {
 			b.shouldAutoExit = false
 		}
 		b.mu.Unlock()
@@ -743,7 +912,7 @@ func (b *ConnectorVoiceBridge) executeTurn(
 		} else {
 			b.inFlightCount[target.SessionID]--
 		}
-		if b.shouldAutoExit && len(b.inFlightCount) == 0 && len(b.bindings)+len(b.discoveredBindings) == 0 {
+		if b.shouldAutoExit && len(b.inFlightCount) == 0 && b.canAutoExitZeroLocked() {
 			closeWs = b.activeWs
 		}
 		b.mu.Unlock()
