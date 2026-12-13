@@ -24,6 +24,12 @@ const (
 	voiceBridgeIPCFileName = "voice-bridge.ipc.json"
 	cliInboxTTL            = 2 * time.Minute
 	cliActiveTurnTTL       = 10 * time.Minute
+	// A standalone agent answers with `voice reply` and then starts the next
+	// `voice wait`. A turn spoken in that gap, or right after a timed-out wait,
+	// is queued for a session whose listener left recently. Sessions that never
+	// had a listener, or lost it long ago, still get cli_no_waiter at once.
+	cliListenerGrace = 15 * time.Second
+	cliGraceInboxTTL = 2 * cliListenerGrace
 )
 
 var errCLINoWaiter = errors.New("no CLI listener for this session")
@@ -87,6 +93,9 @@ type CLIVoiceAdapter struct {
 	sequence    uint64
 	observed    map[string]observedCLISession
 	passiveSink PassiveTurnEventSink
+	// recentUntil marks sessions whose listener detached or whose voice turn
+	// was answered within cliListenerGrace.
+	recentUntil map[string]time.Time
 }
 
 func voiceBridgeIPCPath() (string, error) {
@@ -134,6 +143,7 @@ func newCLIVoiceAdapterAt(ipcPath string) (*CLIVoiceAdapter, error) {
 		token:       token,
 		ln:          ln,
 		activeTurns: make(map[string]activeCLITurn),
+		recentUntil: make(map[string]time.Time),
 	}
 
 	mux := http.NewServeMux()
@@ -205,18 +215,51 @@ func (a *CLIVoiceAdapter) SyncObservedBindings(_ context.Context, bindings []Bin
 	}
 }
 
+// Expired queued turns are removed only by expireInbox, which reports them
+// as failed after the queued ACK. Other paths just skip them.
 func (a *CLIVoiceAdapter) pruneLocked(now time.Time) {
+	for id, active := range a.activeTurns {
+		if !now.Before(active.expiresAt) {
+			delete(a.activeTurns, id)
+		}
+	}
+	for sid, until := range a.recentUntil {
+		if !now.Before(until) {
+			delete(a.recentUntil, sid)
+		}
+	}
+}
+
+func (a *CLIVoiceAdapter) markRecentLocked(sid string, now time.Time) {
+	if sid != "" {
+		a.recentUntil[sid] = now.Add(cliListenerGrace)
+	}
+}
+
+// expireInbox drops queued turns nobody claimed in time and emits turn_failed
+// outside the lock, so the service does not keep waiting on a queued ACK.
+func (a *CLIVoiceAdapter) expireInbox() {
+	now := time.Now()
+	var expired []queuedCLITurn
+	a.mu.Lock()
 	kept := a.inbox[:0]
 	for _, item := range a.inbox {
 		if now.Before(item.expiresAt) {
 			kept = append(kept, item)
+		} else {
+			expired = append(expired, item)
 		}
 	}
 	clear(a.inbox[len(kept):])
 	a.inbox = kept
-	for id, active := range a.activeTurns {
-		if !now.Before(active.expiresAt) {
-			delete(a.activeTurns, id)
+	closed := a.closed
+	a.mu.Unlock()
+	if closed {
+		return
+	}
+	for _, item := range expired {
+		if item.emit != nil {
+			item.emit(EventTurnFailed, "")
 		}
 	}
 }
@@ -277,14 +320,20 @@ func (a *CLIVoiceAdapter) DeliverTurn(
 			return DeliveryStartedIdle, nil
 		}
 	}
+	ttl := cliInboxTTL
 	if a.latestTurnLocked(sid) == "" {
-		return DeliveryRuntimeOffline, errCLINoWaiter
+		if until, ok := a.recentUntil[sid]; !ok || !now.Before(until) {
+			return DeliveryRuntimeOffline, errCLINoWaiter
+		}
+		ttl = cliGraceInboxTTL
 	}
 	a.inbox = append(a.inbox, queuedCLITurn{
 		turn:      cliTurn,
 		emit:      emit,
-		expiresAt: now.Add(cliInboxTTL),
+		expiresAt: now.Add(ttl),
 	})
+	// Fire just after the deadline so expireInbox sees the item as expired.
+	time.AfterFunc(ttl+10*time.Millisecond, a.expireInbox)
 	return DeliveryQueued, nil
 }
 
@@ -325,7 +374,7 @@ func (a *CLIVoiceAdapter) wait(ctx context.Context, sid string, timeoutMs int64)
 	now := time.Now()
 	a.pruneLocked(now)
 	for i, item := range a.inbox {
-		if item.turn.SessionID == sid {
+		if item.turn.SessionID == sid && now.Before(item.expiresAt) {
 			a.inbox = slices.Delete(a.inbox, i, i+1)
 			a.activateLocked(item.turn, item.emit, now)
 			a.mu.Unlock()
@@ -355,6 +404,8 @@ func (a *CLIVoiceAdapter) wait(ctx context.Context, sid string, timeoutMs int64)
 	defer a.mu.Unlock()
 	if i := slices.Index(a.waiters, waiter); i >= 0 {
 		a.waiters = slices.Delete(a.waiters, i, i+1)
+		// The agent usually re-arms right after a timeout; keep its next turn.
+		a.markRecentLocked(sid, time.Now())
 		return CLIVoiceTurn{Outcome: "timeout"}
 	}
 	return <-waiter.ch
@@ -419,6 +470,8 @@ func (a *CLIVoiceAdapter) resolveOutbound(turnID, sid string, kind OutboundEvent
 		}
 		if kind == EventTurnCompleted {
 			delete(a.activeTurns, turnID)
+			// The next `voice wait` is about to start; do not reject a quick follow-up.
+			a.markRecentLocked(active.sessionID, time.Now())
 		}
 		return turnID, active.emit
 	}
@@ -449,10 +502,13 @@ func (a *CLIVoiceAdapter) Close() error {
 		return nil
 	}
 	a.closed = true
+	// Release every blocked /wait handler before Shutdown, which waits for
+	// active handlers and does not cancel their request contexts.
 	for _, waiter := range a.waiters {
 		waiter.ch <- CLIVoiceTurn{Outcome: "bridge_stopped"}
 	}
 	a.waiters = nil
+	a.inbox = nil
 	a.mu.Unlock()
 
 	if a.ipcPath != "" {

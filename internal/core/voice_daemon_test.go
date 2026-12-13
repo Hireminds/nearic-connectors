@@ -242,6 +242,10 @@ func TestUpgradeVoiceBridgeReplacesDaemonFromOtherExecutable(t *testing.T) {
 	home := setupVoiceDaemonProfile(t)
 	oldExe := copyTestExecutable(t, home, "nearic-old")
 	newExe := copyTestExecutable(t, home, "nearic-new")
+	older := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(oldExe, older, older); err != nil {
+		t.Fatal(err)
+	}
 	pid, done := startFakeVoiceBridge(t, oldExe)
 	if isRunningVoiceBridgeCurrent(newExe) {
 		t.Fatal("daemon from another executable must be stale")
@@ -284,6 +288,56 @@ func TestUpgradeVoiceBridgeLeavesOrphanDaemonWithoutPID(t *testing.T) {
 	}
 }
 
+func TestCompareBridgeVersions(t *testing.T) {
+	for _, tc := range []struct {
+		newer, older string
+		order        int
+		ordered      bool
+	}{
+		{"0.5.3", "0.5.3-preview", 1, true},
+		{"runtime-v0.5.3-rc.10", "v0.5.3-rc.2", 1, true},
+		{"0.5.3-preview.gabc", "0.5.3-preview.gdef", 0, false},
+		{"0.5.3+build.2", "v0.5.3", 0, true},
+		{"dev", "0.5.3", 0, false},
+	} {
+		if n, ok := compareBridgeVersions(tc.newer, tc.older); n != tc.order || ok != tc.ordered {
+			t.Errorf("compare(%q, %q) = (%d, %t)", tc.newer, tc.older, n, ok)
+		}
+		if n, ok := compareBridgeVersions(tc.older, tc.newer); n != -tc.order || ok != tc.ordered {
+			t.Errorf("compare(%q, %q) = (%d, %t)", tc.older, tc.newer, n, ok)
+		}
+	}
+}
+
+func TestCallerExecutableStamp(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	link := filepath.Join(dir, "self")
+	if err := os.Symlink(self, link); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, []byte("different build"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NEARIC_DISABLE_AUTO_BRIDGE", "")
+	t.Setenv("NEARIC_BRIDGE_EXECUTABLE", other)
+	for _, tc := range []struct{ exe, explicit, version string }{
+		{self, "", BuildVersion()},
+		{link, "", BuildVersion()},
+		{resolveAutoBridgeExecutable(""), "", ""},
+		{other, other, BuildVersion()},
+	} {
+		stamp, err := callerExecutableStamp(tc.exe, tc.explicit)
+		if err != nil || stamp.Version != tc.version || stamp.Path == "" || stamp.Size == 0 {
+			t.Errorf("stamp(%q, %q) = %+v, %v, want version %q", tc.exe, tc.explicit, stamp, err, tc.version)
+		}
+	}
+}
+
 func TestBridgeStampUpgradeOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "running")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
@@ -303,7 +357,10 @@ func TestBridgeStampUpgradeOrder(t *testing.T) {
 		{"v0.10.0", "0.9.99", 1, true},
 		{"1.0.0", "0.99.99", 1, true},
 		{"0.5.2-preview.gzzz", "0.5.2-preview.gaaa", 1, false},
-		{"0.5.2-preview.gaaa", "0.5.2-preview.gzzz", 2, true},
+		{"0.5.2-preview.gaaa", "0.5.2-preview.gzzz", 2, false},
+		{"0.5.2-preview.gzzz", "0.5.2-preview.gaaa", 2, false},
+		{"0.5.3", "0.5.3-preview", 1, true},
+		{"0.5.3-preview", "0.5.3", 3, false},
 		{"0.5.2-preview.gaaa", "0.5.2-preview.gzzz", 3, true},
 		{"dev", "dev", 1, false},
 		{"dev", "dev", 3, true},

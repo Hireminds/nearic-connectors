@@ -150,6 +150,18 @@ func TestVoiceBridgeStandaloneCLIRoundTrip(t *testing.T) {
 					}
 				}
 			}
+
+			// A typed prompt answered with a bare `nearic voice reply` gets a fresh keyboard turn.
+			res, err := sendVoiceOutboundAt(ctx, a.ipcPath, "/reply", "", sid, "Привет")
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := peer.readJSON(t)
+			if event["type"] != "bridge.agent.event" || event["origin"] != "keyboard" || event["kind"] != "turn_completed" ||
+				event["sessionId"] != sid || event["fullText"] != "Привет" || event["seq"] != float64(1) ||
+				event["turnId"] != res["turnId"] || event["turnId"] == tid || res["outcome"] != "replied" {
+				t.Fatalf("bad keyboard reply: %v (%v)", event, res)
+			}
 		})
 	}
 }
@@ -238,9 +250,14 @@ func TestCLIOnlyQueuesDuringActiveTurnAndSelectsLatestReceived(t *testing.T) {
 	send("/reply", second, "", "turn_not_found")
 	send("/reply", "", sid, first)
 	send("/reply", first, "", "turn_not_found")
-	deliver(sid, DeliveryRuntimeOffline)
+	// The reply opens a short grace window for the next `voice wait`.
+	graced := deliver(sid, DeliveryQueued)
+	deliver(other, DeliveryRuntimeOffline)
 	if got := <-startCLIWait(ctx, a, sid, 0); got.err != nil || got.turn.TurnID != second {
 		t.Fatalf("queued wait: %+v", got)
+	}
+	if got := <-startCLIWait(ctx, a, sid, 0); got.err != nil || got.turn.TurnID != graced {
+		t.Fatalf("graced wait: %+v", got)
 	}
 	wait = startCLIWait(ctx, a, sid, 0)
 	awaitCLIListeners(t, a, 1)
@@ -251,10 +268,12 @@ func TestCLIOnlyQueuesDuringActiveTurnAndSelectsLatestReceived(t *testing.T) {
 	send("/progress", second, "", second)
 	send("/reply", "", sid, third)
 	send("/reply", second, "", second)
+	send("/reply", "", sid, graced)
 	send("/reply", "", sid, "session_not_found")
 
 	a.mu.Lock()
 	a.activeTurns[first] = activeCLITurn{sessionID: sid, sequence: 100, expiresAt: time.Now().Add(-time.Minute)}
+	clear(a.recentUntil) // the listener grace has elapsed
 	a.mu.Unlock()
 	deliver(sid, DeliveryRuntimeOffline)
 	if len(a.inbox) != 0 || len(a.activeTurns) != 0 {
@@ -288,5 +307,207 @@ func TestCLIKeyboardBindingRequiredAndClearedOnSync(t *testing.T) {
 		if err == nil || res["outcome"] != want {
 			t.Fatalf("%s: expected %s, got %v %v", step, want, res, err)
 		}
+	}
+}
+
+// A standalone agent replies and then re-arms `voice wait`. A follow-up spoken
+// in that gap must be queued for the same session only, never for a session
+// that has had no listener.
+func TestCLIListenerGraceIsPerSessionAndExpiresHonestly(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.SyncObservedBindings(ctx, nil, nil)
+	sid, other := NewOperationID(), NewOperationID()
+	failed := make(chan string, 4)
+	deliver := func(session string, want VoiceDeliveryStatus) string {
+		t.Helper()
+		id := NewOperationID()
+		status, err := a.DeliverTurn(ctx, BindingTarget{SessionID: session}, InboundVoiceTurn{TurnID: id},
+			func(kind OutboundEventKind, _ string) {
+				if kind == EventTurnFailed {
+					failed <- id
+				}
+			})
+		if status != want || (err != nil) != (want == DeliveryRuntimeOffline) {
+			t.Fatalf("delivery=%s err=%v, want %s", status, err, want)
+		}
+		if want == DeliveryRuntimeOffline && !errors.Is(err, errCLINoWaiter) {
+			t.Fatalf("offline without cli_no_waiter: %v", err)
+		}
+		return id
+	}
+
+	// Session A listens; session B never had a listener.
+	wait := startCLIWait(ctx, a, sid, 0)
+	awaitCLIListeners(t, a, 1)
+	deliver(other, DeliveryRuntimeOffline)
+	first := deliver(sid, DeliveryStartedIdle)
+	if got := <-wait; got.err != nil || got.turn.TurnID != first {
+		t.Fatalf("first wait: %+v", got)
+	}
+	if _, err := sendVoiceOutboundAt(ctx, a.ipcPath, "/reply", "", sid, "Готово"); err != nil {
+		t.Fatal(err)
+	}
+	// The owner speaks before the agent re-arms `voice wait`.
+	followUp := deliver(sid, DeliveryQueued)
+	deliver(other, DeliveryRuntimeOffline)
+	if got := <-startCLIWait(ctx, a, sid, 0); got.err != nil || got.turn.TurnID != followUp {
+		t.Fatalf("follow-up wait: %+v", got)
+	}
+	if _, err := sendVoiceOutboundAt(ctx, a.ipcPath, "/reply", followUp, "", "Готово"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A timed-out wait is re-armed by the agent as well.
+	a.mu.Lock()
+	clear(a.recentUntil)
+	a.mu.Unlock()
+	if got := <-startCLIWait(ctx, a, sid, 10*time.Millisecond); got.err != nil || got.turn.Outcome != "timeout" {
+		t.Fatalf("expected timeout: %+v", got)
+	}
+	afterTimeout := deliver(sid, DeliveryQueued)
+	if got := <-startCLIWait(ctx, a, sid, 0); got.err != nil || got.turn.TurnID != afterTimeout {
+		t.Fatalf("after-timeout wait: %+v", got)
+	}
+	if _, err := sendVoiceOutboundAt(ctx, a.ipcPath, "/reply", "", sid, "Готово"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nobody claims a queued turn: it fails once instead of vanishing.
+	orphan := deliver(sid, DeliveryQueued)
+	a.mu.Lock()
+	for i := range a.inbox {
+		a.inbox[i].expiresAt = time.Now().Add(-time.Millisecond)
+	}
+	a.mu.Unlock()
+	a.expireInbox()
+	select {
+	case got := <-failed:
+		if got != orphan {
+			t.Fatalf("failed turn %s, want %s", got, orphan)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	a.expireInbox()
+	if got := <-startCLIWait(ctx, a, sid, 10*time.Millisecond); got.err != nil || got.turn.Outcome != "timeout" {
+		t.Fatalf("expired turn was delivered: %+v", got)
+	}
+
+	// After the grace window the session is offline again.
+	a.mu.Lock()
+	for id := range a.recentUntil {
+		a.recentUntil[id] = time.Now().Add(-time.Millisecond)
+	}
+	a.mu.Unlock()
+	deliver(sid, DeliveryRuntimeOffline)
+	select {
+	case got := <-failed:
+		t.Fatalf("unexpected failure event for %s", got)
+	default:
+	}
+}
+
+// http.Server.Shutdown waits for active handlers without cancelling their
+// contexts, so Close must release an unbounded wait itself.
+func TestCLICloseReleasesUnboundedWaitPromptly(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.SyncObservedBindings(ctx, nil, nil)
+	waits := []<-chan cliWaitResult{
+		startCLIWait(ctx, a, NewOperationID(), 0),
+		startCLIWait(ctx, a, NewOperationID(), 0),
+	}
+	awaitCLIListeners(t, a, len(waits))
+	start := time.Now()
+	if err := a.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close stalled for %s on unbounded waits", elapsed)
+	}
+	for _, wait := range waits {
+		if got := <-wait; got.err != nil || got.turn.Outcome != "bridge_stopped" {
+			t.Fatalf("expected bridge_stopped, got %+v", got)
+		}
+	}
+	if status, err := a.DeliverTurn(ctx, BindingTarget{SessionID: NewOperationID()},
+		InboundVoiceTurn{TurnID: NewOperationID()}, nil); status != DeliveryRuntimeOffline || err == nil {
+		t.Fatalf("closed adapter accepted a turn: %s %v", status, err)
+	}
+}
+
+// Delivery, wait, reply, keyboard events, binding sync and Close share one
+// mutex. Sinks run outside it, so a sink that re-enters the adapter (as the
+// bridge does through its own lock) cannot deadlock.
+func TestCLIAdapterConcurrentUseHasNoLockInversion(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sessions := []string{NewOperationID(), NewOperationID(), NewOperationID()}
+	targets := make([]BindingTarget, len(sessions))
+	for i, sid := range sessions {
+		targets[i] = BindingTarget{SessionID: sid, ConversationID: "chat", Platform: "portable"}
+	}
+	var sink PassiveTurnEventSink
+	sink = func(PassiveKeyboardEvent) {
+		// Re-entering from the sink would deadlock if it ran under a.mu.
+		a.SyncObservedBindings(ctx, targets, sink)
+	}
+	a.SyncObservedBindings(ctx, targets, sink)
+	reenter := func(OutboundEventKind, string) { a.SyncObservedBindings(ctx, targets, sink) }
+
+	done := make(chan struct{})
+	var workers []chan struct{}
+	spawn := func(fn func(i int)) {
+		finished := make(chan struct{})
+		workers = append(workers, finished)
+		go func() {
+			defer close(finished)
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				fn(i)
+			}
+		}()
+	}
+	for _, sid := range sessions {
+		sid := sid
+		spawn(func(int) { _, _ = waitVoiceTurnAt(ctx, a.ipcPath, sid, 5*time.Millisecond, false) })
+		spawn(func(int) {
+			_, _ = a.DeliverTurn(ctx, BindingTarget{SessionID: sid}, InboundVoiceTurn{TurnID: NewOperationID()}, reenter)
+		})
+		spawn(func(i int) {
+			endpoint := "/progress"
+			if i%2 == 1 {
+				endpoint = "/reply"
+			}
+			_, _ = sendVoiceOutboundAt(ctx, a.ipcPath, endpoint, "", sid, "Шаг")
+		})
+	}
+	spawn(func(int) { a.expireInbox() })
+	time.Sleep(300 * time.Millisecond)
+	close(done)
+	for _, finished := range workers {
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("adapter deadlocked under concurrent use")
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- a.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close deadlocked")
 	}
 }

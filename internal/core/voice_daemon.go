@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,50 +150,135 @@ func isRunningVoiceBridgeCurrent(exe string) bool {
 }
 
 // Preview suffixes identify commits and have no chronological ordering.
-func parseBridgeVersion(version string) (numbers [3]uint64, preview, ok bool) {
+// Other pre-releases follow SemVer 2.0 precedence; build metadata is ignored.
+func parseBridgeVersion(version string) (numbers [3]uint64, prerelease string, ok bool) {
 	version = strings.TrimPrefix(strings.TrimPrefix(version, "runtime-v"), "v")
-	base, suffix, preview := strings.Cut(version, "-")
+	version, _, _ = strings.Cut(version, "+")
+	base, prerelease, hasPrerelease := strings.Cut(version, "-")
 	parts := strings.Split(base, ".")
-	if len(parts) != len(numbers) || (preview && !strings.HasPrefix(suffix, "preview")) {
-		return numbers, false, false
+	if len(parts) != len(numbers) || (hasPrerelease && prerelease == "") {
+		return numbers, "", false
 	}
 	for i, part := range parts {
 		n, err := strconv.ParseUint(part, 10, 64)
-		if err != nil {
-			return numbers, false, false
+		if err != nil || (len(part) > 1 && part[0] == '0') {
+			return numbers, "", false
 		}
 		numbers[i] = n
 	}
-	return numbers, preview, true
+	for _, id := range strings.Split(prerelease, ".") {
+		if hasPrerelease && id == "" {
+			return numbers, "", false
+		}
+	}
+	return numbers, prerelease, true
 }
 
+func isPreviewBuild(prerelease string) bool {
+	return prerelease == "preview" || strings.HasPrefix(prerelease, "preview.")
+}
+
+// comparePrerelease applies SemVer 2.0 rules to two non-empty pre-releases.
+func comparePrerelease(a, b string) int {
+	left, right := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(left) && i < len(right); i++ {
+		x, xerr := strconv.ParseUint(left[i], 10, 64)
+		y, yerr := strconv.ParseUint(right[i], 10, 64)
+		switch {
+		case xerr == nil && yerr == nil:
+			if x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		case xerr == nil:
+			return -1
+		case yerr == nil:
+			return 1
+		default:
+			if order := strings.Compare(left[i], right[i]); order != 0 {
+				return order
+			}
+		}
+	}
+	return len(left) - len(right)
+}
+
+// compareBridgeVersions reports SemVer precedence. ordered is false for
+// unknown or development labels and for two different previews of one
+// release, which only identify commits.
+func compareBridgeVersions(current, running string) (order int, ordered bool) {
+	cur, curPre, curOK := parseBridgeVersion(current)
+	old, oldPre, oldOK := parseBridgeVersion(running)
+	if !curOK || !oldOK {
+		return 0, false
+	}
+	if order := slices.Compare(cur[:], old[:]); order != 0 {
+		return order, true
+	}
+	switch {
+	case curPre == oldPre:
+		return 0, true
+	case curPre == "":
+		return 1, true
+	case oldPre == "":
+		return -1, true
+	case isPreviewBuild(curPre) && isPreviewBuild(oldPre):
+		return 0, false
+	}
+	return comparePrerelease(curPre, oldPre), true
+}
+
+// shouldReplace decides whether the caller's executable should take over the
+// running daemon. It is antisymmetric for two installed copies, so callers
+// alternating between them never restart the daemon back and forth.
 func (current voiceBridgeStamp) shouldReplace(running voiceBridgeStamp) bool {
 	if running.Version == "" {
+		// Releases before versioned stamps: upgrade once.
 		return true
 	}
 	if current == running {
 		return false
 	}
-	cur, curPreview, curOK := parseBridgeVersion(current.Version)
-	old, oldPreview, oldOK := parseBridgeVersion(running.Version)
-	if curOK && oldOK {
-		if order := slices.Compare(cur[:], old[:]); order != 0 {
-			return order > 0
-		}
-		if curPreview != oldPreview {
-			return oldPreview
-		}
-		if !curPreview {
-			// Side-by-side copies of one release are interchangeable.
-			return false
-		}
+	if order, ordered := compareBridgeVersions(current.Version, running.Version); ordered {
+		// Never downgrade; copies of one release are interchangeable.
+		return order > 0
 	}
-	// For previews of one release and unversioned development builds, compare
-	// against the file at daemon startup, even if it was replaced in place.
-	if _, err := os.Stat(running.Path); os.IsNotExist(err) {
+	// Previews of one release, development builds and unknown labels fall
+	// back to the executable files recorded at daemon startup.
+	if _, err := os.Stat(running.Path); errors.Is(err, fs.ErrNotExist) {
 		return true
 	}
-	return current.Mtime >= running.Mtime
+	if current.Path == running.Path {
+		// The daemon's file was replaced in place. A known label already
+		// differs here; an unknown one must show a changed file.
+		return current.Version != "" || current.Size != running.Size || current.Mtime != running.Mtime
+	}
+	// Release archives normalise modification times. Equal times keep the
+	// running daemon instead of letting both copies replace each other.
+	return current.Mtime > running.Mtime
+}
+
+// callerExecutableStamp labels exe with this build's version only when exe is
+// this process's executable or a caller-vouched copy (explicitExe, used by
+// tests). An executable from NEARIC_BRIDGE_EXECUTABLE may be another build.
+func callerExecutableStamp(exe, explicitExe string) (voiceBridgeStamp, error) {
+	stamp, err := voiceBridgeExecutableStamp(exe)
+	if err != nil || strings.TrimSpace(explicitExe) != "" {
+		return stamp, err
+	}
+	self, serr := os.Executable()
+	if serr != nil {
+		stamp.Version = ""
+		return stamp, nil
+	}
+	selfInfo, serr := os.Stat(self)
+	exeInfo, eerr := os.Stat(stamp.Path)
+	if serr != nil || eerr != nil || !os.SameFile(selfInfo, exeInfo) {
+		stamp.Version = ""
+	}
+	return stamp, nil
 }
 
 // IsVoiceBridgeDaemonRunning probes the exclusive profile flock without disturbing any running daemon.
@@ -429,7 +516,7 @@ func ensureVoiceBridge(explicitExe string, onlyIfRunning bool) error {
 		return nil
 	}
 	if IsVoiceBridgeDaemonRunning("auto") {
-		current, err := voiceBridgeExecutableStamp(exe)
+		current, err := callerExecutableStamp(exe, explicitExe)
 		if err != nil {
 			return err
 		}
