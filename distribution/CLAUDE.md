@@ -32,4 +32,6 @@ claude --dangerously-load-development-channels plugin:nearic@nearic
 
 Каналы требуют входа через аккаунт claude.ai или ключ Claude Console. В организациях Team и Enterprise их должен включить администратор (`channelsEnabled`). Без флага или когда чат закрыт, Nearic передаёт реплику в разговор через фоновый `claude --print --resume`; в открытом окне без флага ответ появится после повторного открытия разговора.
 
+При активном канале мост отправляет `notifications/claude/channel` в открытый чат. Занятый Claude Code ставит такие сообщения в очередь даже при выборе `steer` или `interrupt`. Если свободный клиент за 5 секунд не отразил реплику в истории, мост повторяет доставку через `--resume`.
+
 [Установка для проекта или из папки](AGENT-ADAPTERS.md#claude-code) · [Все способы подключения](../README.md#quick-start)

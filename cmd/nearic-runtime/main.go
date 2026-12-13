@@ -30,6 +30,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	context.AfterFunc(ctx, stop)
+	if len(os.Args) > 1 && os.Args[1] == "wrap" {
+		code, err := core.RunWrapCLI(ctx, os.Args[2:], serviceClient)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "nearic wrap:", err)
+		}
+		os.Exit(code)
+	}
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

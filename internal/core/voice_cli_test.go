@@ -13,6 +13,7 @@ func TestVoiceCLIOptions(t *testing.T) {
 		args string
 		want voiceCLIAction
 	}{
+		{"listen --json --session abc", voiceCLIAction{name: "listen", jsonOut: true, sessionID: "abc"}},
 		{"wait --json", voiceCLIAction{name: "wait", jsonOut: true}},
 		{"wait --timeout 0", voiceCLIAction{name: "wait"}},
 		{"wait --timeout 7200s --session abc", voiceCLIAction{name: "wait", timeout: 2 * time.Hour, sessionID: "abc"}},
@@ -26,7 +27,7 @@ func TestVoiceCLIOptions(t *testing.T) {
 			t.Errorf("%q: %+v, %v", tc.args, got, err)
 		}
 	}
-	for _, args := range []string{"wait --timeout -1", "wait --timeout 99999999999999999", "wait --turn x", "reply --session", "reply --stdin text", "progress --turn --json", "progress --timeout 10", "reply --json"} {
+	for _, args := range []string{"listen --timeout 1", "listen --turn x", "listen --stdin", "listen text", "wait --timeout -1", "wait --timeout 99999999999999999", "wait --turn x", "reply --session", "reply --stdin text", "progress --turn --json", "progress --timeout 10", "reply --json"} {
 		if _, err := parseVoiceCLIAction(strings.Fields(args), strings.NewReader("")); err == nil {
 			t.Errorf("accepted %q", args)
 		}
@@ -53,5 +54,15 @@ func TestCurrentVoiceSessionRequiresVerifiedContext(t *testing.T) {
 	x.f.Unlock()
 	if id, err := currentVoiceSession(context.Background(), q, client); err != nil || id != sid {
 		t.Fatalf("voice session lookup: %q, %v", id, err)
+	}
+}
+
+func TestWrappedVoiceSessionPinsBareReply(t *testing.T) {
+	sid := NewOperationID()
+	t.Setenv("NEARIC_WRAPPED", "1")
+	t.Setenv("NEARIC_WRAPPED_SESSION", sid)
+	got, err := currentVoiceSession(context.Background(), RuntimeRequest{Platform: "portable"}, nil)
+	if err != nil || got != sid {
+		t.Fatalf("pinned session: %q, %v", got, err)
 	}
 }

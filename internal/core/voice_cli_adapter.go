@@ -59,6 +59,7 @@ type queuedCLITurn struct {
 }
 
 type activeCLITurn struct {
+	detached  bool // explicit replies only after the binding changes
 	sessionID string
 	emit      VoiceTurnEventSink
 	sequence  uint64
@@ -67,6 +68,7 @@ type activeCLITurn struct {
 
 type cliWaiter struct {
 	sessionID string
+	seq       uint64
 	ctx       context.Context
 	ch        chan CLIVoiceTurn
 }
@@ -77,7 +79,7 @@ type observedCLISession struct {
 }
 
 // CLIVoiceAdapter is the universal fallback VoiceRuntimeAdapter inside the background bridge daemon
-// for unknown / standalone CLI agent environments using SKILL.md (`nearic voice wait` + `nearic voice reply`).
+// for unknown / standalone CLI agent environments using SKILL.md (`voice wait`, `voice listen`, `wrap`, `voice progress` and `voice reply`).
 type CLIVoiceAdapter struct {
 	ipcPath string
 	token   string
@@ -89,6 +91,9 @@ type CLIVoiceAdapter struct {
 	published   bool
 	inbox       []queuedCLITurn
 	waiters     []*cliWaiter
+	listeners   []*cliListener
+	subSeq      uint64
+	done        chan struct{}
 	activeTurns map[string]activeCLITurn
 	sequence    uint64
 	observed    map[string]observedCLISession
@@ -142,12 +147,14 @@ func newCLIVoiceAdapterAt(ipcPath string) (*CLIVoiceAdapter, error) {
 		ipcPath:     ipcPath,
 		token:       token,
 		ln:          ln,
+		done:        make(chan struct{}),
 		activeTurns: make(map[string]activeCLITurn),
 		recentUntil: make(map[string]time.Time),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wait", a.handleWait)
+	mux.HandleFunc("/listen", a.handleListen)
 	mux.HandleFunc("/reply", a.handleReply)
 	mux.HandleFunc("/progress", a.handleProgress)
 	a.srv = &http.Server{
@@ -197,9 +204,9 @@ func (a *CLIVoiceAdapter) Prewarm(_ context.Context, _ BindingTarget) error {
 	return nil
 }
 
-func (a *CLIVoiceAdapter) SyncObservedBindings(_ context.Context, bindings []BindingTarget, sink PassiveTurnEventSink) {
+func (a *CLIVoiceAdapter) SyncObservedBindings(ctx context.Context, bindings []BindingTarget, sink PassiveTurnEventSink) {
+	var failed []queuedCLITurn
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	next := make(map[string]observedCLISession, len(bindings))
 	for _, target := range bindings {
 		sid := strings.ToLower(strings.TrimSpace(target.SessionID))
@@ -209,10 +216,21 @@ func (a *CLIVoiceAdapter) SyncObservedBindings(_ context.Context, bindings []Bin
 		}
 		next[sid] = session
 	}
+	// A real detach ends subscriptions. On daemon shutdown the child streams
+	// reconnect to the replacement daemon instead.
+	if ctx.Err() == nil {
+		for sid, old := range a.observed {
+			if fresh, ok := next[sid]; !ok || fresh.target != old.target {
+				failed = append(failed, a.disconnectSubscribersLocked(sid)...)
+			}
+		}
+	}
 	a.observed, a.passiveSink = next, sink
 	if !a.published && !a.closed {
 		a.published = a.publishIPC() == nil
 	}
+	a.mu.Unlock()
+	failCLITurns(failed)
 }
 
 // Expired queued turns are removed only by expireInbox, which reports them
@@ -257,7 +275,11 @@ func (a *CLIVoiceAdapter) expireInbox() {
 	if closed {
 		return
 	}
-	for _, item := range expired {
+	failCLITurns(expired)
+}
+
+func failCLITurns(items []queuedCLITurn) {
+	for _, item := range items {
 		if item.emit != nil {
 			item.emit(EventTurnFailed, "")
 		}
@@ -277,7 +299,7 @@ func (a *CLIVoiceAdapter) latestTurnLocked(sid string) string {
 	var id string
 	var latest uint64
 	for tid, active := range a.activeTurns {
-		if active.sessionID == sid && active.sequence > latest {
+		if !active.detached && active.sessionID == sid && active.sequence > latest {
 			id, latest = tid, active.sequence
 		}
 	}
@@ -312,26 +334,22 @@ func (a *CLIVoiceAdapter) DeliverTurn(
 		return DeliveryRuntimeOffline, errors.New("cli voice adapter closed")
 	}
 	a.pruneLocked(now)
-	for i, w := range a.waiters {
-		if w.sessionID == sid && w.ctx.Err() == nil {
-			a.waiters = slices.Delete(a.waiters, i, i+1)
-			a.activateLocked(cliTurn, emit, now)
-			w.ch <- cliTurn
-			return DeliveryStartedIdle, nil
-		}
+	item := queuedCLITurn{turn: cliTurn, emit: emit}
+	if len(a.inbox) > 0 && a.hasActiveSubscriberLocked(sid) {
+		a.drainInboxLocked(sid, now)
+	}
+	if a.dispatchLocked(item, now) {
+		return DeliveryStartedIdle, nil
 	}
 	ttl := cliInboxTTL
-	if a.latestTurnLocked(sid) == "" {
+	if !a.hasActiveSubscriberLocked(sid) && a.latestTurnLocked(sid) == "" {
 		if until, ok := a.recentUntil[sid]; !ok || !now.Before(until) {
 			return DeliveryRuntimeOffline, errCLINoWaiter
 		}
 		ttl = cliGraceInboxTTL
 	}
-	a.inbox = append(a.inbox, queuedCLITurn{
-		turn:      cliTurn,
-		emit:      emit,
-		expiresAt: now.Add(ttl),
-	})
+	item.expiresAt = now.Add(ttl)
+	a.inbox = append(a.inbox, item)
 	// Fire just after the deadline so expireInbox sees the item as expired.
 	time.AfterFunc(ttl+10*time.Millisecond, a.expireInbox)
 	return DeliveryQueued, nil
@@ -381,7 +399,7 @@ func (a *CLIVoiceAdapter) wait(ctx context.Context, sid string, timeoutMs int64)
 			return item.turn
 		}
 	}
-	waiter := &cliWaiter{sessionID: sid, ctx: ctx, ch: make(chan CLIVoiceTurn, 1)}
+	waiter := &cliWaiter{sessionID: sid, seq: a.nextSubscriberSeqLocked(), ctx: ctx, ch: make(chan CLIVoiceTurn, 1)}
 	a.waiters = append(a.waiters, waiter)
 	a.mu.Unlock()
 
@@ -471,7 +489,9 @@ func (a *CLIVoiceAdapter) resolveOutbound(turnID, sid string, kind OutboundEvent
 		if kind == EventTurnCompleted {
 			delete(a.activeTurns, turnID)
 			// The next `voice wait` is about to start; do not reject a quick follow-up.
-			a.markRecentLocked(active.sessionID, time.Now())
+			if !active.detached {
+				a.markRecentLocked(active.sessionID, time.Now())
+			}
 		}
 		return turnID, active.emit
 	}
@@ -502,6 +522,7 @@ func (a *CLIVoiceAdapter) Close() error {
 		return nil
 	}
 	a.closed = true
+	close(a.done)
 	// Release every blocked /wait handler before Shutdown, which waits for
 	// active handlers and does not cancel their request contexts.
 	for _, waiter := range a.waiters {
