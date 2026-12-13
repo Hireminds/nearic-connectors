@@ -14,7 +14,9 @@ import (
 	"github.com/Hireminds/nearic-connectors/internal/core"
 )
 
-// IsVoiceTurnActive reports whether a voice-initiated turn is currently executing on the conversation.
+// IsVoiceTurnActive reports whether a turn with a voice sink is currently
+// executing on the conversation. Keyboard turns tracked from a shared owner do
+// not count: the transcript observer voices them.
 func (a *VoiceAdapter) IsVoiceTurnActive(rawThreadID string) bool {
 	convID, ok := normalizeThreadID(rawThreadID)
 	if !ok {
@@ -22,7 +24,8 @@ func (a *VoiceAdapter) IsVoiceTurnActive(rawThreadID string) bool {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.activeByConv[convID] != nil || len(a.queueByConv[convID]) > 0
+	st := a.activeByConv[convID]
+	return st != nil && st.emit != nil
 }
 
 func (a *VoiceAdapter) stopAllObservers() {
@@ -44,11 +47,14 @@ func (a *VoiceAdapter) SyncObservedBindings(
 	a.mu.Lock()
 	closed := a.closed
 	a.mu.Unlock()
-	if closed || sink == nil {
+	if closed {
 		a.stopAllObservers()
 		return
 	}
 
+	if sink == nil {
+		bindings = nil
+	}
 	desired := make(map[string]core.BindingTarget, len(bindings))
 	for _, b := range bindings {
 		convID, ok := normalizeThreadID(b.ConversationID)
@@ -66,6 +72,10 @@ func (a *VoiceAdapter) SyncObservedBindings(
 		a.observers = make(map[string]context.CancelFunc)
 	}
 	for k, cancel := range a.observers {
+		if strings.HasPrefix(k, lockQueueWatcherPrefix) {
+			// Queued voice turns keep their watcher until they finish.
+			continue
+		}
 		if _, keep := desired[k]; !keep {
 			delete(a.observers, k)
 			cancel()
@@ -77,7 +87,7 @@ func (a *VoiceAdapter) SyncObservedBindings(
 		}
 		watchCtx, cancel := context.WithCancel(ctx)
 		a.observers[k] = cancel
-		go a.watchConversationJSONL(watchCtx, target, sink)
+		go a.watchConversationJSONL(watchCtx, target, sink, false)
 	}
 	a.obsMu.Unlock()
 }
@@ -115,20 +125,41 @@ func findCodexTranscriptFile(convID string) string {
 	return found
 }
 
+// rolloutTurnMode decides who speaks a rollout turn.
+type rolloutTurnMode int
+
+const (
+	// rolloutPassive: a keyboard turn voiced through the passive sink.
+	rolloutPassive rolloutTurnMode = iota
+	// rolloutSuppressed: a turn that already speaks through a voice sink.
+	rolloutSuppressed
+	// rolloutRouted: a voice turn queued for another owner; its events go to
+	// the sink of the queued voice turn.
+	rolloutRouted
+)
+
 type codexPassiveTurnState struct {
-	turnID        string
+	turnID string
+	// rolloutTurnID is the turn ID written by Codex, empty if this observer
+	// joined the turn after its task_started line.
+	rolloutTurnID string
 	userText      string
 	finalText     string
 	emittedFinal  bool
 	seenItemIDs   map[string]bool
+	mode          rolloutTurnMode
+	route         *lockQueuedTurn
 }
 
 func (s *codexPassiveTurnState) reset() {
 	s.turnID = ""
+	s.rolloutTurnID = ""
 	s.userText = ""
 	s.finalText = ""
 	s.emittedFinal = false
 	s.seenItemIDs = make(map[string]bool)
+	s.mode = rolloutPassive
+	s.route = nil
 }
 
 func (s *codexPassiveTurnState) ensureTurnID(candidate string) string {
@@ -138,6 +169,7 @@ func (s *codexPassiveTurnState) ensureTurnID(candidate string) string {
 	norm := strings.ToLower(strings.TrimSpace(candidate))
 	if threadID.MatchString(norm) {
 		s.turnID = norm
+		s.rolloutTurnID = norm
 	} else {
 		s.turnID = core.NewOperationID()
 	}
@@ -160,19 +192,40 @@ func extractCodexContentText(items []struct {
 	return strings.TrimSpace(strings.Join(parts, "\n"))
 }
 
+// watchConversationJSONL tails the rollout transcript of a conversation from
+// its current end. With untilDrained it stops once no voice turn of this
+// conversation waits in Codex's queue.
 func (a *VoiceAdapter) watchConversationJSONL(
 	ctx context.Context,
 	target core.BindingTarget,
 	sink core.PassiveTurnEventSink,
+	untilDrained bool,
 ) {
-	path := findCodexTranscriptFile(target.ConversationID)
+	path, offset := transcriptTailStart(target.ConversationID)
+	a.watchConversationFrom(ctx, target, sink, untilDrained, path, offset)
+}
+
+// transcriptTailStart returns the rollout file of a conversation and its
+// current size, so only lines written from now on are observed.
+func transcriptTailStart(convID string) (string, int64) {
+	path := findCodexTranscriptFile(convID)
 	var offset int64
 	if path != "" {
 		if st, err := os.Stat(path); err == nil {
 			offset = st.Size()
 		}
 	}
+	return path, offset
+}
 
+func (a *VoiceAdapter) watchConversationFrom(
+	ctx context.Context,
+	target core.BindingTarget,
+	sink core.PassiveTurnEventSink,
+	untilDrained bool,
+	path string,
+	offset int64,
+) {
 	var partial bytes.Buffer
 	state := &codexPassiveTurnState{seenItemIDs: make(map[string]bool)}
 	ticker := time.NewTicker(150 * time.Millisecond)
@@ -188,40 +241,30 @@ func (a *VoiceAdapter) watchConversationJSONL(
 		if path == "" {
 			path = findCodexTranscriptFile(target.ConversationID)
 			if path == "" {
+				if untilDrained && a.lockWatcherDrained(target.ConversationID) {
+					return
+				}
 				continue
 			}
 			offset = 0
 		}
 
 		st, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		if st.Size() < offset {
+		if err == nil && st.Size() < offset {
 			offset = 0
 			partial.Reset()
 		}
-		if st.Size() == offset {
-			continue
+		if err == nil && st.Size() > offset {
+			if f, err := os.Open(path); err == nil {
+				if _, err := f.Seek(offset, io.SeekStart); err == nil {
+					chunk, _ := io.ReadAll(io.LimitReader(f, 2*1024*1024))
+					offset += int64(len(chunk))
+					partial.Write(chunk)
+				}
+				_ = f.Close()
+			}
 		}
 
-		f, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			_ = f.Close()
-			continue
-		}
-		chunk, err := io.ReadAll(io.LimitReader(f, 2*1024*1024))
-		_ = f.Close()
-		if len(chunk) == 0 && err != nil {
-			continue
-		}
-		offset += int64(len(chunk))
-		partial.Write(chunk)
-
-		voiceActive := a.IsVoiceTurnActive(target.ConversationID)
 		for {
 			raw := partial.Bytes()
 			nl := bytes.IndexByte(raw, '\n')
@@ -230,17 +273,16 @@ func (a *VoiceAdapter) watchConversationJSONL(
 			}
 			line := append([]byte(nil), raw[:nl]...)
 			partial.Next(nl + 1)
-			if voiceActive {
-				state.reset()
-				continue
-			}
-			a.consumeCodexTranscriptLine(target.SessionID, line, state, sink)
+			a.consumeCodexTranscriptLine(target, line, state, sink)
+		}
+		if untilDrained && a.lockWatcherDrained(target.ConversationID) {
+			return
 		}
 	}
 }
 
 func (a *VoiceAdapter) consumeCodexTranscriptLine(
-	sessionID string,
+	target core.BindingTarget,
 	line []byte,
 	state *codexPassiveTurnState,
 	sink core.PassiveTurnEventSink,
@@ -267,6 +309,16 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 	if json.Unmarshal(line, &entry) != nil {
 		return
 	}
+	convID := target.ConversationID
+	sessionID := target.SessionID
+	// suppressIfVoiceOwned switches a keyboard turn to silence once a voice
+	// sink owns it (voice turn or voice steer into a keyboard turn).
+	suppressIfVoiceOwned := func() bool {
+		if state.mode == rolloutPassive && a.rolloutVoiceOwned(convID, state.rolloutTurnID) {
+			state.mode = rolloutSuppressed
+		}
+		return state.mode == rolloutSuppressed
+	}
 
 	switch entry.Type {
 	case "event_msg":
@@ -274,14 +326,33 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 		case "task_started":
 			state.reset()
 			state.ensureTurnID(entry.Payload.TurnID)
+			suppressIfVoiceOwned()
 		case "turn_aborted":
+			if state.mode == rolloutRouted && a.finishLockQueued(state.route) {
+				state.route.emit(core.EventTurnFailed, "codex turn interrupted")
+			}
 			state.reset()
 		case "task_complete":
 			finalText := strings.TrimSpace(state.finalText)
 			if finalText == "" {
 				finalText = strings.TrimSpace(entry.Payload.LastAgentMessage)
 			}
-			if finalText == "" {
+			if state.mode == rolloutRouted {
+				if a.finishLockQueued(state.route) {
+					if !state.emittedFinal && finalText != "" {
+						state.route.emit(core.EventAssistantDelta, finalText)
+					}
+					state.route.emit(core.EventTurnCompleted, finalText)
+				}
+				state.reset()
+				return
+			}
+			if state.rolloutTurnID == "" {
+				if norm := strings.ToLower(strings.TrimSpace(entry.Payload.TurnID)); threadID.MatchString(norm) {
+					state.rolloutTurnID = norm
+				}
+			}
+			if finalText == "" || suppressIfVoiceOwned() {
 				state.reset()
 				return
 			}
@@ -308,12 +379,25 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 	case "response_item":
 		if entry.Payload.Type == "message" && entry.Payload.Role == "user" {
 			txt := extractCodexContentText(entry.Payload.Content)
-			if txt != "" {
-				if state.emittedFinal {
-					state.reset()
+			if txt == "" {
+				return
+			}
+			if state.emittedFinal && state.mode != rolloutRouted {
+				state.reset()
+			}
+			state.ensureTurnID("")
+			state.userText = txt
+			if state.mode != rolloutRouted {
+				route, owned := a.claimLockQueuedForRollout(convID, state.rolloutTurnID, txt, sessionID == "")
+				switch {
+				case route != nil:
+					state.mode = rolloutRouted
+					state.route = route
+				case owned:
+					state.mode = rolloutSuppressed
+				default:
+					suppressIfVoiceOwned()
 				}
-				state.ensureTurnID("")
-				state.userText = txt
 			}
 			return
 		}
@@ -328,6 +412,19 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 			}
 			tid := state.ensureTurnID("")
 			state.seenItemIDs[itemKey] = true
+			if state.mode == rolloutRouted {
+				if entry.Payload.Phase == "commentary" {
+					state.route.emit(core.EventInterTickProgress, txt)
+				} else {
+					state.finalText = txt
+					state.emittedFinal = true
+					state.route.emit(core.EventAssistantDelta, txt)
+				}
+				return
+			}
+			if suppressIfVoiceOwned() {
+				return
+			}
 			if entry.Payload.Phase == "commentary" {
 				sink(core.PassiveKeyboardEvent{
 					SessionID:      sessionID,

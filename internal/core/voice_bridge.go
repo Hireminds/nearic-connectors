@@ -774,20 +774,32 @@ func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
 		switch reason {
 		case "codex_binary_missing", "codex_spawn_failed", "codex_dial_failed",
 			"codex_initialize_failed", "codex_thread_resume_failed", "codex_turn_start_failed",
-			"codex_steer_failed", "rpc_timeout", "transport_closed":
+			"codex_steer_failed", "rpc_timeout", "transport_closed", deliveryNoteCodexThreadLockedQueued:
 			return reason
 		}
 	}
 	return ""
 }
 
+// deliveryNoteCodexThreadLockedQueued accompanies a positive delivery that
+// went through Codex's own queue. Only the diagnostic log records it.
+const deliveryNoteCodexThreadLockedQueued = "codex_thread_locked_queued"
+
 func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, status VoiceDeliveryStatus, reason string, started time.Time) {
+	logReason := reason
 	switch status {
 	case DeliveryStartedIdle, DeliveryInjectedSteer, DeliveryQueued, DeliveryInterruptedAndStarted:
 		reason = ""
+		if logReason != deliveryNoteCodexThreadLockedQueued {
+			logReason = ""
+		}
 	case DeliveryContextMismatch, DeliveryRuntimeOffline:
 	default:
 		status = DeliveryRuntimeOffline
+	}
+	if reason == deliveryNoteCodexThreadLockedQueued {
+		// A note is not a failure reason.
+		reason, logReason = "", ""
 	}
 	// Do not reflect arbitrary strings supplied in malformed ID fields.
 	if !channelUUID.MatchString(turn.TurnID) {
@@ -799,7 +811,7 @@ func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, 
 	duration := time.Since(started).Milliseconds()
 	b.logEvent(bridgeLogEntry{
 		Event: "bridge.turn_ack", TurnID: turn.TurnID, SessionID: turn.TargetSessionID,
-		DeliveryStatus: status, Reason: reason, DurationMs: &duration,
+		DeliveryStatus: status, Reason: logReason, DurationMs: &duration,
 	})
 	if ws != nil {
 		_ = ws.sendJSON(struct {

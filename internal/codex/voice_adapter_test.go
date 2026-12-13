@@ -439,6 +439,8 @@ func TestResolveCodexBinary(t *testing.T) {
 func TestSpawnAppServerTransportPathAndFailures(t *testing.T) {
 	t.Setenv("PATH", "/usr/bin:/bin")
 	t.Setenv("NEARIC_CODEX_APP_SERVER_URL", "")
+	// Keep a live control socket of the host profile out of this test.
+	t.Setenv("CODEX_HOME", t.TempDir())
 	bin := filepath.Join(t.TempDir(), "codex")
 	t.Setenv("NEARIC_CODEX_BIN", bin)
 	spawn := func(ctx context.Context) (AppServerTransport, error) { return SpawnAppServerTransport(ctx, "") }
