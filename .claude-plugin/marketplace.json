@@ -7,7 +7,7 @@
     {
       "name": "nearic",
       "source": "./plugins/claude",
-      "version": "0.5.2-preview.g8edd75547e51"
+      "version": "0.5.3-preview.g2a6afb2e7c7d"
     }
   ]
 }
