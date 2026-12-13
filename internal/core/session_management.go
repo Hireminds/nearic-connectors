@@ -13,6 +13,15 @@ const sessionPath = "/connector/v1/sessions"
 
 var errSessionResponse = errors.New("invalid session response")
 
+// Preserve the numeric status for diagnostics without retaining the response body.
+type sessionResponseError struct {
+	status int
+	err    error
+}
+
+func (e *sessionResponseError) Error() string { return e.err.Error() }
+func (e *sessionResponseError) Unwrap() error { return e.err }
+
 // Explicit wire types prevent accidental disclosure of host addresses, names,
 // signing material or unrecognised service response fields.
 type sessionAddress struct {
@@ -83,10 +92,10 @@ func (s *runtimeSession) postSessions(ctx context.Context, body []byte) (session
 	defer resp.Body.Close()
 	data, err := readConnectorResponse(resp.Body)
 	if err != nil {
-		return v, err
+		return v, &sessionResponseError{resp.StatusCode, err}
 	}
 	if json.Unmarshal(data, &v) != nil || v.Outcome == "" {
-		return v, errSessionResponse
+		return v, &sessionResponseError{resp.StatusCode, errSessionResponse}
 	}
 	switch resp.StatusCode {
 	case 200, 202:
@@ -99,7 +108,7 @@ func (s *runtimeSession) postSessions(ctx context.Context, body []byte) (session
 			return sessionReply{Outcome: v.Outcome}, nil
 		}
 	}
-	return v, errSessionResponse
+	return v, &sessionResponseError{resp.StatusCode, errSessionResponse}
 }
 
 func (s *runtimeSession) sessionInfo(ns string, v sessionView) (RuntimeResult, error) {

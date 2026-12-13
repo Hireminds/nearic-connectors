@@ -24,6 +24,7 @@ var version = "development"
 var claudeSessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func main() {
+	core.SetBuildVersion(version)
 	// SIGTERM (StopVoiceBridgeDaemon, launchd, systemd) cancels ctx so the voice bridge clears its
 	// PID records and exits with status 0; a repeated signal falls back to the default action.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -40,6 +41,11 @@ func run(ctx context.Context, args []string) error {
 		return runVoiceBridge(ctx, args[1:])
 	}
 	if len(args) >= 1 && args[0] == "voice" {
+		if core.IsVoiceCLIAction(args[1:]) {
+			status := core.RuntimeRequest{Action: "status"}
+			populateHostConversationAddress(&status)
+			return core.RunVoiceCLIAction(ctx, args[1:], status, customServiceClient)
+		}
 		return runVoiceSettings(ctx, args[1:])
 	}
 	if len(args) == 1 {

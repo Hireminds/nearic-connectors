@@ -1,7 +1,10 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,6 +23,8 @@ type bridgeLogEntry struct {
 	Timestamp      time.Time           `json:"ts"`
 	Event          string              `json:"event"`
 	Adapter        AdapterKind         `json:"adapter,omitempty"`
+	Platform       string              `json:"platform,omitempty"`
+	HTTPStatus     int                 `json:"httpStatus,omitempty"`
 	SessionID      string              `json:"sessionId,omitempty"`
 	TurnID         string              `json:"turnId,omitempty"`
 	DeliveryStatus VoiceDeliveryStatus `json:"deliveryStatus,omitempty"`
@@ -48,10 +53,6 @@ func shortBridgeID(id string) string {
 }
 
 func (b *ConnectorVoiceBridge) logEvent(entry bridgeLogEntry) {
-	if b.logPath == "" {
-		return
-	}
-	entry.Timestamp = time.Now().UTC()
 	entry.SessionID = shortBridgeID(entry.SessionID)
 	entry.TurnID = shortBridgeID(entry.TurnID)
 	if kind := b.opts.Adapter.AdapterKind(); ValidAdapterKind(kind) {
@@ -62,11 +63,44 @@ func (b *ConnectorVoiceBridge) logEvent(entry bridgeLogEntry) {
 	default:
 		entry.Kind = ""
 	}
+	writeBridgeLog(b.logPath, entry)
+}
+
+func logRouteStatusError(platform string, err error) {
+	switch platform {
+	case "terminal", "portable", "codex", "claude", "openclaw":
+	default:
+		platform = "unknown"
+	}
+	entry := bridgeLogEntry{Event: "bridge.route_status_error", Platform: platform, Reason: "request_failed"}
+	var response *sessionResponseError
+	if errors.As(err, &response) && response.status >= 100 && response.status <= 599 {
+		entry.HTTPStatus = response.status
+	}
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		entry.Reason = "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		entry.Reason = "timeout"
+	case errors.Is(err, errSessionResponse), errors.Is(err, errConnectorResponseTooLarge):
+		entry.Reason = "invalid_response"
+	case errors.As(err, &network):
+		entry.Reason = "network"
+	}
+	writeBridgeLog(voiceBridgeLogPath(), entry)
+}
+
+func writeBridgeLog(path string, entry bridgeLogEntry) {
+	if path == "" {
+		return
+	}
+	entry.Timestamp = time.Now().UTC()
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
-	appendBridgeLog(b.logPath, append(data, '\n'))
+	appendBridgeLog(path, append(data, '\n'))
 }
 
 // Logging is best effort. Never follow a symlink or write to a shared file.

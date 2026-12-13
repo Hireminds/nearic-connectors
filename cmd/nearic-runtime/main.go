@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +24,7 @@ import (
 var version = "dev"
 
 func main() {
+	core.SetBuildVersion(version)
 	// SIGTERM (StopVoiceBridgeDaemon, launchd, systemd) cancels ctx so the voice bridge clears its
 	// PID records and exits with status 0; a repeated signal falls back to the default action.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -70,7 +70,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "voice-bridge" {
 		return runVoiceBridgeCLI(ctx, args[1:])
 	}
-	if args[0] == "voice" && len(args) >= 2 && (args[1] == "wait" || args[1] == "reply") {
+	if args[0] == "voice" && core.IsVoiceCLIAction(args[1:]) {
 		return runVoiceCLIAction(ctx, args[1:])
 	}
 	single := len(args)%2 == 0 && args[len(args)-1] == "--json"
@@ -445,110 +445,9 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 }
 
 func runVoiceCLIAction(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: nearic voice wait [--session ID] [--timeout SEC] [--json] | nearic voice reply --turn ID [--stdin | TEXT...] [--json]")
+	status, err := commandRequest([]string{"status"})
+	if err != nil {
+		return err
 	}
-	switch args[0] {
-	case "wait":
-		var sessionID string
-		timeout := 120 * time.Second
-		jsonOut := false
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--json":
-				jsonOut = true
-			case "--session":
-				if i+1 >= len(args) {
-					return fmt.Errorf("missing value for --session")
-				}
-				i++
-				sessionID = strings.TrimSpace(args[i])
-			case "--timeout":
-				if i+1 >= len(args) {
-					return fmt.Errorf("missing value for --timeout")
-				}
-				i++
-				sec, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(args[i]), "s"))
-				if err != nil || sec <= 0 || sec > 600 {
-					return fmt.Errorf("invalid --timeout seconds (expected 1..600)")
-				}
-				timeout = time.Duration(sec) * time.Second
-			default:
-				return fmt.Errorf("usage: nearic voice wait [--session ID] [--timeout SEC] [--json]")
-			}
-		}
-		if sessionID == "" {
-			if statusReq, err := commandRequest([]string{"status"}); err == nil && statusReq.Platform != "" && statusReq.Platform != "conflict" {
-				origin := os.Getenv("NEARIC_ORIGIN")
-				if origin == "" {
-					origin = "https://nearic.ru"
-				}
-				if client, cerr := serviceClient(os.Getenv("NEARIC_CA_FILE")); cerr == nil {
-					if rt, rerr := core.NewRuntime(origin, client); rerr == nil {
-						res := rt.Handle(ctx, statusReq)
-						if sid, ok := res["sessionId"].(string); ok && strings.TrimSpace(sid) != "" {
-							sessionID = strings.TrimSpace(sid)
-						}
-					}
-				}
-			}
-		}
-		turn, err := core.WaitVoiceTurnCLI(ctx, sessionID, timeout)
-		if err != nil {
-			return err
-		}
-		if jsonOut {
-			return json.NewEncoder(os.Stdout).Encode(turn)
-		}
-		if turn.Outcome == "timeout" {
-			fmt.Println("Таймаут ожидания голосовой реплики с BOX.")
-			return nil
-		}
-		fmt.Printf("[%s] %s\n", turn.TurnID, turn.Transcript)
-		return nil
-
-	case "reply":
-		var turnID string
-		readStdin := false
-		jsonOut := false
-		var textParts []string
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--json":
-				jsonOut = true
-			case "--stdin":
-				readStdin = true
-			case "--turn":
-				if i+1 >= len(args) {
-					return fmt.Errorf("missing value for --turn")
-				}
-				i++
-				turnID = strings.TrimSpace(args[i])
-			default:
-				textParts = append(textParts, args[i])
-			}
-		}
-		text := strings.TrimSpace(strings.Join(textParts, " "))
-		if readStdin || text == "-" {
-			raw, err := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
-			if err != nil {
-				return err
-			}
-			text = strings.TrimSpace(string(raw))
-		}
-		if turnID == "" || text == "" {
-			return fmt.Errorf("usage: nearic voice reply --turn TURN_ID [--stdin | TEXT...] [--json]")
-		}
-		res, err := core.ReplyVoiceTurnCLI(ctx, turnID, text)
-		if err != nil {
-			return err
-		}
-		if jsonOut {
-			return json.NewEncoder(os.Stdout).Encode(res)
-		}
-		fmt.Println("Ответ отправлен на Nearic BOX.")
-		return nil
-	default:
-		return fmt.Errorf("usage: nearic voice wait | reply")
-	}
+	return core.RunVoiceCLIAction(ctx, args, status, serviceClient)
 }

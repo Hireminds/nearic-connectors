@@ -168,3 +168,44 @@ func TestVoiceBridgeLogRotationAndConcurrentWriters(t *testing.T) {
 		t.Fatalf("expected two log files, got %v, %v", entries, err)
 	}
 }
+
+func TestVoiceBridgeLogsOnlySafeRouteStatusDiagnostics(t *testing.T) {
+	x, q, _ := scenario(t)
+	q.Conversation = "private-chat"
+	x.enroll(q, "")
+	x.f.reply = func(map[string]any) (int, any) {
+		return 503, outcome("private-server-detail")
+	}
+	x.f.Unlock()
+	_, bindings, err := x.r.LoadVoiceBridgeState(context.Background(), "auto")
+	x.f.Lock()
+	if err != nil || len(bindings) != 0 {
+		t.Fatalf("failed route not skipped: %d bindings, %v", len(bindings), err)
+	}
+	logRouteStatusError("private-platform", fmt.Errorf("private-url: %w", context.DeadlineExceeded))
+	log := readBridgeLog(t, voiceBridgeLogPath())
+	if strings.Contains(log, "private-") || strings.Contains(log, x.r.origin) || strings.Contains(log, os.Getenv("HOME")) {
+		t.Fatal("private diagnostics leaked")
+	}
+	for _, key := range []string{"contextKey", "sourceKey"} {
+		if strings.Contains(log, x.f.received[0][key].(string)) {
+			t.Fatalf("%s leaked", key)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(log), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected two route diagnostics, got %d", len(lines))
+	}
+	for i, line := range lines {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != "bridge.route_status_error" {
+			t.Fatal("invalid route diagnostics")
+		}
+		if i == 0 && (len(entry) != 5 || entry["httpStatus"] != float64(503) || entry["platform"] != "portable" || entry["reason"] != "invalid_response") {
+			t.Fatal("expected sanitized HTTP failure")
+		}
+		if i == 1 && (len(entry) != 4 || entry["platform"] != "unknown" || entry["reason"] != "timeout") {
+			t.Fatal("expected sanitized timeout")
+		}
+	}
+}

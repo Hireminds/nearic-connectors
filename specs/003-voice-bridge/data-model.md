@@ -10,12 +10,12 @@
 
 | Поле (`Entity.field`) | Тип | Ограничения и правила валидации |
 |---|---|---|
-| `ConnectorVoiceBridge.adapterKind` | `string` | Обязательный идентификатор адаптера; строго одно из: `codex`, `claude_code`, `openclaw`, `remote_web_readonly`. |
+| `ConnectorVoiceBridge.adapterKind` | `string` | Обязательный идентификатор адаптера; строго одно из: `auto`, `codex`, `claude_code`, `openclaw`, `remote_web_readonly`. |
 | `ConnectorVoiceBridge.connectionState` | `string` | Текущее состояние канала к сервису: `disconnected`, `connecting`, `ready`, `auth_revoked`. При `auth_revoked` автоматические повторы подключения запрещены. |
 | `ConnectorVoiceBridge.sessionId` | `string` | Обязательный UUIDv4 серверной сессии (`nearic.connector_session`, `36` символов `^[0-9a-f-]{36}$`). |
 | `ConnectorVoiceBridge.sourceKey` | `string` | Обязательный непрозрачный ключ источника разговора `16..128` символов (`^[a-zA-Z0-9_-]{16,128}$`). |
 | `ConnectorVoiceBridge.contextKey` | `string` | Обязательный непрозрачный ключ проверенного контекста разговора `16..128` символов (`^[a-zA-Z0-9_-]{16,128}$`). |
-| `ConnectorVoiceBridge.voiceWakeCapable` | `bool` | `true` только при наличии живого локального рантайма (`codex`, `claude_code`) или персонального `OpenClaw Gateway`; `false` для чисто облачных веб-чатов без фонового приёмника. |
+| `ConnectorVoiceBridge.voiceWakeCapable` | `bool` | `true` только при наличии живого локального рантайма (`codex`, `claude_code`), локального CLI-адаптера (`terminal`, `portable`) или персонального `OpenClaw Gateway`; `false` для чисто облачных веб-чатов без фонового приёмника. |
 | `ConnectorVoiceBridge.pendingCompletionTtlMs` | `int` | Срок актуальности буферизованного маркера `turn_completed` при кратковременном реконнекте; диапазон `5000..60000` мс (по умолчанию `30000` мс). |
 
 ---

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -35,20 +36,39 @@ func voiceBridgeStampPath() (string, error) {
 	return filepath.Join(dir, "voice-bridge.stamp"), nil
 }
 
-// voiceBridgeExecutableStamp identifies the exact executable bytes a daemon runs:
-// a plugin or installer update changes the resolved path, size or modification time.
-func voiceBridgeExecutableStamp(exePath string) (string, error) {
+var buildVersion = "dev"
+
+// SetBuildVersion is called once at startup, before starting any goroutines.
+func SetBuildVersion(version string) {
+	buildVersion = strings.TrimSpace(version)
+	if buildVersion == "" || buildVersion == "development" {
+		buildVersion = "dev"
+	}
+}
+
+func BuildVersion() string { return buildVersion }
+
+type voiceBridgeStamp struct {
+	Version string `json:"version"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	Mtime   int64  `json:"mtime"`
+}
+
+func voiceBridgeExecutableStamp(exePath string) (voiceBridgeStamp, error) {
 	resolved, err := filepath.EvalSymlinks(exePath)
 	if err != nil {
 		if resolved, err = filepath.Abs(exePath); err != nil {
-			return "", err
+			return voiceBridgeStamp{}, err
 		}
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", err
+		return voiceBridgeStamp{}, err
 	}
-	return fmt.Sprintf("%s\t%d\t%d", resolved, info.Size(), info.ModTime().UnixNano()), nil
+	return voiceBridgeStamp{
+		Version: BuildVersion(), Path: resolved, Size: info.Size(), Mtime: info.ModTime().UnixNano(),
+	}, nil
 }
 
 func readVoiceBridgePID() int {
@@ -77,7 +97,9 @@ func WriteVoiceBridgePID() {
 		_ = os.Remove(stampPath)
 		if exe, eerr := os.Executable(); eerr == nil {
 			if stamp, terr := voiceBridgeExecutableStamp(exe); terr == nil {
-				_ = os.WriteFile(stampPath, []byte(stamp+"\n"), 0600)
+				if data, err := json.Marshal(stamp); err == nil {
+					_ = os.WriteFile(stampPath, append(data, '\n'), 0600)
+				}
 			}
 		}
 	}
@@ -106,22 +128,70 @@ func clearVoiceBridgePIDFiles(pid int) {
 	_ = os.Remove(path)
 }
 
-// isRunningVoiceBridgeCurrent reports whether the registered daemon runs exactly exe.
-// A missing stamp means a daemon from a release without stamps, which is never current.
+func runningVoiceBridgeStamp() voiceBridgeStamp {
+	path, err := voiceBridgeStampPath()
+	if err != nil {
+		return voiceBridgeStamp{}
+	}
+	var stamp voiceBridgeStamp
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, &stamp) != nil {
+		// Older releases wrote a tab-separated executable stamp, or only a PID.
+		return voiceBridgeStamp{}
+	}
+	return stamp
+}
+
 func isRunningVoiceBridgeCurrent(exe string) bool {
 	want, err := voiceBridgeExecutableStamp(exe)
-	if err != nil {
+	return err == nil && runningVoiceBridgeStamp() == want
+}
+
+// Preview suffixes identify commits and have no chronological ordering.
+func parseBridgeVersion(version string) (numbers [3]uint64, preview, ok bool) {
+	version = strings.TrimPrefix(strings.TrimPrefix(version, "runtime-v"), "v")
+	base, suffix, preview := strings.Cut(version, "-")
+	parts := strings.Split(base, ".")
+	if len(parts) != len(numbers) || (preview && !strings.HasPrefix(suffix, "preview")) {
+		return numbers, false, false
+	}
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return numbers, false, false
+		}
+		numbers[i] = n
+	}
+	return numbers, preview, true
+}
+
+func (current voiceBridgeStamp) shouldReplace(running voiceBridgeStamp) bool {
+	if running.Version == "" {
+		return true
+	}
+	if current == running {
 		return false
 	}
-	stampPath, err := voiceBridgeStampPath()
-	if err != nil {
-		return false
+	cur, curPreview, curOK := parseBridgeVersion(current.Version)
+	old, oldPreview, oldOK := parseBridgeVersion(running.Version)
+	if curOK && oldOK {
+		if order := slices.Compare(cur[:], old[:]); order != 0 {
+			return order > 0
+		}
+		if curPreview != oldPreview {
+			return oldPreview
+		}
+		if !curPreview {
+			// Side-by-side copies of one release are interchangeable.
+			return false
+		}
 	}
-	raw, err := os.ReadFile(stampPath)
-	if err != nil {
-		return false
+	// For previews of one release and unversioned development builds, compare
+	// against the file at daemon startup, even if it was replaced in place.
+	if _, err := os.Stat(running.Path); os.IsNotExist(err) {
+		return true
 	}
-	return strings.TrimSpace(string(raw)) == want
+	return current.Mtime >= running.Mtime
 }
 
 // IsVoiceBridgeDaemonRunning probes the exclusive profile flock without disturbing any running daemon.
@@ -343,19 +413,39 @@ func UninstallVoiceBridgeAutostart() {
 // voiceBridgeReplaceWait bounds how long a caller waits for a stale daemon to release the profile lock.
 const voiceBridgeReplaceWait = 3 * time.Second
 
-// StartVoiceBridgeBackground ensures OS autostart is registered and runs exactly one detached background
-// daemon from exe. A running daemon from another executable (for example, before a plugin or CLI update)
-// is stopped and replaced. It writes nothing to stdout or stderr.
+// StartVoiceBridgeBackground starts the bridge if absent or upgrades an older daemon.
 func StartVoiceBridgeBackground(explicitExe string) error {
+	return ensureVoiceBridge(explicitExe, false)
+}
+
+// UpgradeVoiceBridgeIfRunning never starts an absent daemon and is silent on MCP stdio.
+func UpgradeVoiceBridgeIfRunning(explicitExe string) error {
+	return ensureVoiceBridge(explicitExe, true)
+}
+
+func ensureVoiceBridge(explicitExe string, onlyIfRunning bool) error {
 	exe := resolveAutoBridgeExecutable(explicitExe)
 	if exe == "" {
 		return nil
 	}
 	if IsVoiceBridgeDaemonRunning("auto") {
-		if isRunningVoiceBridgeCurrent(exe) || !replaceRunningVoiceBridge(exe) {
-			InstallVoiceBridgeAutostart(exe)
+		current, err := voiceBridgeExecutableStamp(exe)
+		if err != nil {
+			return err
+		}
+		running := runningVoiceBridgeStamp()
+		if !current.shouldReplace(running) {
+			// An older CLI must not downgrade autostart on the next reboot either.
+			if !onlyIfRunning && current == running {
+				InstallVoiceBridgeAutostart(exe)
+			}
 			return nil
 		}
+		if !replaceRunningVoiceBridge(exe) {
+			return nil
+		}
+	} else if onlyIfRunning {
+		return nil
 	}
 	InstallVoiceBridgeAutostart(exe)
 	return spawnVoiceBridgeDaemon(exe)
@@ -377,24 +467,6 @@ func replaceRunningVoiceBridge(exe string) bool {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return true
-}
-
-// UpgradeVoiceBridgeIfRunning replaces a running daemon that was started from another executable
-// with one from the current executable. It never starts a daemon when none is running and is a
-// fast no-op when the running daemon is already current. It writes nothing to stdout or stderr,
-// so it is safe inside the MCP stdio server.
-func UpgradeVoiceBridgeIfRunning(explicitExe string) error {
-	exe := resolveAutoBridgeExecutable(explicitExe)
-	if exe == "" {
-		return nil
-	}
-	if !IsVoiceBridgeDaemonRunning("auto") {
-		return nil
-	}
-	if isRunningVoiceBridgeCurrent(exe) {
-		return nil
-	}
-	return StartVoiceBridgeBackground(exe)
 }
 
 func spawnVoiceBridgeDaemon(exe string) error {

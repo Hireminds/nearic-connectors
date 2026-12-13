@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +498,12 @@ func (b *ConnectorVoiceBridge) flushPendingCompletions(ws *wsClientConn) {
 	}
 }
 
+func sameVoiceRegistration(a, b BridgeSessionBinding) bool {
+	return a.SessionID == b.SessionID && a.SourceKey == b.SourceKey && a.ContextKey == b.ContextKey &&
+		a.Platform == b.Platform && a.ConversationID == b.ConversationID &&
+		a.VoiceWakeCapable == b.VoiceWakeCapable && slices.Equal(a.Capabilities, b.Capabilities)
+}
+
 func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClientConn, raw []byte, wasReady *bool) error {
 	var msg struct {
 		Type             string                `json:"type"`
@@ -539,8 +546,8 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 				if len(nextLocal) != len(b.bindings) {
 					needResendHello = true
 				} else {
-					for sid := range nextLocal {
-						if _, ok := b.bindings[sid]; !ok {
+					for sid, next := range nextLocal {
+						if !sameVoiceRegistration(b.bindings[sid], next) {
 							needResendHello = true
 							break
 						}
@@ -590,9 +597,9 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 				}
 			}
 			b.mu.Lock()
-			for sid := range nextDisc {
+			for sid, next := range nextDisc {
 				if _, inLocal := b.bindings[sid]; !inLocal {
-					if _, inPrev := b.discoveredBindings[sid]; !inPrev {
+					if !sameVoiceRegistration(b.discoveredBindings[sid], next) {
 						needResendHello = true
 					}
 				}
@@ -767,6 +774,9 @@ func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
 	}
 	if errors.Is(err, errAdapterMissing) {
 		return "adapter_missing"
+	}
+	if errors.Is(err, errCLINoWaiter) {
+		return "cli_no_waiter"
 	}
 	var diagnostic interface{ Reason() string }
 	if errors.As(err, &diagnostic) {

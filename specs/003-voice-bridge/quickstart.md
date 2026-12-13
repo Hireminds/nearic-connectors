@@ -19,7 +19,7 @@ python3 -B -m unittest tests/cli/test_cli.py tests/cli/test_voice_bridge.py -v
 Проверка целостности SDD-процесса и `tasks.md`:
 
 ```bash
-python3 scripts/spec-kit-task-state.py
+SPECIFY_FEATURE_DIRECTORY=specs/003-voice-bridge python3 scripts/spec-kit-task-state.py
 python3 -B -m unittest discover -s tests/process
 ```
 
@@ -39,4 +39,10 @@ python3 -B -m unittest discover -s tests/process
    - Проверить разделение `inter_tick_progress` (комментарий перед вызовом инструмента) и `assistant_delta`, обязательный финальный `turn_completed` и полное отсутствие тегов `[voice]` в истории чата всех трёх клиентов.
 4. **Управление `voiceSettings`, честные capabilities и синхронность `SKILL.md` (`US4`)**:
    - Переключить `voice_progress` (`off / auto / all`), `midWorkPolicy` и `wakeWordId` (`nearic`, `claw`, `claude`, `codex`, `tamagent`) через `nearic voice` и MCP `voiceSettings`.
-   - Проверить `voiceWakeCapable = false` на поверхности без фонового моста и идентичность правил голосового общения во всех файлах `SKILL.md`.
+   - Проверить `voiceWakeCapable = false` на поверхности без фонового моста. В скиллах плагинов проверить нативную озвучку, в переносимом скилле — выбор способа доставки по возможностям среды.
+5. **Самостоятельный CLI (`FR-013`)**
+   - Для `terminal` и `portable` подать реплику после более чем двух минут тишины при активном `nearic voice wait --json`. Проверить получение одного хода и его завершение через `nearic voice reply` без `--turn`. Повторить без слушателя и активного хода, ожидая `runtime_offline` с `cli_no_waiter`.
+   - Отправить `nearic voice progress` и `nearic voice reply` для клавиатурного запроса. Проверить общий UUID, `origin: "keyboard"` и адрес текущей сессии. При остановке моста проверить завершение всех ожидающих команд.
+6. **Обновление и повторная регистрация (`FR-014`)**
+   - Запустить более старый CLI рядом с более новым плагином. Проверить сохранение PID нового моста, включая разные предварительные сборки одного номера.
+   - Изменить возможность голосового пробуждения при прежнем ID сессии. Проверить новый `bridge.hello` и отсутствие текста и ключей маршрута в журнале при ошибке запроса статуса.

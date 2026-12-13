@@ -2,78 +2,291 @@ package core
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestCLIVoiceAdapterWaitAndReplyRoundTrip(t *testing.T) {
-	ipcPath := filepath.Join(t.TempDir(), "voice-bridge.ipc.json")
-	adapter, err := newCLIVoiceAdapterAt(ipcPath)
+func testCLIAdapter(t *testing.T) *CLIVoiceAdapter {
+	t.Helper()
+	a, err := newCLIVoiceAdapterAt(filepath.Join(t.TempDir(), voiceBridgeIPCFileName))
 	if err != nil {
-		t.Fatalf("newCLIVoiceAdapterAt failed: %v", err)
+		t.Fatal(err)
 	}
-	defer adapter.Close()
+	t.Cleanup(func() { _ = a.Close() })
+	return a
+}
 
-	multi := NewMultiVoiceAdapter(map[string]VoiceRuntimeAdapter{
-		"cli": adapter,
+func awaitCLIListeners(t *testing.T, a *CLIVoiceAdapter, count int) {
+	t.Helper()
+	waitForVoiceDaemon(t, "CLI listeners", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.waiters) == count
 	})
+}
 
-	const (
-		sessionID = "11111111-2222-3333-4444-555555555555"
-		turnID    = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-	)
+type cliWaitResult struct {
+	turn CLIVoiceTurn
+	err  error
+}
 
-	emitted := make(chan struct {
-		kind OutboundEventKind
-		text string
-	}, 2)
-	sink := func(kind OutboundEventKind, text string) {
-		emitted <- struct {
-			kind OutboundEventKind
-			text string
-		}{kind: kind, text: text}
+func startCLIWait(ctx context.Context, a *CLIVoiceAdapter, sid string, timeout time.Duration) <-chan cliWaitResult {
+	done := make(chan cliWaitResult, 1)
+	go func() {
+		turn, err := waitVoiceTurnAt(ctx, a.ipcPath, sid, timeout, false)
+		done <- cliWaitResult{turn, err}
+	}()
+	return done
+}
+
+func TestVoiceBridgeStandaloneCLIRoundTrip(t *testing.T) {
+	for _, platform := range []string{"terminal", "portable"} {
+		t.Run(platform, func(t *testing.T) {
+			x, q, _ := scenario(t)
+			q.Platform, q.Conversation = platform, NewOperationID()
+			if platform == "terminal" {
+				q.Profile, q.ShellPID = "shell", os.Getpid()
+			}
+			sid := x.enroll(q, "")["sessionId"].(string)
+			x.f.reply = func(map[string]any) (int, any) {
+				return 200, RuntimeResult{"outcome": "status", "signedIn": true, "sessionId": sid}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			x.f.Unlock()
+			auth, bindings, err := x.r.LoadVoiceBridgeState(ctx, "auto")
+			x.f.Lock()
+			if err != nil || len(bindings) != 1 || bindings[0].Platform != platform || bindings[0].ConversationID != q.Conversation {
+				t.Fatalf("unexpected loaded bindings: count=%d, err=%v", len(bindings), err)
+			}
+
+			a := testCLIAdapter(t)
+			multi := NewMultiVoiceAdapter(map[string]VoiceRuntimeAdapter{"cli": a})
+			peers := make(chan *testWsPeer, 1)
+			bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+				Endpoint:     startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p }),
+				AuthProvider: func(context.Context) (VoiceBridgeAuth, error) { return auth, nil },
+				Adapter:      multi, InitialSessions: bindings,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- bridge.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("bridge shutdown: %v", err)
+				}
+			}()
+			var peer *testWsPeer
+			select {
+			case peer = <-peers:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			defer peer.conn.Close()
+			_ = peer.conn.SetDeadline(time.Now().Add(5 * time.Second))
+			hello := peer.readJSON(t)
+			if hello["sessions"].([]any)[0].(map[string]any)["voiceWakeCapable"] != true {
+				t.Fatal("CLI binding cannot wake")
+			}
+			_ = peer.writeJSON(map[string]any{"type": "bridge.ready"})
+			deliver := func(id string) map[string]any {
+				t.Helper()
+				if err := peer.writeJSON(map[string]any{
+					"type": "bridge.turn.deliver", "turnId": id, "sessionId": sid, "transcript": "Проверь тесты",
+					"interruptedContext": map[string]any{"spokenPrefix": "Начинаю", "playedMs": 850},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return peer.readJSON(t)
+			}
+			ack := deliver(NewOperationID())
+			if ack["deliveryStatus"] != "runtime_offline" || ack["reason"] != "cli_no_waiter" ||
+				!strings.Contains(readBridgeLog(t, bridge.logPath), `"reason":"cli_no_waiter"`) {
+				t.Fatalf("unexpected offline ACK: %v", ack)
+			}
+			waiting := startCLIWait(ctx, a, sid, 0)
+			awaitCLIListeners(t, a, 1)
+			tid := NewOperationID()
+			if ack := deliver(tid); ack["deliveryStatus"] != "started_idle" || ack["turnId"] != tid || ack["reason"] != nil {
+				t.Fatalf("unexpected ACK: %v", ack)
+			}
+			got := <-waiting
+			if got.err != nil || got.turn.Outcome != "voice_turn" || got.turn.TurnID != tid ||
+				got.turn.Transcript != "Проверь тесты" || got.turn.InterruptedSpokenPrefix != "Начинаю" || got.turn.InterruptedPlayedMs != 850 {
+				t.Fatalf("unexpected CLI turn: %+v", got)
+			}
+
+			// The bridge must preserve voice addressing and then forward a new keyboard turn.
+			for _, keyboard := range []bool{false, true} {
+				for i, endpoint := range []string{"/progress", "/reply"} {
+					res, err := sendVoiceOutboundAt(ctx, a.ipcPath, endpoint, "", sid, "Проверка")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if keyboard && i == 0 {
+						id := res["turnId"].(string)
+						if !channelUUID.MatchString(id) || id == tid {
+							t.Fatal("keyboard turn needs its own UUID")
+						}
+						tid = id
+					}
+					event := peer.readJSON(t)
+					if event["type"] != "bridge.agent.event" || event["turnId"] != tid || res["turnId"] != tid ||
+						event["sessionId"] != sid || (event["origin"] == "keyboard") != keyboard || event["seq"] != float64(i+1) {
+						t.Fatalf("incorrect event addressing: %v", event)
+					}
+					if i == 0 && (event["kind"] != "inter_tick_progress" || event["text"] != "Проверка" || res["outcome"] != "progress_sent") {
+						t.Fatalf("bad progress: %v", event)
+					}
+					if i == 1 && (event["kind"] != "turn_completed" || event["fullText"] != "Проверка" || res["outcome"] != "replied") {
+						t.Fatalf("bad completion: %v", event)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCLIVoiceWaitCancellationTimeoutAndShutdown(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.SyncObservedBindings(ctx, nil, nil)
+	sid := NewOperationID()
+	if turn, err := waitVoiceTurnAt(ctx, a.ipcPath, sid, 10*time.Millisecond, false); err != nil || turn.Outcome != "timeout" {
+		t.Fatalf("expected timeout, got %v %v", turn, err)
 	}
 
-	status, err := multi.DeliverTurn(
-		context.Background(),
-		BindingTarget{SessionID: sessionID, Platform: "terminal", ConversationID: "shell-1"},
-		InboundVoiceTurn{
-			TurnID:          turnID,
-			TargetSessionID: sessionID,
-			Transcript:      "Проверь тесты в сервисе",
-		},
-		sink,
-	)
-	if err != nil {
-		t.Fatalf("DeliverTurn failed: %v", err)
+	waitCtx, stop := context.WithCancel(ctx)
+	waiting := startCLIWait(waitCtx, a, sid, 0)
+	awaitCLIListeners(t, a, 1)
+	stop()
+	if got := <-waiting; !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %+v", got)
 	}
-	if status != DeliveryQueued {
-		t.Fatalf("expected DeliveryQueued, got %q", status)
+	awaitCLIListeners(t, a, 0)
+	first := startCLIWait(ctx, a, sid, -time.Second)
+	second := startCLIWait(ctx, a, NewOperationID(), 0)
+	awaitCLIListeners(t, a, 2)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
 	}
-
-	received, err := waitVoiceTurnAt(context.Background(), ipcPath, sessionID, 3*time.Second, false)
-	if err != nil {
-		t.Fatalf("waitVoiceTurnAt failed: %v", err)
-	}
-	if received.Outcome != "voice_turn" || received.TurnID != turnID || received.Transcript != "Проверь тесты в сервисе" {
-		t.Fatalf("unexpected received turn: %+v", received)
-	}
-
-	res, err := sendVoiceOutboundAt(context.Background(), ipcPath, "/reply", turnID, "Все тесты зелёные!")
-	if err != nil {
-		t.Fatalf("sendVoiceOutboundAt failed: %v", err)
-	}
-	if res["outcome"] != "replied" {
-		t.Fatalf("unexpected reply result: %+v", res)
-	}
-
-	select {
-	case ev := <-emitted:
-		if ev.kind != EventTurnCompleted || ev.text != "Все тесты зелёные!" {
-			t.Fatalf("unexpected emitted event: %+v", ev)
+	for _, result := range []cliWaitResult{<-first, <-second} {
+		if result.err != nil || result.turn.Outcome != "bridge_stopped" {
+			t.Fatalf("expected bridge_stopped, got %+v", result)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for turn_completed emission")
+	}
+}
+
+func TestCLIOnlyQueuesDuringActiveTurnAndSelectsLatestReceived(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.SyncObservedBindings(ctx, nil, nil)
+	sid, other := NewOperationID(), NewOperationID()
+	emitted := make(chan string, 5)
+	deliver := func(session string, want VoiceDeliveryStatus) string {
+		t.Helper()
+		id := NewOperationID()
+		status, err := a.DeliverTurn(ctx, BindingTarget{SessionID: session}, InboundVoiceTurn{TurnID: id},
+			func(OutboundEventKind, string) { emitted <- id })
+		if status != want || (err != nil) != (want == DeliveryRuntimeOffline) {
+			t.Fatalf("delivery=%s err=%v, want %s", status, err, want)
+		}
+		return id
+	}
+	send := func(endpoint, id, session, want string) {
+		t.Helper()
+		res, err := sendVoiceOutboundAt(ctx, a.ipcPath, endpoint, id, session, "Ответ")
+		if want == "turn_not_found" || want == "session_not_found" {
+			if err == nil || res["outcome"] != want {
+				t.Fatalf("expected %s: %v, %v", want, res, err)
+			}
+			return
+		}
+		if err != nil || res["turnId"] != want {
+			t.Fatalf("expected turn %s: %v, %v", want, res, err)
+		}
+		select {
+		case got := <-emitted:
+			if got != want {
+				t.Fatalf("emitted turn %s, want %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	wait := startCLIWait(ctx, a, sid, 0)
+	awaitCLIListeners(t, a, 1)
+	deliver(other, DeliveryRuntimeOffline)
+	first := deliver(sid, DeliveryStartedIdle)
+	if got := <-wait; got.err != nil || got.turn.TurnID != first {
+		t.Fatalf("first wait: %+v", got)
+	}
+	deliver(other, DeliveryRuntimeOffline)
+	second := deliver(sid, DeliveryQueued)
+	send("/progress", "", sid, first)
+	send("/reply", first, other, "turn_not_found")
+	send("/reply", second, "", "turn_not_found")
+	send("/reply", "", sid, first)
+	send("/reply", first, "", "turn_not_found")
+	deliver(sid, DeliveryRuntimeOffline)
+	if got := <-startCLIWait(ctx, a, sid, 0); got.err != nil || got.turn.TurnID != second {
+		t.Fatalf("queued wait: %+v", got)
+	}
+	wait = startCLIWait(ctx, a, sid, 0)
+	awaitCLIListeners(t, a, 1)
+	third := deliver(sid, DeliveryStartedIdle)
+	if got := <-wait; got.err != nil || got.turn.TurnID != third {
+		t.Fatalf("third wait: %+v", got)
+	}
+	send("/progress", second, "", second)
+	send("/reply", "", sid, third)
+	send("/reply", second, "", second)
+	send("/reply", "", sid, "session_not_found")
+
+	a.mu.Lock()
+	a.activeTurns[first] = activeCLITurn{sessionID: sid, sequence: 100, expiresAt: time.Now().Add(-time.Minute)}
+	a.mu.Unlock()
+	deliver(sid, DeliveryRuntimeOffline)
+	if len(a.inbox) != 0 || len(a.activeTurns) != 0 {
+		t.Fatal("offline turns must not be buffered or made active")
+	}
+}
+
+func TestCLIKeyboardBindingRequiredAndClearedOnSync(t *testing.T) {
+	a := testCLIAdapter(t)
+	ctx := context.Background()
+	sid := NewOperationID()
+	target := BindingTarget{SessionID: sid, ConversationID: "chat", Platform: "portable"}
+	multi := NewMultiVoiceAdapter(map[string]VoiceRuntimeAdapter{"cli": a})
+	unexpected := func(PassiveKeyboardEvent) { t.Error("sent to an unbound session") }
+	multi.SyncObservedBindings(ctx, []BindingTarget{target}, nil)
+	for _, step := range []string{"no sink", "unknown session", "detached", "unknown turn"} {
+		var id string
+		want := "session_not_found"
+		switch step {
+		case "unknown session":
+			target.SessionID = NewOperationID()
+			multi.SyncObservedBindings(ctx, []BindingTarget{target}, unexpected)
+		case "detached":
+			multi.SyncObservedBindings(ctx, nil, unexpected)
+		case "unknown turn":
+			target.SessionID = sid
+			multi.SyncObservedBindings(ctx, []BindingTarget{target}, unexpected)
+			id, want = NewOperationID(), "turn_not_found"
+		}
+		res, err := sendVoiceOutboundAt(ctx, a.ipcPath, "/reply", id, sid, "Ответ")
+		if err == nil || res["outcome"] != want {
+			t.Fatalf("%s: expected %s, got %v %v", step, want, res, err)
+		}
 	}
 }

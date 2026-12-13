@@ -16,13 +16,17 @@
   5. `bridge.agent.event` (`Connector -> Service`) — мгновенная отправка `inter_tick_progress`, `assistant_delta`, `turn_completed` и `turn_failed` с монотонным `seq` для **всех** ходов текущей активной сессии колонки (как голосовых, так и начатых владельцем с клавиатуры в чате, с дедупликацией по ID хода).
   6. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
 
+При `bridge.sessions.sync` изменение `voiceWakeCapable`, платформы, идентификатора разговора или ключей маршрута существующей сессии вызывает повторный `bridge.hello`. Локальный адрес разговора остаётся на машине.
+
+В приватном профиле `voice-bridge.stamp` содержит версию, путь, размер и время изменения исполняемого файла на момент запуска. При автоматической замене приоритет имеет более высокая версия `MAJOR.MINOR.PATCH`. При равных номерах стабильный выпуск имеет приоритет перед предварительной сборкой. Для разных предварительных сборок одного номера замена допустима, если время изменения файла новой сборки не меньше времени, записанного при запуске моста. Если файл работающего моста удалён, допустима замена другой предварительной сборкой того же номера. Старую запись без версии обновляют при первом запуске совместимого клиента.
+
 ### Диагностика доставки
 
-В отрицательном `bridge.turn.ack` необязательное поле `reason` принимает только коды `binding_missing`, `wake_disabled`, `invalid_turn`, `invalid_conversation_id`, `adapter_missing`, `codex_binary_missing`, `codex_spawn_failed`, `codex_dial_failed`, `codex_initialize_failed`, `codex_thread_resume_failed`, `codex_turn_start_failed`, `codex_steer_failed`, `rpc_timeout` или `transport_closed`. При успехе и неизвестной причине поле отсутствует.
+В отрицательном `bridge.turn.ack` необязательное поле `reason` принимает только коды `binding_missing`, `wake_disabled`, `cli_no_waiter`, `invalid_turn`, `invalid_conversation_id`, `adapter_missing`, `codex_binary_missing`, `codex_spawn_failed`, `codex_dial_failed`, `codex_initialize_failed`, `codex_thread_resume_failed`, `codex_turn_start_failed`, `codex_steer_failed`, `rpc_timeout` или `transport_closed`. При успехе и неизвестной причине поле отсутствует.
 
 Служба сохраняет `PATH`, `NEARIC_CODEX_BIN` и `NEARIC_CODEX_APP_SERVER_URL` при установке. Адрес сервера имеет приоритет перед запуском процесса. Явно заданный бинарь обязателен. Без него мост проверяет `PATH`, затем Codex.app и стандартные каталоги установки CLI.
 
-В закрытом каталоге профиля рядом с `routes.sqlite3` мост хранит `voice-bridge.jsonl` и одну копию `.1` (до 1 МиБ каждая, права `0600`). Записи содержат только время UTC, тип события, сокращённые идентификаторы сессии и хода, адаптер, статус, код причины, счётчики, длительность, источник, вид события и длину текста. Ошибка записи не прерывает доставку.
+В закрытом каталоге профиля рядом с `routes.sqlite3` мост хранит `voice-bridge.jsonl` и одну копию `.1` (до 1 МиБ каждая, права `0600`). Записи содержат только время UTC, тип события, сокращённые идентификаторы сессии и хода, адаптер, статус, код причины, счётчики, длительность, источник, вид события и длину текста. При сбое запроса статуса маршрута запись `bridge.route_status_error` содержит только время, тип события, платформу, категорию ошибки и доступный HTTP-статус. Ошибка записи не прерывает доставку.
 
 ## 2. Привязка к рантаймам четырёх поддерживаемых поверхностей
 
@@ -31,7 +35,7 @@
 | **Codex (Desktop и CLI, Mac/Linux/VPS)** | `.mcp.json` (`stdio`: `bin/nearic mcp`, нативный `_meta.threadId` сохраняется в `SQLite`). | Локальный JSON-RPC `Codex App Server` по `threadId` (`turn/start`, mid-turn `steer`, `queue`, `turn/interrupt`). | Прямой поток `Codex App Server` для голосовых ходов + живой наблюдатель транскрипта активного `threadId` для клавиатурных ходов (`commentary` → `inter_tick_progress`, ответ → `assistant_delta` / `turn_completed`, дедупликация активных голосовых ходов). |
 | **Claude Code (Mac/Linux/VPS)** | `.mcp.json` (`stdio`: `scripts/nearic mcp`) + `PreToolUse` (`session_id` сохраняется в `SQLite`). | Двусторонний поток `claude --input-format stream-json --output-format stream-json --resume <session_id>`. | Прямой `stream_event` для голосовых ходов + живой наблюдатель транскрипта активного `session_id` для клавиатурных ходов (текст перед `tool_use` → `inter_tick_progress`, финальный ответ → `assistant_delta` / `turn_completed`, дедупликация). |
 | **OpenClaw Gateway (Mac/Linux/VPS)** | Плагин `index.mjs` проверяет владельца (`currentOwner`) и вызывает `bin/nearic` (`SQLite`). | Подача реплики в верифицированный `sessionId` владельца (`steer` / `queue` / `abort`). | Подписка на события активного `sessionId` в Gateway (`assistant`, `tool`, `lifecycle`) для всех ходов активной сессии. |
-| **Любой локальный агент со `SKILL.md` / CLI** | Вызов `nearic connect` (с `NEARIC_CONTEXT_ID` или `NEARIC_SHELL_ID` в `SQLite`). | Локальный защищённый loopback IPC демона (`nearic voice wait --json`). | Отправка ответа в тот же локальный IPC (`nearic voice reply --turn ID` / активная сессия). |
+| **Любой локальный агент со `SKILL.md` / CLI** | Вызов `nearic connect` (с `NEARIC_CONTEXT_ID` или `NEARIC_SHELL_ID` в `SQLite`). | Локальный защищённый loopback IPC демона (`nearic voice wait --json`). | Отправка ответа в тот же локальный IPC (`nearic voice reply`, `nearic voice progress`). |
 
 ---
 
@@ -41,7 +45,8 @@
 
 - `nearic connect / status / sessions / ping / continue / cancel / disconnect / logout` — единые операции сессий (автоматически управляют фоновым `nearic-bridge`).
 - `nearic voice [--progress off|auto|all] [--policy steer|queue|interrupt] [--wake-word nearic|claw|claude|codex|tamagent]` — чтение и обновление голосовых настроек текущей привязанной сессии и колонки.
-- `nearic voice wait` / `nearic voice reply` — команды локального IPC для неизвестных агентских сред со `SKILL.md`. *(Внутренний флаг запуска фонового процесса моста используется самим бинарём автоматически и в пользовательские инструкции не входит.)*
+- `nearic voice wait [--session ID] [--timeout SEC] [--json]` ждёт одну реплику текущей или явно указанной сессии. По умолчанию и при `--timeout 0` ожидание длится до реплики, отмены или остановки моста. Положительное число секунд задаёт срок ожидания. При остановке моста слушатели получают `bridge_stopped`. При наличии слушателя мост подтверждает `started_idle`. Пока агент обрабатывает полученный ход, следующая реплика может ждать в очереди (`queued`). Иначе мост возвращает `runtime_offline` с причиной `cli_no_waiter`.
+- `nearic voice reply [--turn ID] [--session ID] [--stdin | TEXT...] [--json]` завершает ход. Команда `nearic voice progress` с теми же параметрами передаёт промежуточный статус. Явный `--turn` адресует только этот активный ход. Без него CLI использует последний полученный незавершённый голосовой ход указанной или текущей сессии. Реплика в очереди становится активной только после получения через `wait`. Если активного хода нет, для привязанной сессии CLI отправляет событие с `origin: "keyboard"` и отдельным UUID хода. Неизвестный адрес не даёт права выбрать другой разговор.
 
 ### 3.2. Действие `nearic_voice_settings` в `nearic mcp`
 
