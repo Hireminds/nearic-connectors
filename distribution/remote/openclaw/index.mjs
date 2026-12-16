@@ -348,6 +348,58 @@ export function createOpenClawVoiceBridge(hostControl, options) {
   const dispatchChainByGatewaySession = new Map();
   const seqByTurn = new Map();
   const pendingCompletions = [];
+  const delivered = new Set();
+  const completedRuns = new Set();
+
+  // Some gateways supply UUIDs, others opaque host run identifiers. The
+  // owner submission and the reply must share one stable bridge turn.
+  function hostTurnId(runId) {
+    if (typeof runId !== "string" || !runId || runId.length > 512) return null;
+    if (UUID_RE.test(runId)) return runId.toLowerCase();
+    const bytes = createHash("sha256").update(runId).digest().subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return bytes.toString("hex").replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+  }
+
+  function syncGenerations(msg) {
+    if (!Array.isArray(msg.accountSessions)) return;
+    for (const hint of msg.accountSessions) {
+      const binding = bindings.get(String(hint.sessionId).toLowerCase());
+      if (!binding || !Number.isSafeInteger(hint.generation) || hint.generation <= 0) continue;
+      if (binding.generation && binding.generation !== hint.generation) {
+        // Only a fresh verified owner binding may follow a transfer.
+        bindings.delete(binding.nearicSessionId);
+        activeRunsByGatewaySession.delete(binding.gatewaySessionId);
+        continue;
+      }
+      binding.generation = hint.generation;
+    }
+  }
+
+  // Observe the owner's raw submission only where the gateway vouches for
+  // origin, recipient and event identity. Never intercept the native request.
+  async function observeOwner(event, ctx) {
+    if (event?.senderIsOwner !== true || event.isGroup !== false || ctx?.channelId !== "webchat" ||
+        !id(ctx.sessionKey) || typeof event.content !== "string" || !event.content.trim()) return;
+    const externalID = event.messageId ?? ctx.messageId ?? event.runId ?? ctx.runId;
+    if (!id(externalID)) return;
+    const matches = [...bindings.values()].filter(b => b.sessionKey === ctx.sessionKey &&
+      (!ctx.agentId || b.agentId === ctx.agentId));
+    if (matches.length !== 1) return;
+    const [binding] = matches;
+    if (!binding.generation || activeRunsByGatewaySession.get(binding.gatewaySessionId)?.voiceInitiated &&
+        activeRunsByGatewaySession.get(binding.gatewaySessionId)?.busy) return;
+    if (!(await verifyBindingAuthority(binding)) || bindings.get(binding.nearicSessionId) !== binding) return;
+    const turnId = hostTurnId(ctx.runId ?? event.runId) ?? randomUUID();
+    const userMessageId = createHash("sha256").update(externalID).digest("hex");
+    sendJson({
+      type: "bridge.agent.event", origin: "keyboard", kind: "owner_message",
+      sessionId: binding.nearicSessionId, generation: binding.generation, turnId, seq: nextSeq(turnId),
+      userMessageId, userTranscript: event.content,
+      atMs: Number.isSafeInteger(event.timestamp) && event.timestamp > 0 ? event.timestamp : undefined,
+    }, { bufferTerminal: true });
+  }
   let ws = null;
   let state = "disconnected";
   let stopped = false;
@@ -358,6 +410,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
   function nextSeq(turnId) {
     const n = (seqByTurn.get(turnId) ?? 0) + 1;
     seqByTurn.set(turnId, n);
+    if (seqByTurn.size > 1024) seqByTurn.delete(seqByTurn.keys().next().value);
     return n;
   }
 
@@ -390,6 +443,8 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     const sessions = [...bindings.values()].map(b => ({
       sessionId: b.nearicSessionId,
       voiceWakeCapable: true,
+      canSend: typeof hostControl.sendOwnerMessage === "function",
+      application: "OpenClaw",
       capabilities: ["steer_mid_turn", "queue_turn", "interrupt_turn", "live_deltas", "inter_tick_progress"],
     }));
     ws.sendText(JSON.stringify({
@@ -435,7 +490,9 @@ export function createOpenClawVoiceBridge(hostControl, options) {
 
   async function startOrSteerTurn(msg, pinnedSessionId, turnId) {
     const binding = bindings.get(pinnedSessionId);
-    if (!binding || !(await verifyBindingAuthority(binding))) {
+    if (!binding || (msg.origin === "cabinet" && (!binding.generation || msg.generation !== binding.generation)) ||
+        (msg.generation != null && msg.generation !== binding.generation) ||
+        !(await verifyBindingAuthority(binding)) || bindings.get(pinnedSessionId) !== binding) {
       sendJson({
         type: "bridge.turn.ack",
         turnId,
@@ -445,6 +502,11 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       return;
     }
 
+    if (msg.origin === "cabinet") {
+      if (delivered.has(turnId)) return;
+      delivered.add(turnId);
+      if (delivered.size > 1024) delivered.delete(delivered.values().next().value);
+    }
     const promptText = formatVoiceTurnInput(msg);
     const policy = msg.midWorkPolicy || "steer";
     let slot = activeRunsByGatewaySession.get(binding.gatewaySessionId);
@@ -453,6 +515,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       slot = {
         busy: true,
         voiceInitiated: true,
+        binding,
         inTool: false,
         pinnedNearicSessionId: pinnedSessionId,
         voiceTurnId: turnId,
@@ -583,7 +646,8 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     while (slot.queue.length > 0) {
       const nextQueued = slot.queue.shift();
       const liveBinding = bindings.get(nextQueued.pinnedSessionId);
-      if (!liveBinding || liveBinding !== nextQueued.binding || !(await verifyBindingAuthority(nextQueued.binding))) {
+      if (!liveBinding || liveBinding !== nextQueued.binding || !(await verifyBindingAuthority(nextQueued.binding)) ||
+          bindings.get(nextQueued.pinnedSessionId) !== liveBinding) {
         sendJson({
           type: "bridge.turn.ack",
           turnId: nextQueued.turnId,
@@ -605,10 +669,14 @@ export function createOpenClawVoiceBridge(hostControl, options) {
           message: nextQueued.promptText,
           mode: "idle",
         });
+        sendJson({ type: "bridge.turn.ack", turnId: nextQueued.turnId,
+          sessionId: nextQueued.pinnedSessionId, deliveryStatus: "started_idle" });
         return;
       } catch {
+        sendJson({ type: "bridge.turn.ack", turnId: nextQueued.turnId,
+          sessionId: nextQueued.pinnedSessionId, deliveryStatus: "runtime_offline" });
         sendJson({
-          type: "bridge.agent.event",
+          type: "bridge.agent.event", generation: liveBinding.generation,
           sessionId: nextQueued.pinnedSessionId,
           turnId: nextQueued.turnId,
           kind: "turn_failed",
@@ -631,6 +699,8 @@ export function createOpenClawVoiceBridge(hostControl, options) {
   function handleGatewayAgentEvent(event) {
     const gwSessionId = event?.sessionId;
     if (!id(gwSessionId)) return;
+    const hostId = hostTurnId(event.runId);
+    if (hostId && completedRuns.has(hostId)) return;
     let slot = activeRunsByGatewaySession.get(gwSessionId);
     if (!slot || !slot.busy) {
       const bound = findBindingByGatewaySession(gwSessionId);
@@ -642,16 +712,20 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       slot = {
         busy: true,
         voiceInitiated: false,
+        binding: bound,
         inTool: false,
         pinnedNearicSessionId: bound.nearicSessionId,
-        voiceTurnId: randomUUID().toLowerCase(),
+        voiceTurnId: hostId ?? randomUUID(),
         fullText: "",
         toolWaiters: [],
         queue: [],
       };
       activeRunsByGatewaySession.set(gwSessionId, slot);
     }
-    const originMeta = slot.voiceInitiated ? {} : { origin: "keyboard" };
+    const live = bindings.get(slot.pinnedNearicSessionId);
+    if (!live || live.gatewaySessionId !== gwSessionId || live.lifecycleRevision !== slot.binding.lifecycleRevision ||
+        live.generation !== slot.binding.generation) return;
+    const originMeta = { generation: live.generation, ...(slot.voiceInitiated ? {} : { origin: "keyboard" }) };
 
     if (event.stream === "tool") {
       if (event.phase === "start") {
@@ -702,6 +776,10 @@ export function createOpenClawVoiceBridge(hostControl, options) {
     }
 
     if (event.stream === "lifecycle" && (event.phase === "end" || event.phase === "error")) {
+      if (hostId) {
+        completedRuns.add(hostId);
+        if (completedRuns.size > 1024) completedRuns.delete(completedRuns.values().next().value);
+      }
       const finalKind = event.phase === "error" ? "turn_failed" : "turn_completed";
       const fullText = typeof event.fullText === "string" ? event.fullText : slot.fullText;
       if (!slot.voiceInitiated && !fullText && finalKind === "turn_completed") {
@@ -780,6 +858,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       onText(raw) {
         try {
           const msg = JSON.parse(raw);
+          if (msg.type === "bridge.ready" || msg.type === "bridge.sessions.sync") syncGenerations(msg);
           if (msg.type === "bridge.ready") {
             state = "ready";
             currentDelayMs = reconnectDelayMs;
@@ -850,7 +929,9 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       return Boolean(slot?.busy);
     },
     bindSession(binding) {
+      const previous = bindings.get(String(binding.nearicSessionId).toLowerCase());
       bindings.set(String(binding.nearicSessionId).toLowerCase(), {
+        generation: previous?.lifecycleRevision === binding.lifecycleRevision ? previous?.generation : undefined,
         ...binding,
         nearicSessionId: String(binding.nearicSessionId).toLowerCase(),
       });
@@ -871,6 +952,7 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       }
     },
     handleGatewayAgentEvent,
+    observeOwner,
     start() { void connectLoop(false); },
     stop() {
       stopped = true;
@@ -916,7 +998,12 @@ export default {
     // native MCP dispatch, OAuth and schemas as the only tools.
     const turns = new Map();
     const voiceBridge = resolveHostVoiceBridge(api);
-    if (api.voiceBridge && voiceBridge) {
+    if (voiceBridge && typeof api.on === "function") {
+      api.on("inbound_claim", async (event, ctx) => {
+        try { await voiceBridge.observeOwner(event, ctx); } catch { /* leave the gateway flow untouched */ }
+      });
+    }
+    if (api?.voiceBridge && voiceBridge) {
       voiceBridge.start();
     }
 

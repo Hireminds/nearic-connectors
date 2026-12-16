@@ -75,6 +75,27 @@ class Handler(BaseHTTPRequestHandler):
             ]
             return self.reply(outcome="sessions", signedIn=True, sessions=items)
         request = params.get("requestId", "")
+        if action in ("ask", "askResult", "resolveQuestion"):
+            if selected is None:
+                return self.reply(409, outcome="connect_required")
+            if action == "ask":
+                existing = service.questions.setdefault(request, (address, params["question"], str(uuid4()), params.get("native", False)))
+                if existing[:2] != (address, params["question"]):
+                    return self.reply(409, outcome="request_conflict")
+                return self.reply(202, outcome="pending", questionId=request)
+            saved = service.questions.get(request)
+            if not saved or saved[0] != address:
+                return self.reply(404, outcome="request_not_found")
+            if action == "resolveQuestion":
+                assert saved[3] and "native" not in params and params["answerId"] == saved[2]
+                service.receipts.append((request, params["resolution"]))
+                return self.reply(outcome=params["resolution"], questionId=request)
+            assert "native" not in params
+            prior = [state for key, state in service.receipts if key == request]
+            if prior:
+                return self.reply(outcome=prior[-1], questionId=request)
+            return self.reply(outcome="answered", questionId=request,
+                              answer={"answerId": saved[2], "text": "  Another time "})
         if action in ("continue", "readPing"):
             if not request and action == "continue":
                 request = service.last_request_by_address.get(address, "")
@@ -110,6 +131,8 @@ class Handler(BaseHTTPRequestHandler):
             target = service.channels.setdefault(key, dict(
                 sessionId=str(uuid4()), channelId=str(uuid4()), deviceId=DEVICE,
                 selectionKey=params.get("selectionKey", ""), deviceName=device["name"]))
+            if params.get("title"):
+                target.setdefault("title", params["title"])
             prior = next((a for a, value in service.active.items() if value == key), None)
             if transfer := params.get("transfer"):
                 if service.challenges.pop(transfer, None) != (key, address, prior):
@@ -153,6 +176,8 @@ def fixture(root):
         service.active = {}
         service.challenges = {}
         service.saved_actions = {}
+        service.questions = {}
+        service.receipts = []
         service.last_request_by_address = {}
         worker = threading.Thread(target=service.serve_forever, daemon=True)
         worker.start()

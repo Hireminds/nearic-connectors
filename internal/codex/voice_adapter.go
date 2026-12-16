@@ -1076,8 +1076,12 @@ func (a *VoiceAdapter) readLoop(tr AppServerTransport) {
 			continue
 		}
 		if hasID && envelope.Method != "" {
-			// Server->client JSON-RPC request (e.g. interactive approval/elicitation): respond immediately
-			// so Codex App Server never blocks waiting for a headless bridge response.
+			// An interactive client may own the pending call. Sending an RPC error
+			// here would dismiss its prompt. Do not implement experimental input APIs.
+			if envelope.Method == "item/tool/requestUserInput" || !releasesWhenIdle(tr) {
+				continue
+			}
+			// A private headless process has no other client for unsupported calls.
 			_ = a.writeJSON(map[string]any{
 				"id": envelope.ID,
 				"error": map[string]any{

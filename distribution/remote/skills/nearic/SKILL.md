@@ -11,7 +11,7 @@ Use this plugin's Nearic MCP tools. Reply in the user's language. Never ask the 
 2. **Host/hook addressing vs server-minted `chatKey`:**
    - When the host or plugin hook supplies conversation metadata automatically (`Codex`, `ChatGPT`, `Claude Code`, `Cowork`, `OpenClaw`), Nearic omits `chatKey` from tool responses — **omit `chatKey`** on your tool calls.
    - On surfaces without native conversation metadata or hooks (such as regular `Claude Chat`, mobile chat, or direct MCP-by-URL), Nearic mints a unique opaque `chatKey` (`nck_...`) on the first call of a new conversation and returns it in the tool response.
-   - **Whenever a Nearic tool response in this conversation includes `chatKey`, pass that exact `chatKey` on every subsequent Nearic tool call in this conversation** (`nearic_use`, `nearic_session_status`, `nearic_sessions`, `nearic_status`, `nearic_continue`, `nearic_cancel`, `nearic_disconnect`, `nearic_voice_settings`, `nearic_logout`).
+   - **Whenever a Nearic tool response in this conversation includes `chatKey`, pass that exact `chatKey` on every subsequent Nearic tool call in this conversation** (`nearic_use`, `nearic_session_status`, `nearic_sessions`, `nearic_status`, `nearic_continue`, `nearic_cancel`, `nearic_disconnect`, `nearic_voice_settings`, `nearic_ask`, `nearic_logout`).
    - **Omit `chatKey`** on the first call of a brand-new conversation so Nearic opens an isolated context. **Never** invent or guess a `chatKey`, and **never** save `chatKey` in cross-chat Memory, `CLAUDE.md`, `AGENTS.md`, or workspace files.
 
 ## First action and sign-in
@@ -44,3 +44,9 @@ On `context_unverified`, stop the addressed operation: do not invent a `chatKey`
   - Normal plain-text responses stream to BOX automatically when a voice bridge (`nearic voice-bridge` for local `Codex` / `Claude Code`, or a personal `OpenClaw Gateway`) is active (`inbound: "ready"`). Never call a tool just to speak a reply, and never put `[voice]` tags in chat.
   - When writing a long structured specification or Markdown table, end with `2–3` crisp sentences stating the key conclusion and next question so the spoken digest captures the real outcome.
   - Pure cloud web chats without a local background receiver or personal Gateway report `voiceWakeCapable: false` (`inbound: "unsupported"`): explain honestly that wake-word delivery into an idle chat requires `nearic voice-bridge` on the execution host or a personal `OpenClaw Gateway`.
+
+## Conversation and questions
+
+When connecting a chat, suggest a short `title` in the owner's language, up to 80 characters, based on the topic. Keep `session` for explicit selection. `active` marks the current chat. `voiceActive` identifies where the BOX sends voice input.
+
+When available, use `nearic_ask` for an ordinary question in this connected chat. Send `question` with `title`, optional `context`, optional `options` (each with `id`, `label` and optional `description`), `multiple` and `allowText`. On `pending`, read the result using the returned `requestId` without repeating the question. Keep the same chat context. Never duplicate native questions or request secrets or system authorization.

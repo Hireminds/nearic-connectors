@@ -15,6 +15,7 @@ import (
 // AccountSessionHint represents an active session route returned by Nearic Service in bridge.ready
 // for an Ed25519-signed personal owner installation.
 type AccountSessionHint struct {
+	Generation int64  `json:"generation"`
 	SessionID  string `json:"sessionId"`
 	SourceKey  string `json:"sourceKey"`
 	ContextKey string `json:"contextKey"`

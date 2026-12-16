@@ -59,7 +59,7 @@ func (b *ConnectorVoiceBridge) logEvent(entry bridgeLogEntry) {
 		entry.Adapter = kind
 	}
 	switch entry.Kind {
-	case EventInterTickProgress, EventAssistantDelta, EventTurnCompleted, EventTurnFailed:
+	case EventOwnerMessage, EventInterTickProgress, EventAssistantDelta, EventTurnCompleted, EventTurnFailed:
 	default:
 		entry.Kind = ""
 	}

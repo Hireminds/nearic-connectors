@@ -22,7 +22,13 @@ import (
 )
 
 type RuntimeRequest struct {
-	ShellPID      int    `json:"-"`
+	ShellPID int       `json:"-"`
+	Title    string    `json:"title,omitempty"`
+	Question *Question `json:"question,omitempty"`
+	// Native delivery receipts cannot be supplied through the CLI or MCP.
+	Native        bool   `json:"-"`
+	AnswerID      string `json:"-"`
+	Resolution    string `json:"-"`
 	Session       string `json:"session,omitempty"`
 	Transfer      string `json:"transfer,omitempty"`
 	Platform      string `json:"platform"`
@@ -168,6 +174,9 @@ func ValidClaudeConversationID(v string) bool {
 }
 
 func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
+	if (q.Title != "" && (q.Action != "connect" || !validTitle(q.Title))) || !validQuestionRequest(q) {
+		return outcome("invalid_request")
+	}
 	if (q.Action == "status" || q.Action == "logout") && q.Platform == "" && q.Profile == "" && q.Conversation == "" {
 		if q.Session != "" || q.Transfer != "" || q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
@@ -199,7 +208,7 @@ func (r *Runtime) Handle(ctx context.Context, q RuntimeRequest) RuntimeResult {
 		if q.RequestID != "" || q.DeviceID != "" {
 			return outcome("invalid_request")
 		}
-	case "connect", "ping", "continue", "cancel":
+	case "connect", "ping", "continue", "cancel", "ask", "askResult", "resolveQuestion":
 	case "voiceSettings":
 		if !validateVoiceSettingsRequest(q) {
 			return outcome("invalid_request")

@@ -35,7 +35,10 @@ class ClaudeMarketplace(unittest.TestCase):
         self.assertIn("translate(10 10)", icon_svg)
 
         hooks = json.loads((runtime_claude / "hooks/hooks.json").read_text())["hooks"]
-        rule, = hooks["PreToolUse"]
+        rule, question = hooks["PreToolUse"]
+        self.assertEqual(question["matcher"], "^AskUserQuestion$")
+        for event in ("PermissionRequest", "PostToolUse", "PostToolUseFailure"):
+            self.assertEqual(hooks[event][0]["matcher"], question["matcher"])
         command, = rule["hooks"]
         for tool, session, mode in (
             ("mcp__plugin_nearic_nearic__nearic_session_status", "fded8b24-4c0d-4e71-94e5-7d2865d04404", "default"),

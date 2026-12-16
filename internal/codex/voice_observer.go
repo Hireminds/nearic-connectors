@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,7 +64,7 @@ func (a *VoiceAdapter) SyncObservedBindings(
 		}
 		b.ConversationID = convID
 		b.SessionID = strings.ToLower(strings.TrimSpace(b.SessionID))
-		key := b.SessionID + ":" + convID
+		key := b.SessionID + ":" + convID + ":" + strconv.FormatInt(b.Generation, 10)
 		desired[key] = b
 	}
 
@@ -139,10 +140,13 @@ const (
 )
 
 type codexPassiveTurnState struct {
+	// Tail watermark is independent of individual turns.
+	since  time.Time
 	turnID string
 	// rolloutTurnID is the turn ID written by Codex, empty if this observer
 	// joined the turn after its task_started line.
 	rolloutTurnID string
+	inputOrdinal  int
 	userText      string
 	finalText     string
 	emittedFinal  bool
@@ -154,6 +158,7 @@ type codexPassiveTurnState struct {
 func (s *codexPassiveTurnState) reset() {
 	s.turnID = ""
 	s.rolloutTurnID = ""
+	s.inputOrdinal = 0
 	s.userText = ""
 	s.finalText = ""
 	s.emittedFinal = false
@@ -227,7 +232,7 @@ func (a *VoiceAdapter) watchConversationFrom(
 	offset int64,
 ) {
 	var partial bytes.Buffer
-	state := &codexPassiveTurnState{seenItemIDs: make(map[string]bool)}
+	state := &codexPassiveTurnState{since: time.Now(), seenItemIDs: make(map[string]bool)}
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -292,13 +297,16 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 		return
 	}
 	var entry struct {
-		Type    string `json:"type"`
-		Payload struct {
+		Timestamp string `json:"timestamp"`
+		Type      string `json:"type"`
+		Payload   struct {
 			Type             string `json:"type"`
 			ID               string `json:"id"`
 			TurnID           string `json:"turn_id"`
 			Role             string `json:"role"`
 			Phase            string `json:"phase"`
+			Message          string `json:"message"`
+			Source           string `json:"source"`
 			LastAgentMessage string `json:"last_agent_message"`
 			Content          []struct {
 				Type string `json:"type"`
@@ -327,6 +335,38 @@ func (a *VoiceAdapter) consumeCodexTranscriptLine(
 			state.reset()
 			state.ensureTurnID(entry.Payload.TurnID)
 			suppressIfVoiceOwned()
+		case "user_message":
+			// Public input events exclude the system instructions and injected context
+			// that can also be encoded as response_item with role "user".
+			// task_started is required: only a complete turn gives a stable
+			// input position across file tails, reconnects and equal timestamps.
+			state.inputOrdinal++
+			if sessionID == "" || state.rolloutTurnID == "" || state.mode != rolloutPassive || suppressIfVoiceOwned() {
+				return
+			}
+			switch entry.Payload.Source {
+			case "", "keyboard", "user", "cli", "vscode":
+			default:
+				return
+			}
+			var atMs int64
+			if entry.Timestamp != "" {
+				at, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
+				if err != nil || at.Before(state.since) {
+					return
+				}
+				atMs = at.UnixMilli()
+			}
+			text := entry.Payload.Message
+			if _, owned := a.claimLockQueuedForRollout(convID, state.rolloutTurnID, text, false); owned {
+				return
+			}
+			if strings.TrimSpace(text) == "" {
+				return
+			}
+			state.userText = text
+			sink(core.PassiveKeyboardEvent{SessionID: sessionID, TurnID: state.turnID, Kind: core.EventOwnerMessage,
+				UserMessageID: state.rolloutTurnID + ":" + strconv.Itoa(state.inputOrdinal), AtMs: atMs, UserTranscript: text})
 		case "turn_aborted":
 			if state.mode == rolloutRouted && a.finishLockQueued(state.route) {
 				state.route.emit(core.EventTurnFailed, "codex turn interrupted")

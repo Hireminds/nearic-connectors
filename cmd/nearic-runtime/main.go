@@ -106,6 +106,11 @@ func run(ctx context.Context, args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(runtime.Login(ctx))
 		}
 		return login(ctx, runtime)
+	case "claude-question":
+		if profile, err := codex.ClaudeRuntimeProfile(); len(args) == 1 && err == nil {
+			claude.QuestionHook(ctx, os.Stdin, os.Stdout, profile, runtime.Handle)
+		}
+		return nil
 	case "mcp":
 		if len(args) != 1 {
 			return fmt.Errorf("usage: nearic mcp")

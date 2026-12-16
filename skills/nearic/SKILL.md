@@ -5,6 +5,10 @@ description: Use Nearic CLI to connect this conversation to a Nearic BOX, sign i
 
 Use the installed `nearic` command on the execution host. Keep this request on that path, including after an error. Reply in the user's language. Run the requested action directly. Skip routine login and status checks. If the executable is missing, offer the [CLI installation instructions](https://github.com/Hireminds/nearic-connectors/blob/main/distribution/CLI.md) for that host. No plugin is required.
 
+When connecting, include `--title TITLE` before `--json` with a short topic in the owner's language (up to 80 characters). Keep `--session` for explicit selection. `active` marks this chat and `voiceActive` identifies the voice recipient.
+
+For ordinary questions in a connected chat use `nearic ask --question '{"title":"Which day?","options":[{"id":"fr","label":"Friday"}],"allowText":true}' --json`. Read the result with `nearic ask --request-id ID --json` in the same chat. Never duplicate a native question or request secrets or system authorization.
+
 ## Choose the action
 
 | Request | One step |

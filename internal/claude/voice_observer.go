@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,7 +68,7 @@ func (a *VoiceAdapter) SyncObservedBindings(
 		}
 		b.ConversationID = convID
 		b.SessionID = strings.ToLower(strings.TrimSpace(b.SessionID))
-		key := b.SessionID + ":" + strings.ToLower(convID)
+		key := b.SessionID + ":" + strings.ToLower(convID) + ":" + strconv.FormatInt(b.Generation, 10)
 		desired[key] = b
 	}
 
@@ -125,13 +126,15 @@ func findClaudeTranscriptFile(convID string) string {
 }
 
 type claudePassiveTurnState struct {
-	turnID        string
-	userText      string
-	pendingMsgID  string
-	pendingText   string
-	pendingAt     time.Time
-	seenProgress  map[string]bool
-	seenCompleted map[string]bool
+	conversationID string
+	since          time.Time
+	turnID         string
+	userText       string
+	pendingMsgID   string
+	pendingText    string
+	pendingAt      time.Time
+	seenProgress   map[string]bool
+	seenCompleted  map[string]bool
 }
 
 func (s *claudePassiveTurnState) reset() {
@@ -194,7 +197,7 @@ func (a *VoiceAdapter) watchConversationJSONL(
 	sink core.PassiveTurnEventSink,
 ) {
 	tail := newJSONLTail(target.ConversationID)
-	state := &claudePassiveTurnState{}
+	state := &claudePassiveTurnState{conversationID: target.ConversationID, since: time.Now()}
 	state.reset()
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
@@ -240,9 +243,17 @@ func consumeClaudeTranscriptLine(
 		return
 	}
 	var entry struct {
-		Type    string `json:"type"`
-		UUID    string `json:"uuid"`
-		Message struct {
+		Timestamp  string          `json:"timestamp"`
+		SessionID  string          `json:"sessionId"`
+		UserType   string          `json:"userType"`
+		Meta       bool            `json:"isMeta"`
+		Sidechain  bool            `json:"isSidechain"`
+		Compact    bool            `json:"isCompactSummary"`
+		SourceTool string          `json:"sourceToolAssistantUUID"`
+		Origin     json.RawMessage `json:"origin"`
+		Type       string          `json:"type"`
+		UUID       string          `json:"uuid"`
+		Message    struct {
 			ID         string          `json:"id"`
 			Role       string          `json:"role"`
 			StopReason string          `json:"stop_reason"`
@@ -256,7 +267,7 @@ func consumeClaudeTranscriptLine(
 	parseContent := func(raw json.RawMessage) (text string, hasToolUse bool, hasToolResult bool) {
 		var str string
 		if json.Unmarshal(raw, &str) == nil {
-			return strings.TrimSpace(str), false, false
+			return str, false, false
 		}
 		var blocks []struct {
 			Type string `json:"type"`
@@ -274,24 +285,45 @@ func consumeClaudeTranscriptLine(
 				hasToolResult = true
 			case "text":
 				if t := strings.TrimSpace(b.Text); t != "" {
-					parts = append(parts, t)
+					parts = append(parts, b.Text)
 				}
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n")), hasToolUse, hasToolResult
+		return strings.Join(parts, "\n"), hasToolUse, hasToolResult
 	}
 
 	switch entry.Type {
 	case "user":
-		txt, _, hasToolResult := parseContent(entry.Message.Content)
-		if !hasToolResult && txt != "" {
+		txt, hasToolUse, hasToolResult := parseContent(entry.Message.Content)
+		if !hasToolResult && !hasToolUse && strings.TrimSpace(txt) != "" {
 			state.reset()
 			state.ensureTurnID()
-			state.userText = txt
+			state.userText = strings.TrimSpace(txt)
+			// A role alone also describes channel echoes, compaction and command
+			// output. Only import unambiguous external input from this live session.
+			var atMs int64
+			if entry.Timestamp != "" {
+				at, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
+				if err != nil || at.Before(state.since) {
+					return
+				}
+				atMs = at.UnixMilli()
+			}
+			if sessionID == "" || entry.SessionID != state.conversationID || entry.UserType != "external" || entry.Message.Role != "user" || entry.Meta || entry.Sidechain || entry.Compact || entry.SourceTool != "" || len(entry.Origin) > 0 || entry.UUID == "" || len(entry.UUID) > 128 {
+				return
+			}
+			for _, prefix := range []string{"<channel", "<command-", "<local-command-", "<task-notification", "<system-reminder", "[Request interrupted"} {
+				if strings.HasPrefix(state.userText, prefix) {
+					return
+				}
+			}
+			sink(core.PassiveKeyboardEvent{SessionID: sessionID, TurnID: state.turnID, Kind: core.EventOwnerMessage,
+				UserMessageID: entry.UUID, AtMs: atMs, UserTranscript: txt})
 		}
 
 	case "assistant":
 		txt, hasToolUse, _ := parseContent(entry.Message.Content)
+		txt = strings.TrimSpace(txt)
 		if entry.Message.StopReason == "tool_use" {
 			hasToolUse = true
 		}

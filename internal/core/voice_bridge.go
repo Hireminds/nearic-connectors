@@ -85,6 +85,9 @@ type ConnectorVoiceBridge struct {
 	unresolvedRoutes    []UnresolvedVoiceRoute
 	unresolvedRetryWake chan struct{}
 	sawActiveFilter     bool
+	routes              map[string]AccountSessionHint
+	cabinetTurns        map[string]bool
+	cabinetOrder        []string
 	inFlightCount       map[string]int
 	inFlightBindings    map[string]BridgeSessionBinding
 	activeWs            *wsClientConn
@@ -128,6 +131,7 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 		inFlightCount:       make(map[string]int),
 		inFlightBindings:    make(map[string]BridgeSessionBinding),
 		seqByTurn:           make(map[string]int),
+		cabinetTurns:        make(map[string]bool),
 	}
 	if err := b.MergeBindingsSnapshot(opts.InitialSessions, opts.InitialUnresolvedRoutes); err != nil {
 		return nil, err
@@ -159,6 +163,20 @@ func (b *ConnectorVoiceBridge) normalizeBinding(item BridgeSessionBinding) (Brid
 	if !wakeCapableSurface {
 		item.VoiceWakeCapable = false
 	}
+	platform := normalizePlatformKey(item.Platform)
+	if platform == "" {
+		platform = normalizePlatformKey(string(b.opts.Adapter.AdapterKind()))
+	}
+	item.Application = ""
+	switch platform {
+	case "codex":
+		item.Application = "Codex"
+	case "claude":
+		item.Application = "Claude Code"
+	case "openclaw":
+		item.Application = "OpenClaw"
+	}
+	item.CanSend = item.VoiceWakeCapable && item.ConversationID != "" && (platform == "codex" || platform == "claude")
 	if len(item.Capabilities) == 0 && len(caps) > 0 {
 		item.Capabilities = append([]string(nil), caps...)
 	}
@@ -166,6 +184,22 @@ func (b *ConnectorVoiceBridge) normalizeBinding(item BridgeSessionBinding) (Brid
 		return BridgeSessionBinding{}, err
 	}
 	return item, nil
+}
+
+// Active routes exclude callbacks and queued events from retired bindings.
+// A local alias survives a transfer, so compare both opaque keys, not only the UUID.
+func (b *ConnectorVoiceBridge) liveBindingLocked(sid string) (BridgeSessionBinding, bool) {
+	item, ok := b.bindings[sid]
+	if !ok {
+		item, ok = b.discoveredBindings[sid]
+	}
+	if hint, known := b.routes[sid]; known {
+		if hint.SourceKey != "" && hint.SourceKey != item.SourceKey || hint.ContextKey != "" && hint.ContextKey != item.ContextKey {
+			return BridgeSessionBinding{}, false
+		}
+		item.Generation = hint.Generation
+	}
+	return item, ok
 }
 
 func (b *ConnectorVoiceBridge) effectiveBindingsLocked(now time.Time) map[string]BridgeSessionBinding {
@@ -297,10 +331,13 @@ func (b *ConnectorVoiceBridge) syncPassiveObservation(ctx context.Context) {
 	b.mu.Lock()
 	effective := b.effectiveBindingsLocked(time.Now())
 	targets := make([]BindingTarget, 0, len(effective))
-	for _, item := range effective {
-		if item.VoiceWakeCapable && strings.TrimSpace(item.ConversationID) != "" {
+	for sid := range effective {
+		item, ok := b.liveBindingLocked(sid)
+		if ok && item.VoiceWakeCapable && strings.TrimSpace(item.ConversationID) != "" {
+			effective[sid] = item
 			targets = append(targets, BindingTarget{
 				SessionID:      item.SessionID,
+				Generation:     item.Generation,
 				ConversationID: item.ConversationID,
 				ProjectDir:     item.ProjectDir,
 				Platform:       item.Platform,
@@ -308,7 +345,12 @@ func (b *ConnectorVoiceBridge) syncPassiveObservation(ctx context.Context) {
 		}
 	}
 	b.mu.Unlock()
-	obs.SyncObservedBindings(ctx, targets, b.emitPassiveKeyboardEvent)
+	obs.SyncObservedBindings(ctx, targets, func(ev PassiveKeyboardEvent) {
+		if original, ok := effective[ev.SessionID]; ok {
+			ev.observed = &original
+			b.emitPassiveKeyboardEvent(ev)
+		}
+	})
 }
 
 func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent) {
@@ -323,8 +365,10 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 		b.mu.Unlock()
 		return
 	}
-	binding, ok := b.effectiveBindingsLocked(time.Now())[sid]
-	if !ok {
+	binding, ok := b.liveBindingLocked(sid)
+	stale := ev.observed != nil && (ev.observed.Generation != binding.Generation || !sameVoiceRegistration(*ev.observed, binding))
+	unaddressed := ev.Kind == EventOwnerMessage && (binding.Generation <= 0 || ev.UserMessageID == "" || len(ev.UserMessageID) > 128)
+	if !ok || stale || unaddressed {
 		b.mu.Unlock()
 		return
 	}
@@ -352,12 +396,23 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 		"kind":      string(ev.Kind),
 		"seq":       seq,
 	}
-	if strings.TrimSpace(ev.UserTranscript) != "" {
+	if binding.Generation > 0 {
+		payloadObj["generation"] = binding.Generation
+	}
+	if ev.Kind == EventOwnerMessage {
+		payloadObj["userMessageId"] = ev.UserMessageID
+		if ev.AtMs > 0 {
+			payloadObj["atMs"] = ev.AtMs
+		}
+		if strings.TrimSpace(ev.UserTranscript) != "" {
+			payloadObj["userTranscript"] = ev.UserTranscript
+		}
+	} else if strings.TrimSpace(ev.UserTranscript) != "" {
 		payloadObj["userTranscript"] = strings.TrimSpace(ev.UserTranscript)
 	}
 	if ev.Kind == EventTurnCompleted {
 		payloadObj["fullText"] = ev.Text
-	} else {
+	} else if ev.Kind != EventOwnerMessage {
 		payloadObj["text"] = ev.Text
 	}
 	encoded, err := json.Marshal(payloadObj)
@@ -369,7 +424,7 @@ func (b *ConnectorVoiceBridge) emitPassiveKeyboardEvent(ev PassiveKeyboardEvent)
 			return
 		}
 	}
-	if isTerminal {
+	if isTerminal || ev.Kind == EventOwnerMessage {
 		b.mu.Lock()
 		b.pending = append(b.pending, bufferedCompletion{
 			payload:   encoded,
@@ -695,6 +750,8 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		TurnID           string                `json:"turnId"`
 		SessionID        string                `json:"sessionId"`
 		Transcript       string                `json:"transcript"`
+		Origin           string                `json:"origin"`
+		Generation       int64                 `json:"generation"`
 		Policy           MidWorkPolicy         `json:"midWorkPolicy"`
 		AcceptedSessions []json.RawMessage     `json:"acceptedSessions"`
 		ActiveSessionIDs *[]string             `json:"activeSessionIds"`
@@ -742,6 +799,21 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		if activeFilter != nil {
 			b.mu.Lock()
 			b.sawActiveFilter = true
+			if msg.AccountSessions != nil {
+				previous := b.routes
+				b.routes = make(map[string]AccountSessionHint)
+				for _, hint := range *msg.AccountSessions {
+					id := strings.ToLower(hint.SessionID)
+					b.routes[id] = hint
+					// The service retires a registration on every generation
+					// change even if the same host and keys are used again.
+					if !isReadyFrame && previous[id].Generation != hint.Generation {
+						if _, ok := b.liveBindingLocked(id); ok {
+							needResendHello = true
+						}
+					}
+				}
+			}
 			for sid := range b.bindings {
 				if !activeFilter[sid] {
 					delete(b.bindings, sid)
@@ -870,7 +942,25 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		}
 
 		b.mu.Lock()
-		binding, ok := b.effectiveBindingsLocked(time.Now())[pinnedSessionID]
+		binding, ok := b.liveBindingLocked(pinnedSessionID)
+		invalidGeneration := msg.Generation != 0 && binding.Generation != msg.Generation
+		if invalidGeneration || msg.Origin == "cabinet" && (msg.Generation <= 0 || !binding.CanSend) {
+			b.mu.Unlock()
+			b.ackTurn(ws, turn, DeliveryContextMismatch, "invalid_turn", started)
+			return nil
+		}
+		if ok && msg.Origin == "cabinet" {
+			if b.cabinetTurns[turnID] {
+				b.mu.Unlock()
+				return nil
+			}
+			if len(b.cabinetOrder) >= 1024 {
+				delete(b.cabinetTurns, b.cabinetOrder[0])
+				b.cabinetOrder = b.cabinetOrder[1:]
+			}
+			b.cabinetTurns[turnID] = true
+			b.cabinetOrder = append(b.cabinetOrder, turnID)
+		}
 		if ok && binding.VoiceWakeCapable {
 			b.inFlightCount[pinnedSessionID]++
 			b.inFlightBindings[pinnedSessionID] = binding
@@ -887,6 +977,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 
 		target := BindingTarget{
 			SessionID:      pinnedSessionID,
+			Generation:     binding.Generation,
 			ConversationID: binding.ConversationID,
 			ProjectDir:     binding.ProjectDir,
 			Platform:       binding.Platform,
@@ -1033,6 +1124,9 @@ func (b *ConnectorVoiceBridge) emitOutboundEvent(
 		"turnId":    turnID,
 		"kind":      string(kind),
 		"seq":       seq,
+	}
+	if pinnedBinding.Generation > 0 {
+		payloadObj["generation"] = pinnedBinding.Generation
 	}
 	if kind == EventTurnCompleted {
 		payloadObj["fullText"] = text

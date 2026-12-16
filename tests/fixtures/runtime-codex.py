@@ -28,6 +28,7 @@ TOOLS = {
     "nearic_sessions",
     "nearic_disconnect",
     "nearic_logout",
+    "nearic_ask",
     "nearic_voice_settings",
 }
 
@@ -49,7 +50,7 @@ def resume(server, thread):
     result = server.rpc("mcpServerStatus/list", {"threadId": thread, "detail": "toolsAndAuthOnly"})
     nearic, = [entry for entry in result["data"] if entry["name"] == SERVER]
     assert set(nearic["tools"]) == TOOLS, nearic.get("toolsError")
-    assert set(nearic["tools"]["nearic_use"]["inputSchema"]["properties"]) == {"deviceId", "session", "transfer"}
+    assert set(nearic["tools"]["nearic_use"]["inputSchema"]["properties"]) == {"deviceId", "session", "transfer", "title"}
     for tool in nearic["tools"].values():
         assert "threadId" not in tool["inputSchema"]["properties"]
         assert "nearicContext" not in tool["inputSchema"]["properties"]
