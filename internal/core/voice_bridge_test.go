@@ -1083,3 +1083,63 @@ func TestVoiceBridgeResolvesInitialUnresolvedRoutesInBackground(t *testing.T) {
 		t.Fatalf("expected OnZeroSessions called once, got %d", zeroExits.Load())
 	}
 }
+
+func TestCabinetDeliveryRequiresCurrentGenerationAndPreservesResponseRoute(t *testing.T) {
+	useTestBridgeProfile(t)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	sid, turn := NewOperationID(), NewOperationID()
+	peers := make(chan *testWsPeer, 1)
+	url := startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p })
+	adapter := &stubVoiceAdapter{kind: AdapterAuto, deliveries: make(chan InboundVoiceTurn, 2)}
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: url, Adapter: adapter,
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "test", PrivateKey: priv, KeyID: "k"}, nil
+		},
+		InitialSessions: []BridgeSessionBinding{{
+			SessionID: sid, SourceKey: "source_key_claude_test", ContextKey: "context_key_claude_test",
+			ConversationID: NewOperationID(), Platform: "claude", VoiceWakeCapable: true,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go bridge.Run(ctx)
+	peer := <-peers
+	hello := peer.readJSON(t)
+	header := hello["sessions"].([]any)[0].(map[string]any)
+	if hello["adapter"] != "auto" || header["application"] != "Claude Code" || header["canSend"] != true {
+		t.Fatalf("wrong capabilities: %v", hello)
+	}
+	_ = peer.writeJSON(map[string]any{"type": "bridge.ready", "accountSessions": []AccountSessionHint{{SessionID: sid, Generation: 2, SourceKey: "source_key_claude_test", ContextKey: "context_key_claude_test"}}})
+	deliver := func(generation int) {
+		_ = peer.writeJSON(map[string]any{"type": "bridge.turn.deliver", "origin": "cabinet", "generation": generation, "turnId": turn, "sessionId": sid, "transcript": "Direct input"})
+	}
+	for _, gen := range []int{0, 1} {
+		deliver(gen)
+		if got := peer.readJSON(t); got["deliveryStatus"] != "context_mismatch" {
+			t.Fatalf("stale: %v", got)
+		}
+	}
+	deliver(2)
+	deliver(2)
+	var seq int
+	for range 4 {
+		frame := peer.readJSON(t)
+		if frame["turnId"] != turn || frame["sessionId"] != sid {
+			t.Fatalf("wrong recipient %+v", frame)
+		}
+		if frame["type"] == "bridge.turn.ack" && frame["deliveryStatus"] == "started_idle" {
+			continue
+		}
+		seq++
+		if frame["type"] != "bridge.agent.event" || frame["generation"] != float64(2) || frame["seq"] != float64(seq) {
+			t.Fatalf("event %d: %+v", seq, frame)
+		}
+	}
+	if seq != 3 || len(adapter.deliveries) != 1 {
+		t.Fatalf("sent %d times, %d events", len(adapter.deliveries), seq)
+	}
+}

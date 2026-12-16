@@ -20,7 +20,7 @@ def exercise(root, service):
     assert manifest["id"] == "nearic"
     assert set(manifest["contracts"]["tools"]) == {
         "nearic_use", "nearic_status", "nearic_continue", "nearic_cancel",
-        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_voice_settings", "nearic_logout",
+        "nearic_session_status", "nearic_sessions", "nearic_disconnect", "nearic_ask", "nearic_voice_settings", "nearic_logout",
     }
     assert (root / "package/skills/nearic/SKILL.md").is_file()
     sdk = root / "node_modules/openclaw"
@@ -71,6 +71,9 @@ def exercise(root, service):
     time.sleep(1.1)
     first = call("nearic_continue", "connected")
     assert first["device"]["name"] == "Fixture BOX"
+    q = call("nearic_ask", "pending", question={"title": "When?"})
+    call("nearic_ask", "context_unverified", context={"senderIsOwner": False}, requestId=q["questionId"])
+    assert call("nearic_ask", "answered", requestId=q["questionId"])["answer"]["text"] == "  Another time "
     call("nearic_continue", "context_unverified", context={"senderIsOwner": False},
          requestId=first["requestId"])
     call("nearic_continue", "request_not_found", context={"requesterSenderId": "different"},

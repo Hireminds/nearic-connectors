@@ -109,12 +109,13 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 		fields                    []string
 	}
 	operations := []operation{
-		{use, "connect", "Connect this chat to a BOX. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. For a transfer show the session, BOX name and deviceId. Moving disconnects the previous conversation and replaces the current choice. Only with consent repeat with that session, deviceId and its exact transfer challenge.", []string{"deviceId", "session", "transfer"}},
+		{use, "connect", "Connect this chat to a BOX. Suggest a short topic title (up to 80 characters) in the user’s language. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. For a transfer show the session, BOX name and deviceId. Moving disconnects the previous conversation and replaces the current choice. Only with consent repeat with that session, deviceId and its exact transfer challenge.", []string{"deviceId", "session", "transfer", "title"}},
+		{"nearic_ask", "ask", "Ask the owner an ordinary question in this connected conversation. Pass question to open it. Poll using only the returned requestId. A retry with the same requestId and question must not open a duplicate. Never ask for secrets or system approval.", []string{"question", "requestId"}},
 		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result. If a fresh ping returns authentication_required or connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", []string{"deviceId", "requestId"}},
 		{continueOperation, "continue", "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", []string{"deviceId", "requestId"}},
 		{cancelOperation, "cancel", "Cancel this chat's waiting operation when the user requests cancellation.", []string{"requestId"}},
 		{sessionStatus, "status", "Show sign-in, active session, BOX and recovery for this chat without pinging. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", nil},
-		{listSessions, "sessions", "List available Nearic sessions and mark the active one. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", nil},
+		{listSessions, "sessions", "List Nearic sessions. active marks this chat, voiceActive marks the BOX voice recipient. If signedIn is false, offer sign-in and connection via nearic_use. Wait for consent.", nil},
 		{disconnect, "disconnect", "Disconnect this chat only when requested. Keep profile access.", nil},
 		{logout, "logout", "Sign out the whole installation profile, affecting all conversations. Use only at the user's explicit request.", nil},
 		{voiceSettingsTool, "voiceSettings", "Read or change voice channel settings for this session and BOX (voiceProgress: off/auto/all, midWorkPolicy: steer/queue/interrupt, wakeWordId: nearic/claw/claude/codex/tamagent). Call ONLY when requested to inspect or change voice settings.", []string{"deviceId", "voiceProgress", "midWorkPolicy", "wakeWordId"}},
@@ -122,7 +123,11 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 	var tools []tool
 	byName := make(map[string]operation)
 	for _, op := range operations {
-		tools = append(tools, tool{op.name, op.description, schema(nil, op.fields...)})
+		input := schema(nil, op.fields...)
+		if op.action == "ask" {
+			input["properties"].(map[string]any)["question"] = questionSchema()
+		}
+		tools = append(tools, tool{op.name, op.description, input})
 		byName[op.name] = op
 	}
 	return serveToolsHost(ctx, in, out, version, tools, func(ctx context.Context, call rpcRequest) (any, bool) {
@@ -164,6 +169,14 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 			if name == "nearicContext" {
 				continue
 			}
+			if request.Action == "ask" && name == "question" {
+				q, err := core.ParseQuestion(raw)
+				if err != nil {
+					return toolsResult{Outcome: "invalid_arguments"}, false
+				}
+				request.Question = q
+				continue
+			}
 			var value string
 			if !slices.Contains(op.fields, name) || json.Unmarshal(raw, &value) != nil || value == "" || strings.TrimSpace(value) != value {
 				return toolsResult{Outcome: "invalid_arguments"}, false
@@ -176,6 +189,8 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 				request.DeviceID = value
 			case "requestId":
 				request.RequestID = value
+			case "title":
+				request.Title = value
 			case "session":
 				request.Session = value
 			case "transfer":
@@ -188,16 +203,31 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 				request.WakeWordID = value
 			}
 		}
+		if request.Action == "ask" && request.Question == nil {
+			if request.RequestID == "" {
+				return toolsResult{Outcome: "invalid_arguments"}, false
+			}
+			request.Action = "askResult"
+		}
 		if request.Transfer != "" && request.Session == "" {
 			return toolsResult{Outcome: "invalid_arguments"}, false
 		}
 		result := guidance.Native(request, handle(ctx, request))
 		outcome, _ := result["outcome"].(string)
 		switch outcome {
-		case "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out", "voice_settings":
+		case "answered", "expired", "closed", "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out", "voice_settings":
 			return result, true
 		default:
 			return result, successfulOutcome(outcome)
 		}
 	}, host)
+}
+
+func questionSchema() map[string]any {
+	q := schema([]string{"title"}, "context")
+	fields := q["properties"].(map[string]any)
+	fields["allowText"] = map[string]any{"type": "boolean", "default": true}
+	fields["multiple"] = map[string]string{"type": "boolean"}
+	fields["options"] = map[string]any{"type": "array", "maxItems": 24, "items": schema([]string{"id", "label"}, "description")}
+	return q
 }

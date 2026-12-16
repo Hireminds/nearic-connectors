@@ -85,10 +85,10 @@ func TestRuntimeUsesOnlyHostConversationAndChannelOperations(t *testing.T) {
 func TestRuntimeSelectionKeepsActualCaller(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 	const thread = "00000000-0000-4000-8000-000000000001"
-	const input = `{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"session":"Дизайн","transfer":"opaque-challenge"},"_meta":{"threadId":"` + thread + `"}}}`
+	const input = `{"id":1,"method":"tools/call","params":{"name":"nearic_use","arguments":{"session":"Дизайн","title":"Обзор","transfer":"opaque-challenge"},"_meta":{"threadId":"` + thread + `"}}}`
 	var output bytes.Buffer
 	err := ServeRuntime(context.Background(), strings.NewReader(input), &output, "fixture", func(_ context.Context, q core.RuntimeRequest) core.RuntimeResult {
-		if q.Action != "connect" || q.Session != "Дизайн" || q.Transfer != "opaque-challenge" || q.Conversation != thread {
+		if q.Action != "connect" || q.Session != "Дизайн" || q.Title != "Обзор" || q.Transfer != "opaque-challenge" || q.Conversation != thread {
 			t.Fatalf("unexpected selection %+v", q)
 		}
 		return core.RuntimeResult{"outcome": "transfer_required", "transfer": "new-challenge"}
@@ -156,6 +156,38 @@ func TestRuntimeSupportsClaudeCodePreToolContextWithoutSchemaLeak(t *testing.T) 
 		res, failed := decodeToolResult(t, json.NewDecoder(&out))
 		if !failed || res.Outcome != "context_unverified" {
 			t.Fatalf("expected context_unverified, got %+v failed=%v", res, failed)
+		}
+	}
+}
+
+func TestRuntimeAskAndPendingQuestionUseHostAddress(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	thread, id := core.NewOperationID(), core.NewOperationID()
+	for _, args := range []string{
+		`{"question":{"title":"Which?","options":[{"id":"one","label":"One"}]}}`,
+		`{"requestId":"` + id + `"}`,
+	} {
+		input := `{"id":1,"method":"tools/call","params":{"name":"nearic_ask","arguments":` + args + `,"_meta":{"threadId":"` + thread + `"}}}`
+		var output bytes.Buffer
+		count := 0
+		err := ServeRuntime(context.Background(), strings.NewReader(input), &output, "fixture", func(_ context.Context, q core.RuntimeRequest) core.RuntimeResult {
+			count++
+			if q.Conversation != thread || q.Platform != "codex" || q.Native {
+				t.Fatalf("wrong host: %+v", q)
+			}
+			if strings.Contains(args, "question") {
+				if q.Action != "ask" || q.Question == nil || q.Question.Title != "Which?" || len(q.Question.Options) != 1 {
+					t.Fatalf("wrong question: %+v", q)
+				}
+				return core.RuntimeResult{"outcome": "pending", "questionId": id, "requestId": id}
+			}
+			if q.Action != "askResult" || q.RequestID != id || q.Question != nil {
+				t.Fatalf("wrong poll: %+v", q)
+			}
+			return core.RuntimeResult{"outcome": "answered", "questionId": id, "answer": &core.QuestionAnswer{AnswerID: core.NewOperationID(), Text: "new option"}}
+		})
+		if err != nil || count != 1 || !strings.Contains(output.String(), id) {
+			t.Fatalf("unexpected runtime: %v %s", err, output.String())
 		}
 	}
 }

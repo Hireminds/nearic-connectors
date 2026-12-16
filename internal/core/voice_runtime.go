@@ -57,6 +57,7 @@ const (
 type OutboundEventKind string
 
 const (
+	EventOwnerMessage      OutboundEventKind = "owner_message"
 	EventInterTickProgress OutboundEventKind = "inter_tick_progress"
 	EventAssistantDelta    OutboundEventKind = "assistant_delta"
 	EventTurnCompleted     OutboundEventKind = "turn_completed"
@@ -110,6 +111,9 @@ func IsSurfaceVoiceWakeCapable(kind AdapterKind) bool {
 
 // BridgeSessionBinding describes one local conversation attached to ConnectorVoiceBridge.
 type BridgeSessionBinding struct {
+	Application      string   `json:"application,omitempty"`
+	CanSend          bool     `json:"canSend,omitempty"`
+	Generation       int64    `json:"-"`
 	SessionID        string   `json:"sessionId"`
 	SourceKey        string   `json:"sourceKey"`
 	ContextKey       string   `json:"contextKey"`
@@ -233,6 +237,7 @@ type VoiceRuntimeAdapter interface {
 
 // BindingTarget pairs the server session UUID with the local host conversation identifier.
 type BindingTarget struct {
+	Generation     int64
 	SessionID      string
 	ConversationID string
 	ProjectDir     string
@@ -242,6 +247,9 @@ type BindingTarget struct {
 // PassiveKeyboardEvent represents an agent event emitted by a local keyboard-initiated turn
 // on an active bound conversation so Nearic BOX speaks replies even when the user typed in chat.
 type PassiveKeyboardEvent struct {
+	UserMessageID  string
+	AtMs           int64
+	observed       *BridgeSessionBinding
 	SessionID      string
 	TurnID         string
 	UserTranscript string

@@ -11,9 +11,11 @@ import (
 const help = `Nearic CLI
 
 Владелец BOX
-  nearic connect [--session ИМЯ]   Подключить BOX и при необходимости войти
+  nearic connect [--session ИМЯ] [--title НАЗВАНИЕ]   Подключить BOX и при необходимости войти
   nearic status                   Показать состояние текущего разговора
   nearic sessions                 Показать сессии
+  nearic ask --question JSON      Задать вопрос в текущей сессии
+  nearic ask --request-id UUID    Прочитать ответ на заданный вопрос
   nearic ping                     Проверить связь с BOX
   nearic continue                 Продолжить запрос
   nearic cancel                   Отменить запрос
@@ -43,6 +45,9 @@ const help = `Nearic CLI
 Для выбора BOX используйте --device ID, для продолжения запроса — --request-id ID.`
 
 func display(r core.RuntimeResult) error {
+	if r["questionId"] != nil {
+		return json.NewEncoder(os.Stdout).Encode(r)
+	}
 	var view struct {
 		Outcome, Message, Stage, Account, RequestID, Session, DeviceID, DeviceName, FirmwareVersion, BindingURL string
 		UptimeMs                                                                                                uint64
@@ -51,8 +56,9 @@ func display(r core.RuntimeResult) error {
 		SignedIn                                                                                                bool
 		Device                                                                                                  struct{ Name string }
 		Sessions                                                                                                []struct {
-			Session, DeviceName string
-			Active              bool
+			Session, DeviceName, Title string
+			VoiceActive                bool
+			Active                     bool
 		}
 		DesiredWakeWord struct{ WordID, DisplayName string }
 		SessionVoice    struct{ VoiceProgress, MidWorkPolicy string }
@@ -86,7 +92,14 @@ func display(r core.RuntimeResult) error {
 				if s.Active {
 					mark = "*"
 				}
-				fmt.Printf("%s %q — %q\n", mark, s.Session, s.DeviceName)
+				fmt.Printf("%s %q — %q", mark, s.Session, s.DeviceName)
+				if s.Title != "" {
+					fmt.Printf(" · %q", s.Title)
+				}
+				if s.VoiceActive {
+					fmt.Print(" · получает голос")
+				}
+				fmt.Println()
 			}
 		} else if view.DeviceName != "" {
 			fmt.Printf("BOX %q. Сессия %q. Для проверки связи выполните nearic ping.\n", view.DeviceName, view.Session)

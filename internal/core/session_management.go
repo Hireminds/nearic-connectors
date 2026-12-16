@@ -30,18 +30,25 @@ type sessionAddress struct {
 }
 type sessionRequest struct {
 	sessionAddress
-	Action        string `json:"action"`
-	RequestID     string `json:"requestId,omitempty"`
-	DeviceID      string `json:"deviceId,omitempty"`
-	Session       string `json:"session,omitempty"`
-	SelectionKey  string `json:"selectionKey,omitempty"`
-	Transfer      string `json:"transfer,omitempty"`
-	VoiceProgress string `json:"voiceProgress,omitempty"`
-	MidWorkPolicy string `json:"midWorkPolicy,omitempty"`
-	WakeWordID    string `json:"wakeWordId,omitempty"`
+	Title         string    `json:"title,omitempty"`
+	Question      *Question `json:"question,omitempty"`
+	Native        bool      `json:"native,omitempty"`
+	AnswerID      string    `json:"answerId,omitempty"`
+	Resolution    string    `json:"resolution,omitempty"`
+	Action        string    `json:"action"`
+	RequestID     string    `json:"requestId,omitempty"`
+	DeviceID      string    `json:"deviceId,omitempty"`
+	Session       string    `json:"session,omitempty"`
+	SelectionKey  string    `json:"selectionKey,omitempty"`
+	Transfer      string    `json:"transfer,omitempty"`
+	VoiceProgress string    `json:"voiceProgress,omitempty"`
+	MidWorkPolicy string    `json:"midWorkPolicy,omitempty"`
+	WakeWordID    string    `json:"wakeWordId,omitempty"`
 }
 
 type sessionView struct {
+	Title        string `json:"title"`
+	VoiceActive  *bool  `json:"voiceActive"`
 	SessionID    string `json:"sessionId"`
 	SelectionKey string `json:"selectionKey"`
 	ChannelID    string `json:"channelId"`
@@ -55,6 +62,8 @@ type pendingView struct {
 	Outcome   string `json:"outcome,omitempty"`
 }
 type sessionReply struct {
+	QuestionID       string          `json:"questionId"`
+	Answer           *QuestionAnswer `json:"answer"`
 	MayHaveStarted   bool
 	VoiceWakeCapable *bool `json:"voiceWakeCapable"`
 	BoxVoiceOnline   *bool `json:"boxVoiceOnline"`
@@ -120,6 +129,12 @@ func (s *runtimeSession) sessionInfo(ns string, v sessionView) (RuntimeResult, e
 		return nil, err
 	}
 	result := RuntimeResult{"session": name, "sessionId": v.SessionID}
+	if validTitle(v.Title) {
+		result["title"] = v.Title
+	}
+	if v.VoiceActive != nil {
+		result["voiceActive"] = *v.VoiceActive
+	}
 	if v.ChannelID != "" {
 		if !channelUUID.MatchString(v.ChannelID) {
 			return nil, errSessionResponse

@@ -20,7 +20,7 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 	switch q.Action {
 	case "voice":
 		q.Action = "voiceSettings"
-	case "connect", "ping", "continue", "cancel":
+	case "connect", "ping", "continue", "cancel", "ask":
 	case "status", "sessions", "disconnect", "logout":
 		if len(args) != 1 {
 			return q, invalid
@@ -37,6 +37,14 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 			q.DeviceID = args[1]
 		case args[0] == "--request-id" && q.RequestID == "":
 			q.RequestID = args[1]
+		case args[0] == "--title" && q.Action == "connect" && q.Title == "":
+			q.Title = args[1]
+		case args[0] == "--question" && q.Action == "ask" && q.Question == nil:
+			var err error
+			q.Question, err = core.ParseQuestion([]byte(args[1]))
+			if err != nil {
+				return q, invalid
+			}
 		case args[0] == "--session" && q.Action == "connect" && q.Session == "":
 			q.Session = args[1]
 		case args[0] == "--transfer" && q.Action == "connect" && q.Transfer == "":
@@ -50,6 +58,12 @@ func commandRequest(args []string) (core.RuntimeRequest, error) {
 		default:
 			return q, invalid
 		}
+	}
+	if q.Action == "ask" && q.Question == nil {
+		if q.RequestID == "" {
+			return q, invalid
+		}
+		q.Action = "askResult"
 	}
 	if q.Transfer != "" && q.Session == "" {
 		return q, invalid

@@ -86,7 +86,7 @@ def exercise(root, assets, client, service, model):
     settings["tools"] = {"allow": [
         "nearic_use", "nearic_continue", "nearic_status", "nearic_cancel",
         "nearic_session_status", "nearic_sessions", "nearic_disconnect",
-        "nearic_voice_settings", "nearic_logout",
+        "nearic_ask", "nearic_voice_settings", "nearic_logout",
     ]}
     config.write_text(json.dumps(settings))
 

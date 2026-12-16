@@ -262,12 +262,24 @@ bridge.bindSession({{
 bridge.start();
 
 process.stdin.setEncoding("utf8");
-process.stdin.on("data", chunk => {{
+process.stdin.on("data", async chunk => {{
   if (chunk.includes("KEYBOARD_TURN")) {{
-    eventSink({{ stream: "assistant", delta: "Отвечаю голосом на сообщение из веб-чата!", sessionId: "gw-session-a" }});
-    eventSink({{ stream: "lifecycle", phase: "end", sessionId: "gw-session-a" }});
+    const owner = {{ senderIsOwner: true, isGroup: false, content: "  Original text  ", messageId: "input-1", timestamp: 1736682103111 }};
+    const route = {{ channelId: "webchat", sessionKey: "agent:main:chat-a", runId: "typed-turn" }};
+    await bridge.observeOwner({{ ...owner, senderIsOwner: false, content: "guest" }}, route);
+    await bridge.observeOwner({{ ...owner, isGroup: true, content: "shared" }}, route);
+    await bridge.observeOwner(owner, route);
+    eventSink({{ stream: "assistant", runId: route.runId, delta: "Отвечаю голосом на сообщение из веб-чата!", sessionId: "gw-session-a" }});
+    eventSink({{ stream: "lifecycle", runId: route.runId, phase: "end", sessionId: "gw-session-a" }});
+    eventSink({{ stream: "lifecycle", runId: route.runId, phase: "end", fullText: "duplicate", sessionId: "gw-session-a" }});
     eventSink({{ stream: "assistant", delta: "Непривязанный чат молчит", sessionId: "gw-session-b" }});
     eventSink({{ stream: "lifecycle", phase: "end", sessionId: "gw-session-b" }});
+  }}
+  if (chunk.includes("QUEUE_START")) {{
+    eventSink({{ stream: "assistant", sessionId: "gw-session-a", runId: "busy-turn", delta: "busy" }});
+  }}
+  if (chunk.includes("QUEUE_END")) {{
+    eventSink({{ stream: "lifecycle", sessionId: "gw-session-a", runId: "busy-turn", phase: "end" }});
   }}
   if (chunk.includes("ROTATE_REVISION")) {{
     revision = "rev-after-reset-2";
@@ -297,7 +309,12 @@ process.stdin.on("data", chunk => {{
                     break
             self.assertEqual(hello["adapter"], "openclaw")
             self.assertEqual(hello["sessions"][0]["sessionId"], session_a)
-            server.send({"type": "bridge.ready", "acceptedSessions": [session_a]})
+            self.assertTrue(hello["sessions"][0]["canSend"])
+            server.send({"type": "bridge.ready", "acceptedSessions": [session_a],
+                         "accountSessions": [{"sessionId": session_a, "generation": 2}]})
+            server.send({"type": "bridge.turn.deliver", "turnId": turn_bad, "sessionId": session_a,
+                         "transcript": "stale", "origin": "cabinet", "generation": 1, "midWorkPolicy": "queue"})
+            self.assertEqual(server.wait_frame("bridge.turn.ack")["deliveryStatus"], "context_mismatch")
 
             # Deliver multi-step turn 1, then inject steer turn 2 with Barge-in interruptedContext!
             server.send({
@@ -343,7 +360,16 @@ process.stdin.on("data", chunk => {{
             # Owner types a webchat/keyboard prompt on the bound gateway session -> emits origin="keyboard" events!
             proc.stdin.write("KEYBOARD_TURN\n")
             proc.stdin.flush()
+            owner = server.wait_frame("bridge.agent.event")
+            self.assertEqual(owner["kind"], "owner_message")
+            self.assertEqual(owner["userTranscript"], "  Original text  ")
+            self.assertEqual(owner["atMs"], 1736682103111)
+            self.assertEqual(owner["generation"], 2)
+            self.assertEqual(len(owner["userMessageId"]), 64)
             kb_delta = server.wait_frame("bridge.agent.event")
+            self.assertEqual(kb_delta["generation"], 2)
+            self.assertEqual(owner["turnId"], kb_delta["turnId"])
+            self.assertEqual(kb_delta["seq"], 2)
             self.assertEqual(kb_delta["kind"], "assistant_delta")
             self.assertEqual(kb_delta["origin"], "keyboard")
             self.assertEqual(kb_delta["sessionId"], session_a)
@@ -353,6 +379,21 @@ process.stdin.on("data", chunk => {{
             self.assertEqual(kb_done["origin"], "keyboard")
             self.assertEqual(kb_done["turnId"], kb_delta["turnId"])
             self.assertEqual(kb_done["fullText"], "Отвечаю голосом на сообщение из веб-чата!")
+
+            # A queued cabinet message is delivered only after the gateway accepts it.
+            proc.stdin.write("QUEUE_START\n")
+            proc.stdin.flush()
+            self.assertEqual(server.wait_frame("bridge.agent.event")["text"], "busy")
+            queued = {"type": "bridge.turn.deliver", "turnId": str(uuid4()), "sessionId": session_a,
+                      "origin": "cabinet", "generation": 2, "transcript": "Queued input", "midWorkPolicy": "queue"}
+            server.send(queued)
+            self.assertEqual(server.wait_frame("bridge.turn.ack")["deliveryStatus"], "queued")
+            server.send(queued)
+            proc.stdin.write("QUEUE_END\n")
+            proc.stdin.flush()
+            started = server.wait_frame("bridge.turn.ack")
+            self.assertEqual(started["turnId"], queued["turnId"])
+            self.assertEqual(started["deliveryStatus"], "started_idle")
 
             # Rotate lifecycleRevision (/reset) -> voice delivery to stale revision must be rejected with context_mismatch!
             proc.stdin.write("ROTATE_REVISION\n")
@@ -377,7 +418,7 @@ process.stdin.on("data", chunk => {{
             self.assertEqual(proc.returncode, 0, stderr)
             summary = json.loads(stdout.strip().splitlines()[-1])
             self.assertEqual(summary["state"], "auth_revoked")
-            self.assertEqual(len(summary["sentMessages"]), 2)
+            self.assertEqual(len(summary["sentMessages"]), 3)
             self.assertTrue(all(m["sessionId"] == "gw-session-a" for m in summary["sentMessages"]))
             self.assertIn("Я открыл список", summary["sentMessages"][1]["message"])
 

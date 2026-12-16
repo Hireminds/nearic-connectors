@@ -12,10 +12,10 @@ import (
 // Only pre-consent work and sends without a confirmed response need local
 // recovery. Once the service has answered it owns any continuation.
 type attempt struct {
-	ID, Route, Action, Name, Transfer, Device, Grant string
-	VoiceProgress, MidWorkPolicy, WakeWordID         string
-	Sent, Cancelling                                 bool
-	Ended                                            string
+	ID, Route, Action, Name, Transfer, Device, Grant, Title string
+	VoiceProgress, MidWorkPolicy, WakeWordID                string
+	Sent, Cancelling                                        bool
+	Ended                                                   string
 }
 
 func (s *runtimeSession) remember(a attempt) error {
@@ -69,6 +69,9 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			return nil, err
 		}
 	}
+	if q.Action == "ask" || q.Action == "askResult" || q.Action == "resolveQuestion" {
+		return s.questionAction(ctx, ns, route, q)
+	}
 	if s.p.Token.Scope == oldScope {
 		if result, err := s.legacyWait(ctx, q, route); err != nil || result != nil {
 			return result, err
@@ -101,7 +104,7 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			ended = a.Ended
 			continue
 		}
-		if fresh && (a.Action != q.Action || a.Name != q.Session || a.Transfer != q.Transfer || a.Device != q.DeviceID ||
+		if fresh && (a.Action != q.Action || a.Title != q.Title || a.Name != q.Session || a.Transfer != q.Transfer || a.Device != q.DeviceID ||
 			a.VoiceProgress != q.VoiceProgress || a.MidWorkPolicy != q.MidWorkPolicy || a.WakeWordID != q.WakeWordID) {
 			continue
 		}
@@ -123,7 +126,7 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			return outcome("access_revoked"), nil
 		}
 		differentAction := q.Action != "continue" && q.Action != "cancel" &&
-			(q.Action != a.Action || q.Session != a.Name || q.Transfer != a.Transfer ||
+			(q.Action != a.Action || q.Title != a.Title || q.Session != a.Name || q.Transfer != a.Transfer ||
 				q.VoiceProgress != a.VoiceProgress || q.MidWorkPolicy != a.MidWorkPolicy || q.WakeWordID != a.WakeWordID)
 		if differentAction || (q.DeviceID != "" && a.Device != "" && q.DeviceID != a.Device) {
 			return outcome("request_conflict"), nil
@@ -160,7 +163,7 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 			return upgradeNotice(), nil
 		}
 		return s.start(ctx, ns, attempt{
-			ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID, Name: q.Session, Transfer: q.Transfer,
+			ID: NewOperationID(), Route: route, Action: q.Action, Device: q.DeviceID, Name: q.Session, Title: q.Title, Transfer: q.Transfer,
 			VoiceProgress: q.VoiceProgress, MidWorkPolicy: q.MidWorkPolicy, WakeWordID: q.WakeWordID,
 		})
 	}
@@ -178,7 +181,7 @@ func (s *runtimeSession) action(ctx context.Context, q RuntimeRequest) (RuntimeR
 	case "connect":
 		// Selection is mutable. Only an explicit continuation may choose a BOX
 		// for an accepted operation whose original action is known to the service.
-		if q.DeviceID != "" || q.Session != "" || q.Transfer != "" {
+		if q.DeviceID != "" || q.Session != "" || q.Title != "" || q.Transfer != "" {
 			return outcome("request_conflict"), nil
 		}
 	case "cancel":
@@ -240,7 +243,7 @@ func upgradeNotice() RuntimeResult {
 
 func (s *runtimeSession) start(ctx context.Context, ns string, a attempt) (RuntimeResult, error) {
 	q := sessionRequest{
-		Action: a.Action, RequestID: a.ID, DeviceID: a.Device, Transfer: a.Transfer,
+		Action: a.Action, RequestID: a.ID, DeviceID: a.Device, Transfer: a.Transfer, Title: a.Title,
 		VoiceProgress: a.VoiceProgress, MidWorkPolicy: a.MidWorkPolicy, WakeWordID: a.WakeWordID,
 	}
 	return s.send(ctx, ns, a.Route, q, &a)
@@ -325,7 +328,7 @@ func (s *runtimeSession) send(ctx context.Context, ns, route string, q sessionRe
 		}
 		if v.Outcome == "transfer_required" && a.Action == "connect" && a.Transfer == "" && a.Name != "" && s.closedShell(ns, v.PreviousContextKey) {
 			// The server rechecks the versions bound into this particular challenge.
-			return s.start(ctx, ns, attempt{ID: NewOperationID(), Route: route, Action: "connect", Name: a.Name, Transfer: v.Transfer, Device: v.DeviceID})
+			return s.start(ctx, ns, attempt{ID: NewOperationID(), Route: route, Action: "connect", Name: a.Name, Title: a.Title, Transfer: v.Transfer, Device: v.DeviceID})
 		}
 	}
 	return result, nil
