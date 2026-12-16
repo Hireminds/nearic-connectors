@@ -76,7 +76,8 @@ class ModelHandler(BaseHTTPRequestHandler):
                     if item.get("type") == "function_call_output" and item.get("call_id") == self.server.tool_call
                 )
                 if isinstance(previous, list):
-                    previous = previous[0]["text"]
+                    # Codex may put timing information in a separate block before the tool result.
+                    previous = "\n".join(part.get("text", "") for part in previous)
                 pending = json.JSONDecoder().raw_decode(previous[previous.index("{"):])[0]
                 assert pending["outcome"] == "pending"
                 arguments = {"requestId": pending["requestId"]}

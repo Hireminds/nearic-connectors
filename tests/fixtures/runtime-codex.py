@@ -179,6 +179,14 @@ def exercise(codex, root, catalog, model, service, use_git):
         assert json.loads(cli_status) == status
         sessions = call(server, second, "nearic_sessions", "sessions")["sessions"]
         assert [s["session"] for s in sessions if s["active"]] == ["design"]
+        server.approval_server, server.approval_tools = SERVER, TOOLS
+        question = {"title": "When?", "options": [{"id": "today", "label": "Today"}], "allowText": True}
+        started, finished = server.turn(first, [("nearic_ask", {"question": question}), ("nearic_ask", None)])
+        request_id = host.reply_outcome(started["result"], "pending")["requestId"]
+        reply = host.reply_outcome(finished["result"], "answered")
+        assert reply["requestId"] == request_id and reply["answer"]["text"] == "  Another time "
+        assert len(service.questions) == 1
+        call(server, second, "nearic_ask", "request_not_found", requestId=request_id)
         assert service.pings == 0
         ping = call(server, first, "nearic_status", "ok")
         assert ping["firmwareVersion"] == "fixture-firmware"
