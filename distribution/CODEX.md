@@ -8,7 +8,7 @@
 2. Вставьте `https://github.com/Hireminds/nearic-connectors.git`. Если каталог уже есть, обновите его.
 3. Установите **Nearic** и подтвердите вход в браузере, когда Codex предложит подключение.
 
-Если приложение просит папку, [скачайте каталог](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.0-preview.geba9638374e8/nearic-catalog.tar.gz), распакуйте и выберите папку `nearic-catalog`.
+Если приложение просит папку, [скачайте каталог](https://github.com/Hireminds/nearic-connectors/releases/download/runtime-v0.5.5-preview.gcb1f5b1aefa2/nearic-catalog.tar.gz), распакуйте и выберите папку `nearic-catalog`.
 
 ## Личное подключение ChatGPT Web и штатное окно входа в Codex
 

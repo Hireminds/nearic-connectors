@@ -31,7 +31,7 @@
 
 ## Загрузки
 
-[Плагины](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.5.0-preview.geba9638374e8) · [CLI и переносимый скилл](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.4.1-preview.g526295cc6d17)
+[Плагины](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.5.5-preview.gcb1f5b1aefa2) · [CLI и переносимый скилл](https://github.com/Hireminds/nearic-connectors/releases/tag/runtime-v0.5.5-preview.gcb1f5b1aefa2)
 
 ## Разработка
 
