@@ -1143,3 +1143,67 @@ func TestCabinetDeliveryRequiresCurrentGenerationAndPreservesResponseRoute(t *te
 		t.Fatalf("sent %d times, %d events", len(adapter.deliveries), seq)
 	}
 }
+
+func TestQuestionAnswerTargetsOnlyItsCurrentConversation(t *testing.T) {
+	useTestBridgeProfile(t)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	sid, conv := NewOperationID(), NewOperationID()
+	peers := make(chan *testWsPeer, 1)
+	url := startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p })
+	delivered := make(chan BindingTarget, 4)
+	adapter := &stubVoiceAdapter{kind: AdapterAuto, onDeliver: func(_ context.Context, target BindingTarget, turn InboundVoiceTurn, _ VoiceTurnEventSink) (VoiceDeliveryStatus, error) {
+		delivered <- target
+		if turn.FormatTurnUserText() != "Когда?\n«  Завтра  »" || turn.MidWorkPolicy != PolicySteer {
+			return DeliveryContextMismatch, nil
+		}
+		return DeliveryInjectedSteer, nil
+	}}
+	source, route := "source_key_codex_test", "context_key_codex_test"
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: url, Adapter: adapter,
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "test", PrivateKey: priv, KeyID: "k"}, nil
+		},
+		InitialSessions: []BridgeSessionBinding{{SessionID: sid, SourceKey: source, ContextKey: route, ConversationID: conv, Platform: "codex", VoiceWakeCapable: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go bridge.Run(ctx)
+	peer := <-peers
+	hello := peer.readJSON(t)
+	header := hello["sessions"].([]any)[0].(map[string]any)
+	caps, _ := json.Marshal(header["capabilities"])
+	if header["canSend"] != true || !strings.Contains(string(caps), "question_answers_v1") {
+		t.Fatalf("capability missing: %+v", header)
+	}
+	_ = peer.writeJSON(map[string]any{"type": "bridge.ready", "accountSessions": []AccountSessionHint{{SessionID: sid, Generation: 2, SourceKey: source, ContextKey: route}}})
+	frame := map[string]any{"type": "bridge.turn.deliver", "origin": "question", "sessionId": sid, "turnId": NewOperationID(), "questionId": NewOperationID(), "answerId": NewOperationID(), "generation": 2, "midWorkPolicy": "steer", "transcript": "Когда?\n«  Завтра  »"}
+	for key, bad := range map[string]any{"generation": 1, "questionId": "", "answerId": "bad", "midWorkPolicy": "interrupt"} {
+		saved := frame[key]
+		frame[key] = bad
+		_ = peer.writeJSON(frame)
+		if got := peer.readJSON(t); got["deliveryStatus"] != "context_mismatch" {
+			t.Fatalf("accepted malformed %s: %v", key, got)
+		}
+		frame[key] = saved
+	}
+	_ = peer.writeJSON(frame)
+	if got := peer.readJSON(t); got["deliveryStatus"] != "injected_steer" || got["turnId"] != frame["turnId"] {
+		t.Fatalf("wrong ack: %+v", got)
+	}
+	if target := <-delivered; target.ConversationID != conv || target.SessionID != sid || target.Generation != 2 {
+		t.Fatalf("wrong chat: %+v", target)
+	}
+	_ = peer.writeJSON(frame)
+	frame["turnId"] = NewOperationID()
+	_ = peer.writeJSON(frame)
+	// A later invalid turn is a barrier on the ordered input stream.
+	frame["generation"] = 0
+	_ = peer.writeJSON(frame)
+	if got := peer.readJSON(t); got["deliveryStatus"] != "context_mismatch" || len(delivered) != 0 {
+		t.Fatalf("duplicate delivered: %+v", got)
+	}
+}

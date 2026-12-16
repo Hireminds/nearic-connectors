@@ -188,6 +188,12 @@ class ConnectorVoiceBridgeIntegrationTests(unittest.TestCase):
         )
 
     def test_openclaw_gateway_voice_bridge_owner_isolation_steer_deltas_and_revocation(self):
+        self.check_gateway("remote")
+
+    def test_openclaw_runtime_question_delivery(self):
+        self.check_gateway("runtime")
+
+    def check_gateway(self, package):
         node = shutil.which("node")
         if not node:
             self.skipTest("node runtime not installed")
@@ -208,7 +214,7 @@ class ConnectorVoiceBridgeIntegrationTests(unittest.TestCase):
                 "exports": {"./plugin-sdk/session-store-runtime": "./read.mjs"},
             }))
             (sdk / "read.mjs").write_text("export const getSessionEntryAsync = q => globalThis.lookup(q);\n")
-            shutil.copyfile(REPO / "distribution/remote/openclaw/index.mjs", root / "index.mjs")
+            shutil.copyfile(REPO / "distribution" / package / "openclaw/index.mjs", root / "index.mjs")
 
             driver = root / "driver.mjs"
             driver.write_text(f"""
@@ -395,6 +401,19 @@ process.stdin.on("data", async chunk => {{
             self.assertEqual(started["turnId"], queued["turnId"])
             self.assertEqual(started["deliveryStatus"], "started_idle")
 
+            if package == "runtime":
+                self.assertIn("question_answers_v1", hello["sessions"][0]["capabilities"])
+                answer = dict(queued, turnId=str(uuid4()), questionId=str(uuid4()), answerId=str(uuid4()),
+                              origin="question", midWorkPolicy="steer", transcript="Когда?\n«Завтра»")
+                for invalid in ({"generation": 1}, {"answerId": [answer["answerId"]]}):
+                    server.send(answer | invalid)
+                    self.assertEqual(server.wait_frame("bridge.turn.ack")["deliveryStatus"], "context_mismatch")
+                server.send(answer)
+                ack = server.wait_frame("bridge.turn.ack")
+                self.assertEqual((ack["turnId"], ack["deliveryStatus"]), (answer["turnId"], "injected_steer"))
+                server.send(answer)
+                server.send(answer | {"turnId": str(uuid4())})
+
             # Rotate lifecycleRevision (/reset) -> voice delivery to stale revision must be rejected with context_mismatch!
             proc.stdin.write("ROTATE_REVISION\n")
             proc.stdin.flush()
@@ -418,7 +437,9 @@ process.stdin.on("data", async chunk => {{
             self.assertEqual(proc.returncode, 0, stderr)
             summary = json.loads(stdout.strip().splitlines()[-1])
             self.assertEqual(summary["state"], "auth_revoked")
-            self.assertEqual(len(summary["sentMessages"]), 3)
+            self.assertEqual(len(summary["sentMessages"]), 4 if package == "runtime" else 3)
+            if package == "runtime":
+                self.assertEqual(summary["sentMessages"][-1]["message"], answer["transcript"])
             self.assertTrue(all(m["sessionId"] == "gw-session-a" for m in summary["sentMessages"]))
             self.assertIn("Я открыл список", summary["sentMessages"][1]["message"])
 
