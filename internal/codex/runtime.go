@@ -110,7 +110,7 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 	}
 	operations := []operation{
 		{use, "connect", "Connect this chat to a BOX. Suggest a short topic title (up to 80 characters) in the user’s language. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless the user selects a Nearic session. For a transfer show the session, BOX name and deviceId. Moving disconnects the previous conversation and replaces the current choice. Only with consent repeat with that session, deviceId and its exact transfer challenge.", []string{"deviceId", "session", "transfer", "title"}},
-		{"nearic_ask", "ask", "Ask the owner an ordinary question in this connected conversation. Pass question to open it. Poll using only the returned requestId. A retry with the same requestId and question must not open a duplicate. Never ask for secrets or system approval.", []string{"question", "requestId"}},
+		{"nearic_ask", "ask", "Ask the owner an ordinary question in this connected conversation. Pass question to open it. On opened or sending the answer comes back as a user message in this chat. Do not poll. Only on pending use the returned requestId to read the answer. A retry with the same requestId and question must not open a duplicate. Never ask for secrets or system approval.", []string{"question", "requestId"}},
 		{status, "ping", "Request a fresh BOX response only for an explicit diagnostic. Supply requestId to read a prior result. If a fresh ping returns authentication_required or connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", []string{"deviceId", "requestId"}},
 		{continueOperation, "continue", "Continue this chat's saved operation after login, device selection, a timeout or reopening. Omit requestId to resume by conversation.", []string{"deviceId", "requestId"}},
 		{cancelOperation, "cancel", "Cancel this chat's waiting operation when the user requests cancellation.", []string{"requestId"}},
@@ -215,7 +215,7 @@ func ServeRuntimeWithChannel(ctx context.Context, in io.Reader, out io.Writer, v
 		result := guidance.Native(request, handle(ctx, request))
 		outcome, _ := result["outcome"].(string)
 		switch outcome {
-		case "answered", "expired", "closed", "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out", "voice_settings":
+		case "opened", "sending", "accepted", "answered", "expired", "closed", "pending", "authorization_pending", "cancelled", "transfer_required", "status", "sessions", "disconnected", "logged_out", "voice_settings":
 			return result, true
 		default:
 			return result, successfulOutcome(outcome)

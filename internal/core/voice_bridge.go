@@ -86,8 +86,8 @@ type ConnectorVoiceBridge struct {
 	unresolvedRetryWake chan struct{}
 	sawActiveFilter     bool
 	routes              map[string]AccountSessionHint
-	cabinetTurns        map[string]bool
-	cabinetOrder        []string
+	addressedTurns      map[string]bool
+	addressedOrder      []string
 	inFlightCount       map[string]int
 	inFlightBindings    map[string]BridgeSessionBinding
 	activeWs            *wsClientConn
@@ -131,7 +131,7 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 		inFlightCount:       make(map[string]int),
 		inFlightBindings:    make(map[string]BridgeSessionBinding),
 		seqByTurn:           make(map[string]int),
-		cabinetTurns:        make(map[string]bool),
+		addressedTurns:      make(map[string]bool),
 	}
 	if err := b.MergeBindingsSnapshot(opts.InitialSessions, opts.InitialUnresolvedRoutes); err != nil {
 		return nil, err
@@ -179,6 +179,9 @@ func (b *ConnectorVoiceBridge) normalizeBinding(item BridgeSessionBinding) (Brid
 	item.CanSend = item.VoiceWakeCapable && item.ConversationID != "" && (platform == "codex" || platform == "claude")
 	if len(item.Capabilities) == 0 && len(caps) > 0 {
 		item.Capabilities = append([]string(nil), caps...)
+	}
+	if item.CanSend && !slices.Contains(item.Capabilities, "question_answers_v1") {
+		item.Capabilities = append(slices.Clone(item.Capabilities), "question_answers_v1")
 	}
 	if err := item.Validate(); err != nil {
 		return BridgeSessionBinding{}, err
@@ -751,6 +754,8 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		SessionID        string                `json:"sessionId"`
 		Transcript       string                `json:"transcript"`
 		Origin           string                `json:"origin"`
+		QuestionID       string                `json:"questionId"`
+		AnswerID         string                `json:"answerId"`
 		Generation       int64                 `json:"generation"`
 		Policy           MidWorkPolicy         `json:"midWorkPolicy"`
 		AcceptedSessions []json.RawMessage     `json:"acceptedSessions"`
@@ -944,22 +949,31 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		b.mu.Lock()
 		binding, ok := b.liveBindingLocked(pinnedSessionID)
 		invalidGeneration := msg.Generation != 0 && binding.Generation != msg.Generation
-		if invalidGeneration || msg.Origin == "cabinet" && (msg.Generation <= 0 || !binding.CanSend) {
+		answer := msg.Origin == "question"
+		addressed := answer || msg.Origin == "cabinet"
+		badAnswer := answer && (!channelUUID.MatchString(msg.QuestionID) || !channelUUID.MatchString(msg.AnswerID) ||
+			policy != PolicySteer || msg.Interrupt != nil)
+		if invalidGeneration || badAnswer || addressed && (msg.Generation <= 0 || !binding.CanSend) {
 			b.mu.Unlock()
 			b.ackTurn(ws, turn, DeliveryContextMismatch, "invalid_turn", started)
 			return nil
 		}
-		if ok && msg.Origin == "cabinet" {
-			if b.cabinetTurns[turnID] {
+		if ok && addressed {
+			// A replay of the owner's same attempt is never a second user turn.
+			key := turnID
+			if answer {
+				key = "answer:" + msg.AnswerID
+			}
+			if b.addressedTurns[key] {
 				b.mu.Unlock()
 				return nil
 			}
-			if len(b.cabinetOrder) >= 1024 {
-				delete(b.cabinetTurns, b.cabinetOrder[0])
-				b.cabinetOrder = b.cabinetOrder[1:]
+			if len(b.addressedOrder) >= 1024 {
+				delete(b.addressedTurns, b.addressedOrder[0])
+				b.addressedOrder = b.addressedOrder[1:]
 			}
-			b.cabinetTurns[turnID] = true
-			b.cabinetOrder = append(b.cabinetOrder, turnID)
+			b.addressedTurns[key] = true
+			b.addressedOrder = append(b.addressedOrder, key)
 		}
 		if ok && binding.VoiceWakeCapable {
 			b.inFlightCount[pinnedSessionID]++

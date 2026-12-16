@@ -91,3 +91,44 @@ func TestOwnerMessageGenerationAndOrigin(t *testing.T) {
 		t.Fatalf("wrong event %+v", raw)
 	}
 }
+
+func TestExplicitQuestionOpensWithoutPollingAndNegotiatesOldService(t *testing.T) {
+	x, a, _ := scenario(t)
+	x.enroll(a, "One")
+	a.Question = &Question{Title: "Когда?"}
+	a.RequestID = NewOperationID()
+	calls := 0
+	x.f.reply = func(q map[string]any) (int, any) {
+		calls++
+		if q["requestId"] != a.RequestID || q["action"] != "ask" || q["native"] != nil {
+			t.Fatalf("wrong question method or key: %+v", q)
+		}
+		if calls <= 2 && q["replyVia"] != "turn" {
+			t.Fatal("missing preference for chat delivery")
+		}
+		switch calls {
+		case 1:
+			return 200, RuntimeResult{"outcome": "opened", "questionId": a.RequestID}
+		case 2:
+			return 400, RuntimeResult{"outcome": "invalid_request"}
+		case 3:
+			if q["replyVia"] != nil {
+				t.Fatal("unexpected new field for old service")
+			}
+			return 202, RuntimeResult{"outcome": "pending", "questionId": a.RequestID}
+		default:
+			return 503, RuntimeResult{"outcome": "unavailable"}
+		}
+	}
+	r := x.call(a, "ask", "opened")
+	if r["replyVia"] != "turn" || r["message"] == nil || r["answer"] != nil || calls != 1 {
+		t.Fatalf("expected a single opening call: %v", r)
+	}
+	a.RequestID = NewOperationID()
+	x.call(a, "ask", "pending")
+	a.RequestID = NewOperationID()
+	x.call(a, "ask", "result_unknown")
+	if calls != 4 {
+		t.Fatal("ambiguous request was retried")
+	}
+}

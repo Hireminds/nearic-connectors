@@ -7,7 +7,7 @@ Use the installed `nearic` command on the execution host. Keep this request on t
 
 When connecting, include `--title TITLE` before `--json` with a short topic in the owner's language (up to 80 characters). Keep `--session` for explicit selection. `active` marks this chat and `voiceActive` identifies the voice recipient.
 
-For ordinary questions in a connected chat use `nearic ask --question '{"title":"Which day?","options":[{"id":"fr","label":"Friday"}],"allowText":true}' --json`. Read the result with `nearic ask --request-id ID --json` in the same chat. Never duplicate a native question or request secrets or system authorization.
+For ordinary questions in a connected chat use `nearic ask --question '{"title":"Which day?","options":[{"id":"fr","label":"Friday"}],"allowText":true}' --json`. On `opened` or `sending`, the answer arrives in this chat automatically. Do not poll. Only on `pending`, read the result with `nearic ask --request-id ID --json` in the same chat. Never duplicate a native question or request secrets or system authorization.
 
 ## Choose the action
 

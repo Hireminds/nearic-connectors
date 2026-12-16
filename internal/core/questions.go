@@ -106,8 +106,8 @@ func validQuestionRequest(q RuntimeRequest) bool {
 	return !q.Native
 }
 
-// Questions are addressed by the current conversation and a stable request ID. A poll
-// is a single signed read, so the installation lock is never held while the owner decides.
+// The opening request chooses one return path. A chat turn needs no live MCP
+// call. Native handles and hosts without an inbound channel retain signed reads.
 func (s *runtimeSession) questionAction(ctx context.Context, ns, route string, q RuntimeRequest) (RuntimeResult, error) {
 	if s.p.Token.GrantID == "" {
 		return outcome("authentication_required"), nil
@@ -127,12 +127,29 @@ func (s *runtimeSession) questionAction(ctx context.Context, ns, route string, q
 	if id == "" {
 		id = NewOperationID()
 	}
-	body, err := json.Marshal(sessionRequest{sessionAddress: sessionAddress{SourceKey: source, ContextKey: route}, Action: q.Action, RequestID: id, Question: q.Question, Native: q.Native && q.Action == "ask", AnswerID: q.AnswerID, Resolution: q.Resolution})
-	if err != nil {
-		return nil, err
+	req := sessionRequest{
+		sessionAddress: sessionAddress{SourceKey: source, ContextKey: route},
+		Action:         q.Action, RequestID: id, Question: q.Question, Native: q.Native && q.Action == "ask",
+		AnswerID: q.AnswerID, Resolution: q.Resolution,
+	}
+	if q.Action == "ask" && !q.Native {
+		req.ReplyVia = "turn"
 	}
 	unknown := RuntimeResult{"outcome": "result_unknown", "questionId": id, "requestId": id}
-	v, err := s.postSessions(ctx, body)
+	post := func() (sessionReply, error) {
+		body, err := json.Marshal(req)
+		if err != nil {
+			return sessionReply{}, err
+		}
+		return s.postSessions(ctx, body)
+	}
+	v, err := post()
+	// Older services reject unknown fields before inserting the question.
+	// Never downgrade after a timeout or ambiguous result.
+	if err == nil && v.Outcome == "invalid_request" && req.ReplyVia != "" {
+		req.ReplyVia = ""
+		v, err = post()
+	}
 	if err != nil {
 		return unknown, nil
 	}
@@ -141,6 +158,10 @@ func (s *runtimeSession) questionAction(ctx context.Context, ns, route string, q
 		return s.clearAccess("access_revoked")
 	case "access_denied", "request_not_found", "request_conflict", "context_unverified", "authentication_required", "invalid_request", "connect_required", "unavailable":
 		return outcome(v.Outcome), nil
+	case "opened", "sending":
+		if q.Native {
+			return unknown, nil
+		}
 	case "pending", "answered", "closed", "cancelled", "expired", "rejected", "accepted", "unknown", "delivered":
 	default:
 		return unknown, nil
@@ -149,6 +170,10 @@ func (s *runtimeSession) questionAction(ctx context.Context, ns, route string, q
 		return unknown, nil
 	}
 	result := RuntimeResult{"outcome": v.Outcome, "questionId": id, "requestId": id}
+	if v.Outcome == "opened" || v.Outcome == "sending" {
+		result["replyVia"] = "turn"
+		result["message"] = "The owner's answer will arrive automatically in this conversation. Do not poll or repeat the question. You can continue working or end this turn."
+	}
 	if v.Outcome == "answered" {
 		a := v.Answer
 		if a == nil || !channelUUID.MatchString(a.AnswerID) || (len(a.OptionIDs) == 0) == (strings.TrimSpace(a.Text) == "") {
