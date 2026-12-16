@@ -3,7 +3,7 @@ name: nearic
 description: Connect this conversation to your Nearic BOX, sign in, choose or transfer a named session, check account or device status, manage voice settings, or disconnect. Use for requests such as “Подключи мою Nearic BOX”, “Connect my Nearic BOX to this conversation”, and “Пингани мой Nearic”.
 ---
 
-Use this plugin's Nearic MCP tools (`nearic_use`, `nearic_continue`, `nearic_cancel`, `nearic_session_status`, `nearic_sessions`, `nearic_status`, `nearic_disconnect`, `nearic_voice_settings`, `nearic_logout`). Reply in the user's language.
+Use this plugin's Nearic MCP tools (`nearic_use`, `nearic_continue`, `nearic_cancel`, `nearic_session_status`, `nearic_sessions`, `nearic_status`, `nearic_disconnect`, `nearic_voice_settings`, `nearic_ask`, `nearic_logout`). Reply in the user's language.
 
 Never invoke `nearic` as a shell/Bash command when this plugin's MCP tools are available: the plugin's local MCP server handles sign-in, browser launch, SQLite session routing, and the background `nearic-bridge` daemon directly outside the command sandbox. Never ask the owner for technical conversation IDs, credentials, callback URLs, device secrets, or tokens.
 
@@ -41,3 +41,9 @@ Call the requested MCP tool directly without preliminary status checks.
    - Both spoken utterances from BOX and keyboard-typed prompts in the currently active connected conversation stream spoken responses to BOX automatically — never look for a `nearic_speak` tool and never insert `[voice]` tags or `"details are in chat"` stamps.
    - Check `boxVoiceOnline` and `voiceWakeCapable` in `nearic_use`, `nearic_session_status`, or `nearic_voice_settings` responses when verifying live voice readiness.
    - When writing a long specification, Markdown table, or report, finish with `2–3` concise concluding sentences stating the main outcome and next question so the voice gateway speaks a natural summary.
+
+## Conversation and questions
+
+When connecting a chat, suggest a short `title` in the owner's language, up to 80 characters, based on the topic. Keep `session` for explicit selection. `active` marks the current chat. `voiceActive` identifies where the BOX sends voice input.
+
+When available, use `nearic_ask` for an ordinary question in this connected chat. Send `question` with `title`, optional `context`, optional `options` (each with `id`, `label` and optional `description`), `multiple` and `allowText`. On `pending`, read the result using the returned `requestId` without repeating the question. Keep the same chat context. Never duplicate native questions or request secrets or system authorization.
