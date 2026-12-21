@@ -86,7 +86,7 @@ type ConnectorVoiceBridge struct {
 	unresolvedRetryWake chan struct{}
 	sawActiveFilter     bool
 	routes              map[string]AccountSessionHint
-	addressedTurns      map[string]bool
+	addressedTurns      map[string]addressedOutcome
 	addressedOrder      []string
 	inFlightCount       map[string]int
 	inFlightBindings    map[string]BridgeSessionBinding
@@ -95,6 +95,26 @@ type ConnectorVoiceBridge struct {
 	pending             []bufferedCompletion
 	shouldAutoExit      bool
 	runCtx              context.Context
+	// instanceID identifies this process across its reconnects. The service
+	// offers a reserved answer again only to the instance that remembers it.
+	instanceID string
+}
+
+// addressedOutcome remembers an addressed attempt so a repeated frame is
+// never a second user turn. A known result is reported again for that turn.
+type addressedOutcome struct {
+	turnID string
+	status VoiceDeliveryStatus
+}
+
+func newBridgeInstanceID() string {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return ""
+	}
+	random[6] = (random[6] & 0x0f) | 0x40
+	random[8] = (random[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", random[:4], random[4:6], random[6:8], random[8:10], random[10:])
 }
 
 func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, error) {
@@ -131,7 +151,8 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 		inFlightCount:       make(map[string]int),
 		inFlightBindings:    make(map[string]BridgeSessionBinding),
 		seqByTurn:           make(map[string]int),
-		addressedTurns:      make(map[string]bool),
+		addressedTurns:      make(map[string]addressedOutcome),
+		instanceID:          newBridgeInstanceID(),
 	}
 	if err := b.MergeBindingsSnapshot(opts.InitialSessions, opts.InitialUnresolvedRoutes); err != nil {
 		return nil, err
@@ -715,6 +736,9 @@ func (b *ConnectorVoiceBridge) sendHello(ws *wsClientConn) error {
 		"adapter":         string(b.opts.Adapter.AdapterKind()),
 		"sessions":        list,
 	}
+	if b.instanceID != "" {
+		frame["bridgeInstanceId"] = b.instanceID
+	}
 	return ws.sendJSON(frame)
 }
 
@@ -948,46 +972,59 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 
 		b.mu.Lock()
 		binding, ok := b.liveBindingLocked(pinnedSessionID)
-		invalidGeneration := msg.Generation != 0 && binding.Generation != msg.Generation
 		answer := msg.Origin == "question"
 		addressed := answer || msg.Origin == "cabinet"
 		badAnswer := answer && (!channelUUID.MatchString(msg.QuestionID) || !channelUUID.MatchString(msg.AnswerID) ||
 			policy != PolicySteer || msg.Interrupt != nil)
-		if invalidGeneration || badAnswer || addressed && (msg.Generation <= 0 || !binding.CanSend) {
+		if badAnswer {
 			b.mu.Unlock()
 			b.ackTurn(ws, turn, DeliveryContextMismatch, "invalid_turn", started)
 			return nil
 		}
-		if ok && addressed {
+		// A binding can be missing for a moment around reconnects and session
+		// sync. That is retryable, never a permanent address mismatch.
+		if !ok {
+			b.mu.Unlock()
+			b.ackTurn(ws, turn, DeliveryRuntimeOffline, "binding_missing", started)
+			return nil
+		}
+		invalidGeneration := msg.Generation != 0 && binding.Generation != msg.Generation
+		if invalidGeneration || addressed && (msg.Generation <= 0 || !binding.CanSend) {
+			b.mu.Unlock()
+			b.ackTurn(ws, turn, DeliveryContextMismatch, "invalid_turn", started)
+			return nil
+		}
+		if !binding.VoiceWakeCapable {
+			b.mu.Unlock()
+			b.ackTurn(ws, turn, DeliveryRuntimeOffline, "wake_disabled", started)
+			return nil
+		}
+		key := ""
+		if addressed {
 			// A replay of the owner's same attempt is never a second user turn.
-			key := turnID
+			key = turnID
 			if answer {
 				key = "answer:" + msg.AnswerID
 			}
-			if b.addressedTurns[key] {
+			if prior, seen := b.addressedTurns[key]; seen {
 				b.mu.Unlock()
+				// The first copy may have been confirmed on a lost connection.
+				// While it is still running, its own ack follows on the live one.
+				if prior.status != "" && prior.turnID == turnID {
+					b.ackTurn(ws, turn, prior.status, "", started)
+				}
 				return nil
 			}
 			if len(b.addressedOrder) >= 1024 {
 				delete(b.addressedTurns, b.addressedOrder[0])
 				b.addressedOrder = b.addressedOrder[1:]
 			}
-			b.addressedTurns[key] = true
+			b.addressedTurns[key] = addressedOutcome{turnID: turnID}
 			b.addressedOrder = append(b.addressedOrder, key)
 		}
-		if ok && binding.VoiceWakeCapable {
-			b.inFlightCount[pinnedSessionID]++
-			b.inFlightBindings[pinnedSessionID] = binding
-		}
+		b.inFlightCount[pinnedSessionID]++
+		b.inFlightBindings[pinnedSessionID] = binding
 		b.mu.Unlock()
-		if !ok || !binding.VoiceWakeCapable {
-			reason := "binding_missing"
-			if ok {
-				reason = "wake_disabled"
-			}
-			b.ackTurn(ws, turn, DeliveryRuntimeOffline, reason, started)
-			return nil
-		}
 
 		target := BindingTarget{
 			SessionID:      pinnedSessionID,
@@ -996,7 +1033,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			ProjectDir:     binding.ProjectDir,
 			Platform:       binding.Platform,
 		}
-		go b.executeTurn(ctx, target, binding, turn, started)
+		go b.executeTurn(ctx, target, binding, turn, started, key)
 	}
 	return nil
 }
@@ -1007,6 +1044,7 @@ func (b *ConnectorVoiceBridge) executeTurn(
 	pinnedBinding BridgeSessionBinding,
 	turn InboundVoiceTurn,
 	started time.Time,
+	addressedKey string,
 ) {
 	defer func() {
 		var closeWs *wsClientConn
@@ -1032,6 +1070,10 @@ func (b *ConnectorVoiceBridge) executeTurn(
 	status, err := b.opts.Adapter.DeliverTurn(ctx, target, turn, emit)
 
 	b.mu.Lock()
+	if prior, ok := b.addressedTurns[addressedKey]; ok && addressedKey != "" && prior.turnID == turn.TurnID {
+		prior.status = normalizedDeliveryStatus(status)
+		b.addressedTurns[addressedKey] = prior
+	}
 	var ws *wsClientConn
 	if b.state == BridgeReady {
 		ws = b.activeWs
@@ -1068,6 +1110,15 @@ func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
 // deliveryNoteCodexThreadLockedQueued accompanies a positive delivery that
 // went through Codex's own queue. Only the diagnostic log records it.
 const deliveryNoteCodexThreadLockedQueued = "codex_thread_locked_queued"
+
+func normalizedDeliveryStatus(status VoiceDeliveryStatus) VoiceDeliveryStatus {
+	switch status {
+	case DeliveryStartedIdle, DeliveryInjectedSteer, DeliveryQueued, DeliveryInterruptedAndStarted,
+		DeliveryContextMismatch, DeliveryRuntimeOffline:
+		return status
+	}
+	return DeliveryRuntimeOffline
+}
 
 func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, status VoiceDeliveryStatus, reason string, started time.Time) {
 	logReason := reason
