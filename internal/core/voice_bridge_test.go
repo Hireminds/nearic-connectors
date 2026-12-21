@@ -1105,8 +1105,12 @@ func TestCabinetDeliveryRequiresCurrentGenerationAndPreservesResponseRoute(t *te
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go bridge.Run(ctx)
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	peer := <-peers
 	hello := peer.readJSON(t)
 	header := hello["sessions"].([]any)[0].(map[string]any)
@@ -1170,8 +1174,12 @@ func TestQuestionAnswerTargetsOnlyItsCurrentConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go bridge.Run(ctx)
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	peer := <-peers
 	hello := peer.readJSON(t)
 	header := hello["sessions"].([]any)[0].(map[string]any)
@@ -1235,8 +1243,12 @@ func TestQuestionAnswerForUnboundSessionIsRetryable(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go bridge.Run(ctx)
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	peer := <-peers
 	hello := peer.readJSON(t)
 	if id, _ := hello["bridgeInstanceId"].(string); !channelUUID.MatchString(id) {
