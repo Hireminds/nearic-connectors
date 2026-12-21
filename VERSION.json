@@ -1,11 +1,11 @@
 {
-  "revision": "cb1f5b1aefa29394d38d7db4a5d52b4ed0fe59d8",
-  "version": "0.5.5-preview.gcb1f5b1aefa2",
+  "revision": "882c6864d94b9f1ca794f98d893ae78809fb8270",
+  "version": "0.5.6-preview.g882c6864d94b",
   "go": "go1.27.4",
   "binaries": {
-    "linux-amd64": "afe3932080f96e71d97eba38542ad0fa55af63e04f0241b776dabc0d901f0fee",
-    "linux-arm64": "124d27dbc01eec8443d823652acd0f5a14e58f55962380720474039abfd7d4c8",
-    "darwin-amd64": "24048da2cf22b136b0c98077d9327f53ea371234a179b9e18756b3ff659b088e",
-    "darwin-arm64": "ea99527bb084a0f9033ac82983533640380995200f5fcc9f04a035a6d2240d7e"
+    "linux-amd64": "e2043c04749b16d1225416c10f005164518ed3d0d280a925f1f49d5f830e92dd",
+    "linux-arm64": "686ad702d995dd8cbdc0dee9b216a299bd153e01e7d62f1fd57ac2e28839fa9d",
+    "darwin-amd64": "deb2a6cf595e8124ffe7f6ec833d9e644d4bce424058cf1e1f876c025336395a",
+    "darwin-arm64": "39df301e825f9a7db39f69f459d6b04b2de4774edbb5a36a702d9e5d93a27a65"
   }
 }

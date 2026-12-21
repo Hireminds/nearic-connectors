@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nearic",
-  "version": "0.5.5-preview.gcb1f5b1aefa2",
+  "version": "0.5.6-preview.g882c6864d94b",
   "description": "Connect this conversation to your Nearic BOX, manage sessions and check live connectivity.",
   "extensions": {
     "com.openai": {
