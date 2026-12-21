@@ -33,6 +33,7 @@ type sessionRequest struct {
 	Title         string    `json:"title,omitempty"`
 	Question      *Question `json:"question,omitempty"`
 	Native        bool      `json:"native,omitempty"`
+	ReplyVia      string    `json:"replyVia,omitempty"`
 	AnswerID      string    `json:"answerId,omitempty"`
 	Resolution    string    `json:"resolution,omitempty"`
 	Action        string    `json:"action"`

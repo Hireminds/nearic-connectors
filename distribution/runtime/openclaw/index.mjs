@@ -13,7 +13,7 @@ const VALID_POLICIES = new Set(["steer", "queue", "interrupt"]);
 
 const actions = {
   nearic_use: ["connect", "Connect this chat to a BOX. Supply a short topic title (up to 80 characters) in the owner’s language. On authorization_pending immediately offer sign-in with the returned link, code, installation ID and fingerprint, then resume with nearic_continue. Omit session unless selected by the user. Only after explicit consent to move it, repeat with that session and its returned transfer challenge.", ["deviceId", "session", "transfer", "title"]],
-  nearic_ask: ["ask", "Ask an ordinary question in this private chat or read the result by requestId. Never ask for secrets or system permissions.", ["question", "requestId"]],
+  nearic_ask: ["ask", "Ask an ordinary question in this private chat. On opened or sending the answer arrives automatically here. Do not poll. Only on pending read the result by requestId. Never ask for secrets or system permissions.", ["question", "requestId"]],
   nearic_status: ["ping", "Request a fresh diagnostic response when the owner asks for one. If a fresh ping returns authentication_required or connect_required, start nearic_use here and guide sign-in if needed. Ping once after connecting to the requested BOX.", ["deviceId", "requestId"]],
   nearic_continue: ["continue", "Continue the pending action or read its result in this conversation.", ["deviceId", "requestId"]],
   nearic_cancel: ["cancel", "Cancel this conversation's pending action.", ["requestId"]],
@@ -135,6 +135,10 @@ function validateInboundVoiceTurn(msg) {
   if (!msg || typeof msg !== "object") return false;
   if (typeof msg.turnId !== "string" || !UUID_RE.test(msg.turnId)) return false;
   if (typeof msg.sessionId !== "string" || !UUID_RE.test(msg.sessionId)) return false;
+  if (msg.origin === "question" && (
+      typeof msg.questionId !== "string" || !UUID_RE.test(msg.questionId) ||
+      typeof msg.answerId !== "string" || !UUID_RE.test(msg.answerId) ||
+      (msg.midWorkPolicy || "steer") !== "steer" || msg.interruptedContext != null)) return false;
   const clean = typeof msg.transcript === "string" ? msg.transcript.trim() : "";
   if (clean.length === 0 || [...clean].length > 8000) return false;
   if (msg.midWorkPolicy !== undefined && msg.midWorkPolicy !== "" && !VALID_POLICIES.has(msg.midWorkPolicy)) {
@@ -466,7 +470,8 @@ export function createOpenClawVoiceBridge(hostControl, options) {
       voiceWakeCapable: true,
       canSend: typeof hostControl.sendOwnerMessage === "function",
       application: "OpenClaw",
-      capabilities: ["steer_mid_turn", "queue_turn", "interrupt_turn", "live_deltas", "inter_tick_progress"],
+      capabilities: ["steer_mid_turn", "queue_turn", "interrupt_turn", "live_deltas", "inter_tick_progress",
+        ...(typeof hostControl.sendOwnerMessage === "function" ? ["question_answers_v1"] : [])],
     }));
     ws.sendText(JSON.stringify({
       type: "bridge.hello",
@@ -504,15 +509,17 @@ export function createOpenClawVoiceBridge(hostControl, options) {
 
   async function startOrSteerTurn(msg, pinnedSessionId, turnId) {
     const binding = bindings.get(pinnedSessionId);
-    if (!binding || (msg.origin === "cabinet" && (!binding.generation || msg.generation !== binding.generation)) ||
+    const addressed = msg.origin === "cabinet" || msg.origin === "question";
+    if (!binding || (addressed && (!binding.generation || msg.generation !== binding.generation)) ||
         (msg.generation != null && msg.generation !== binding.generation) ||
         !(await verifyBindingAuthority(binding)) || bindings.get(pinnedSessionId) !== binding) {
       sendJson({ type: "bridge.turn.ack", turnId, sessionId: pinnedSessionId, deliveryStatus: "context_mismatch" });
       return;
     }
-    if (msg.origin === "cabinet") {
-      if (delivered.has(turnId)) return;
-      delivered.add(turnId);
+    if (addressed) {
+      const key = msg.origin === "question" ? "answer:" + msg.answerId : turnId;
+      if (delivered.has(key)) return;
+      delivered.add(key);
       if (delivered.size > 1024) delivered.delete(delivered.values().next().value);
     }
     const promptText = formatVoiceTurnInput(msg);
