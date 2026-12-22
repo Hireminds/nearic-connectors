@@ -436,6 +436,12 @@ func runVoiceBridgeCLI(ctx context.Context, args []string) error {
 		DiscoverAccountSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
 			return core.MatchAccountSessionsToLocal(platformFilter, accountSessions, core.ScanLocalConversations(platformFilter))
 		},
+		DiscoverArchivedSessions: func(accountSessions []core.AccountSessionHint) []core.BridgeSessionBinding {
+			return core.MatchAccountSessionsToLocal(platformFilter, accountSessions, core.ScanArchivedConversations(platformFilter))
+		},
+		CheckLocalArchived: func() map[string]bool {
+			return core.ArchivedConversationSet(platformFilter)
+		},
 		Adapter:                 adapter,
 		InitialSessions:         bindings,
 		InitialUnresolvedRoutes: initialSnap.UnresolvedRoutes,

@@ -375,6 +375,23 @@ func isActiveWriterConflict(err error) bool {
 	return errors.As(err, &re) && re.Code == -32600 && strings.Contains(re.Message, "already has an active writer")
 }
 
+// isArchivedSessionError reports the error Codex App Server returns when the
+// target session has been archived (code -32600, "... is archived ...").
+func isArchivedSessionError(err error) bool {
+	var re *rpcError
+	return errors.As(err, &re) && re.Code == -32600 && strings.Contains(strings.ToLower(re.Message), "is archived")
+}
+
+func (a *VoiceAdapter) deliveryFailureStatus(convID string, err error) core.VoiceDeliveryStatus {
+	if isArchivedSessionError(err) {
+		a.mu.Lock()
+		delete(a.resumedThread, convID)
+		a.mu.Unlock()
+		return core.DeliverySessionArchived
+	}
+	return core.DeliveryRuntimeOffline
+}
+
 func NewVoiceAdapter(dial func(ctx context.Context) (AppServerTransport, error)) *VoiceAdapter {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &VoiceAdapter{
@@ -679,6 +696,9 @@ func (a *VoiceAdapter) DeliverTurn(
 	a.beginOp()
 	defer a.endOp(a.idleGrace)
 	if err := a.ensureThreadResumed(ctx, convID); err != nil {
+		if isArchivedSessionError(err) {
+			return a.deliveryFailureStatus(convID, err), err
+		}
 		// FIXME(codex-desktop-active-writer): Local ChatGPT.app holds the
 		// writer lock in a private stdio server. Remove the 0–10 s queue
 		// fallback once it shares app-server-control.sock.
@@ -697,7 +717,7 @@ func (a *VoiceAdapter) DeliverTurn(
 		a.mu.Unlock()
 		if err := a.startAppTurn(ctx, convID, state, turn); err != nil {
 			a.clearTurnState(convID, state)
-			return core.DeliveryRuntimeOffline, err
+			return a.deliveryFailureStatus(convID, err), err
 		}
 		return core.DeliveryStartedIdle, nil
 	}
@@ -724,7 +744,7 @@ func (a *VoiceAdapter) DeliverTurn(
 				"threadId": convID,
 				"turnId":   prevAppTurnID,
 			}); err != nil {
-				return core.DeliveryRuntimeOffline, err
+				return a.deliveryFailureStatus(convID, err), err
 			}
 		}
 		intWait := a.interruptWait
@@ -748,7 +768,7 @@ func (a *VoiceAdapter) DeliverTurn(
 		a.mu.Unlock()
 		if err := a.startAppTurn(ctx, convID, state, turn); err != nil {
 			a.clearTurnState(convID, state)
-			return core.DeliveryRuntimeOffline, err
+			return a.deliveryFailureStatus(convID, err), err
 		}
 		return core.DeliveryInterruptedAndStarted, nil
 
@@ -792,7 +812,7 @@ func (a *VoiceAdapter) DeliverTurn(
 			a.mu.Unlock()
 			if err := a.startAppTurn(ctx, convID, state, turn); err != nil {
 				a.clearTurnState(convID, state)
-				return core.DeliveryRuntimeOffline, err
+				return a.deliveryFailureStatus(convID, err), err
 			}
 			return core.DeliveryInjectedSteer, nil
 		}
@@ -839,7 +859,7 @@ func (a *VoiceAdapter) DeliverTurn(
 				running.fullText.Reset()
 				running.fullText.WriteString(prevText)
 				a.mu.Unlock()
-				return core.DeliveryRuntimeOffline, deliveryError("codex_steer_failed", err)
+				return a.deliveryFailureStatus(convID, err), deliveryError("codex_steer_failed", err)
 			}
 			if a.activeByConv[convID] == nil && !a.closed {
 				state := a.newTurnState(turn.TurnID, emit)
@@ -847,12 +867,12 @@ func (a *VoiceAdapter) DeliverTurn(
 				a.mu.Unlock()
 				if startErr := a.startAppTurn(ctx, convID, state, turn); startErr != nil {
 					a.clearTurnState(convID, state)
-					return core.DeliveryRuntimeOffline, startErr
+					return a.deliveryFailureStatus(convID, startErr), startErr
 				}
 				return core.DeliveryInjectedSteer, nil
 			}
 			a.mu.Unlock()
-			return core.DeliveryRuntimeOffline, deliveryError("codex_steer_failed", err)
+			return a.deliveryFailureStatus(convID, err), deliveryError("codex_steer_failed", err)
 		}
 		return core.DeliveryInjectedSteer, nil
 	}

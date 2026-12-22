@@ -32,6 +32,7 @@ const (
 	wsHandshakeTimeout          = 15 * time.Second
 	wsReadIdleTimeout           = 45 * time.Second
 	wsKeepalivePingInterval     = 20 * time.Second
+	defaultArchiveCheckInterval = 5 * time.Second
 	wsMaxMessageBytes           = 8 * 1024 * 1024
 )
 
@@ -53,9 +54,12 @@ type VoiceBridgeOptions struct {
 	AuthProvider            func(ctx context.Context) (VoiceBridgeAuth, error)
 	RefreshAuthProvider     func(ctx context.Context) (VoiceBridgeAuth, error)
 	ReloadLocalSessions     func(ctx context.Context) ([]BridgeSessionBinding, error)
-	ReloadLocalSnapshot     func(ctx context.Context) (VoiceBridgeStateSnapshot, error)
-	DiscoverAccountSessions func(accountSessions []AccountSessionHint) []BridgeSessionBinding
-	Adapter                 VoiceRuntimeAdapter
+	ReloadLocalSnapshot      func(ctx context.Context) (VoiceBridgeStateSnapshot, error)
+	DiscoverAccountSessions  func(accountSessions []AccountSessionHint) []BridgeSessionBinding
+	DiscoverArchivedSessions func(accountSessions []AccountSessionHint) []BridgeSessionBinding
+	CheckLocalArchived       func() map[string]bool
+	ArchiveCheckInterval     time.Duration
+	Adapter                  VoiceRuntimeAdapter
 	InitialSessions         []BridgeSessionBinding
 	InitialUnresolvedRoutes []UnresolvedVoiceRoute
 	PendingCompletionTtlMs  int
@@ -86,6 +90,8 @@ type ConnectorVoiceBridge struct {
 	unresolvedRetryWake chan struct{}
 	sawActiveFilter     bool
 	routes              map[string]AccountSessionHint
+	accountSessions     []AccountSessionHint
+	reportedArchived    map[string]archivedReportKey
 	addressedTurns      map[string]addressedOutcome
 	addressedOrder      []string
 	inFlightCount       map[string]int
@@ -105,6 +111,12 @@ type ConnectorVoiceBridge struct {
 type addressedOutcome struct {
 	turnID string
 	status VoiceDeliveryStatus
+}
+
+type archivedReportKey struct {
+	generation int64
+	sourceKey  string
+	contextKey string
 }
 
 func newBridgeInstanceID() string {
@@ -151,6 +163,7 @@ func NewConnectorVoiceBridge(opts VoiceBridgeOptions) (*ConnectorVoiceBridge, er
 		inFlightCount:       make(map[string]int),
 		inFlightBindings:    make(map[string]BridgeSessionBinding),
 		seqByTurn:           make(map[string]int),
+		reportedArchived:    make(map[string]archivedReportKey),
 		addressedTurns:      make(map[string]addressedOutcome),
 		instanceID:          newBridgeInstanceID(),
 	}
@@ -666,7 +679,33 @@ func (b *ConnectorVoiceBridge) runSingleConnection(ctx context.Context, wasReady
 
 	b.mu.Lock()
 	b.activeWs = ws
+	b.reportedArchived = make(map[string]archivedReportKey)
 	b.mu.Unlock()
+	if b.opts.DiscoverArchivedSessions != nil || b.opts.CheckLocalArchived != nil {
+		interval := b.opts.ArchiveCheckInterval
+		if interval <= 0 {
+			interval = defaultArchiveCheckInterval
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-done:
+					return
+				case <-ticker.C:
+					b.mu.Lock()
+					ready := b.state == BridgeReady && b.activeWs == ws
+					b.mu.Unlock()
+					if ready {
+						b.checkArchivedSessions(ctx, ws)
+					}
+				}
+			}
+		}()
+	}
 	defer func() {
 		b.mu.Lock()
 		if b.activeWs == ws {
@@ -831,9 +870,14 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 			if msg.AccountSessions != nil {
 				previous := b.routes
 				b.routes = make(map[string]AccountSessionHint)
+				b.accountSessions = append([]AccountSessionHint(nil), (*msg.AccountSessions)...)
 				for _, hint := range *msg.AccountSessions {
 					id := strings.ToLower(hint.SessionID)
 					b.routes[id] = hint
+					if prev, reported := b.reportedArchived[id]; reported &&
+						(prev.generation != hint.Generation || prev.sourceKey != hint.SourceKey || prev.contextKey != hint.ContextKey) {
+						delete(b.reportedArchived, id)
+					}
 					// The service retires a registration on every generation
 					// change even if the same host and keys are used again.
 					if !isReadyFrame && previous[id].Generation != hint.Generation {
@@ -841,6 +885,11 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 							needResendHello = true
 						}
 					}
+				}
+			}
+			for sid := range b.reportedArchived {
+				if !activeFilter[sid] {
+					delete(b.reportedArchived, sid)
 				}
 			}
 			for sid := range b.bindings {
@@ -918,6 +967,7 @@ func (b *ConnectorVoiceBridge) handleServerJSON(ctx context.Context, ws *wsClien
 		if isReadyFrame {
 			b.flushPendingCompletions(ws)
 		}
+		b.checkArchivedSessions(ctx, ws)
 		return nil
 
 	case "bridge.error":
@@ -1080,6 +1130,183 @@ func (b *ConnectorVoiceBridge) executeTurn(
 	}
 	b.mu.Unlock()
 	b.ackTurn(ws, turn, status, adapterFailureReason(status, err), started)
+	if status == DeliverySessionArchived {
+		b.reportArchivedSession(ctx, ws, pinnedBinding)
+	}
+}
+
+func (b *ConnectorVoiceBridge) checkArchivedSessions(ctx context.Context, ws *wsClientConn) {
+	if ws == nil || (b.opts.DiscoverArchivedSessions == nil && b.opts.CheckLocalArchived == nil) {
+		return
+	}
+	b.mu.Lock()
+	if b.activeWs != ws {
+		b.mu.Unlock()
+		return
+	}
+	hints := make([]AccountSessionHint, 0, len(b.accountSessions)+len(b.bindings)+len(b.discoveredBindings))
+	seenHint := make(map[string]bool, len(b.accountSessions))
+	for _, h := range b.accountSessions {
+		sid := strings.ToLower(strings.TrimSpace(h.SessionID))
+		if sid != "" {
+			seenHint[sid] = true
+			hints = append(hints, h)
+		}
+	}
+	held := make(map[string]BridgeSessionBinding, len(b.bindings)+len(b.discoveredBindings))
+	for sid, item := range b.discoveredBindings {
+		held[sid] = item
+		if !seenHint[sid] && item.SourceKey != "" && item.ContextKey != "" {
+			seenHint[sid] = true
+			hints = append(hints, AccountSessionHint{
+				SessionID:  item.SessionID,
+				SourceKey:  item.SourceKey,
+				ContextKey: item.ContextKey,
+				Generation: item.Generation,
+			})
+		}
+	}
+	for sid, item := range b.bindings {
+		held[sid] = item
+		if !seenHint[sid] && item.SourceKey != "" && item.ContextKey != "" {
+			seenHint[sid] = true
+			hints = append(hints, AccountSessionHint{
+				SessionID:  item.SessionID,
+				SourceKey:  item.SourceKey,
+				ContextKey: item.ContextKey,
+				Generation: item.Generation,
+			})
+		}
+	}
+	b.mu.Unlock()
+
+	matched := make(map[string]BridgeSessionBinding)
+	if b.opts.DiscoverArchivedSessions != nil && len(hints) > 0 {
+		for _, item := range b.opts.DiscoverArchivedSessions(hints) {
+			sid := strings.ToLower(strings.TrimSpace(item.SessionID))
+			if channelUUID.MatchString(sid) {
+				item.SessionID = sid
+				matched[sid] = item
+			}
+		}
+	}
+	if b.opts.CheckLocalArchived != nil && len(held) > 0 {
+		archivedIDs := b.opts.CheckLocalArchived()
+		for sid, item := range held {
+			if _, already := matched[sid]; already {
+				continue
+			}
+			plat := normalizePlatformKey(item.Platform)
+			convID := strings.ToLower(strings.TrimSpace(item.ConversationID))
+			if (plat == "" || plat == "codex") && convID != "" && archivedIDs[convID] {
+				matched[sid] = item
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return
+	}
+	b.emitArchivedSessions(ctx, ws, matched, true)
+}
+
+func (b *ConnectorVoiceBridge) reportArchivedSession(ctx context.Context, ws *wsClientConn, binding BridgeSessionBinding) {
+	sid := strings.ToLower(strings.TrimSpace(binding.SessionID))
+	if !channelUUID.MatchString(sid) {
+		return
+	}
+	binding.SessionID = sid
+	b.emitArchivedSessions(ctx, ws, map[string]BridgeSessionBinding{sid: binding}, false)
+}
+
+func (b *ConnectorVoiceBridge) emitArchivedSessions(
+	ctx context.Context,
+	ws *wsClientConn,
+	matched map[string]BridgeSessionBinding,
+	requireSameWs bool,
+) {
+	type archivedNotice struct {
+		sid        string
+		sourceKey  string
+		contextKey string
+	}
+	var notices []archivedNotice
+	removedAny := false
+
+	b.mu.Lock()
+	if requireSameWs && b.activeWs != ws {
+		b.mu.Unlock()
+		return
+	}
+	if ws == nil && b.state == BridgeReady {
+		ws = b.activeWs
+	}
+	if b.reportedArchived == nil {
+		b.reportedArchived = make(map[string]archivedReportKey)
+	}
+	sids := make([]string, 0, len(matched))
+	for sid := range matched {
+		sids = append(sids, sid)
+	}
+	slices.Sort(sids)
+	for _, sid := range sids {
+		item := matched[sid]
+		if _, ok := b.bindings[sid]; ok {
+			delete(b.bindings, sid)
+			removedAny = true
+		}
+		if _, ok := b.discoveredBindings[sid]; ok {
+			delete(b.discoveredBindings, sid)
+			removedAny = true
+		}
+		delete(b.inFlightBindings, sid)
+		gen := item.Generation
+		sourceKey := item.SourceKey
+		contextKey := item.ContextKey
+		if hint, ok := b.routes[sid]; ok {
+			gen = hint.Generation
+			if hint.SourceKey != "" {
+				sourceKey = hint.SourceKey
+			}
+			if hint.ContextKey != "" {
+				contextKey = hint.ContextKey
+			}
+		}
+		key := archivedReportKey{generation: gen, sourceKey: sourceKey, contextKey: contextKey}
+		if ws != nil {
+			if prev, dup := b.reportedArchived[sid]; !dup || prev != key {
+				b.reportedArchived[sid] = key
+				notices = append(notices, archivedNotice{
+					sid:        sid,
+					sourceKey:  sourceKey,
+					contextKey: contextKey,
+				})
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	for _, n := range notices {
+		frame := map[string]any{
+			"type":      "bridge.session.archived",
+			"sessionId": n.sid,
+		}
+		if n.sourceKey != "" {
+			frame["sourceKey"] = n.sourceKey
+		}
+		if n.contextKey != "" {
+			frame["contextKey"] = n.contextKey
+		}
+		_ = ws.sendJSON(frame)
+		b.logEvent(bridgeLogEntry{Event: "bridge.session_archived", SessionID: n.sid})
+	}
+	if removedAny {
+		if ctx != nil {
+			b.syncPassiveObservation(ctx)
+		}
+		if ws != nil {
+			_ = b.sendHello(ws)
+		}
+	}
 }
 
 // Adapter errors may contain arbitrary server output. Only these codes can
@@ -1087,6 +1314,9 @@ func (b *ConnectorVoiceBridge) executeTurn(
 func adapterFailureReason(status VoiceDeliveryStatus, err error) string {
 	if status == DeliveryContextMismatch {
 		return "invalid_conversation_id"
+	}
+	if status == DeliverySessionArchived {
+		return "session_archived"
 	}
 	if errors.Is(err, errAdapterMissing) {
 		return "adapter_missing"
@@ -1114,7 +1344,7 @@ const deliveryNoteCodexThreadLockedQueued = "codex_thread_locked_queued"
 func normalizedDeliveryStatus(status VoiceDeliveryStatus) VoiceDeliveryStatus {
 	switch status {
 	case DeliveryStartedIdle, DeliveryInjectedSteer, DeliveryQueued, DeliveryInterruptedAndStarted,
-		DeliveryContextMismatch, DeliveryRuntimeOffline:
+		DeliveryContextMismatch, DeliveryRuntimeOffline, DeliverySessionArchived:
 		return status
 	}
 	return DeliveryRuntimeOffline
@@ -1128,7 +1358,7 @@ func (b *ConnectorVoiceBridge) ackTurn(ws *wsClientConn, turn InboundVoiceTurn, 
 		if logReason != deliveryNoteCodexThreadLockedQueued {
 			logReason = ""
 		}
-	case DeliveryContextMismatch, DeliveryRuntimeOffline:
+	case DeliveryContextMismatch, DeliveryRuntimeOffline, DeliverySessionArchived:
 	default:
 		status = DeliveryRuntimeOffline
 	}

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1269,5 +1270,241 @@ func TestQuestionAnswerForUnboundSessionIsRetryable(t *testing.T) {
 	}
 	if target := <-delivered; target.SessionID != sid || target.ConversationID != conv || len(delivered) != 0 {
 		t.Fatalf("wrong delivery: %+v", target)
+	}
+}
+
+func TestBridgeProactivelyReportsArchivedCodexSessionOnMove(t *testing.T) {
+	useTestBridgeProfile(t)
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("CODEX_THREAD_ID", "")
+
+	sessionsDir := filepath.Join(codexHome, "sessions", "2026", "12", "22")
+	archivedDir := filepath.Join(codexHome, "archived_sessions")
+	if err := os.MkdirAll(sessionsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archivedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	localSid, localConv := NewOperationID(), NewOperationID()
+	discSid, discConv := NewOperationID(), NewOperationID()
+	localRollout := filepath.Join(sessionsDir, "rollout-2026-12-22T10-00-00-"+localConv+".jsonl")
+	discRollout := filepath.Join(sessionsDir, "rollout-2026-12-22T10-01-00-"+discConv+".jsonl")
+	if err := os.WriteFile(localRollout, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(discRollout, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	localSrc, localCtx := "source_key_local_arch1", "context_key_local_arch1"
+	discSrc := mcpOpaqueKey("mcp-source-v1", "grant-disc-arch", "codex")
+	discCtx := mcpOpaqueKey("mcp-context-v1", discSrc, discConv)
+
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	peers := make(chan *testWsPeer, 1)
+	url := startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p })
+	adapter := &stubVoiceAdapter{kind: AdapterAuto}
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: url,
+		Adapter:  adapter,
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "test", PrivateKey: priv, KeyID: "k"}, nil
+		},
+		DiscoverAccountSessions: func(accountSessions []AccountSessionHint) []BridgeSessionBinding {
+			return MatchAccountSessionsToLocal("auto", accountSessions, ScanLocalConversations("auto"))
+		},
+		DiscoverArchivedSessions: func(accountSessions []AccountSessionHint) []BridgeSessionBinding {
+			return MatchAccountSessionsToLocal("auto", accountSessions, ScanArchivedConversations("auto"))
+		},
+		CheckLocalArchived: func() map[string]bool {
+			return ArchivedConversationSet("auto")
+		},
+		ArchiveCheckInterval: 20 * time.Millisecond,
+		InitialSessions: []BridgeSessionBinding{{
+			SessionID: localSid, SourceKey: localSrc, ContextKey: localCtx,
+			ConversationID: localConv, Platform: "codex", VoiceWakeCapable: true,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	peer := <-peers
+	_ = peer.readJSON(t) // initial bridge.hello
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.ready",
+		"acceptedSessions": []string{localSid},
+		"activeSessionIds": []string{localSid, discSid},
+		"accountSessions": []AccountSessionHint{
+			{SessionID: localSid, SourceKey: localSrc, ContextKey: localCtx, Generation: 1},
+			{SessionID: discSid, SourceKey: discSrc, ContextKey: discCtx, Generation: 2},
+		},
+	})
+	// Discovered session triggers updated bridge.hello with both sessions.
+	hello2 := peer.readJSON(t)
+	if hello2["type"] != "bridge.hello" || len(hello2["sessions"].([]any)) != 2 {
+		t.Fatalf("expected updated bridge.hello with 2 sessions, got %+v", hello2)
+	}
+
+	// Move both rollouts from sessions/ to archived_sessions/ (.jsonl and .jsonl.zst).
+	if err := os.Rename(localRollout, filepath.Join(archivedDir, "rollout-2026-12-22T10-00-00-"+localConv+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(discRollout, filepath.Join(archivedDir, "rollout-2026-12-22T10-01-00-"+discConv+".jsonl.zst")); err != nil {
+		t.Fatal(err)
+	}
+
+	archivedFrames := make(map[string]map[string]any)
+	sawEmptyHello := false
+	for len(archivedFrames) < 2 || !sawEmptyHello {
+		frame := peer.readJSON(t)
+		switch frame["type"] {
+		case "bridge.session.archived":
+			sid, _ := frame["sessionId"].(string)
+			archivedFrames[sid] = frame
+		case "bridge.hello":
+			if sessions, _ := frame["sessions"].([]any); len(sessions) == 0 {
+				sawEmptyHello = true
+			}
+		}
+	}
+	if got := archivedFrames[localSid]; got["sourceKey"] != localSrc || got["contextKey"] != localCtx {
+		t.Fatalf("unexpected local archived notice: %+v", got)
+	}
+	if got := archivedFrames[discSid]; got["sourceKey"] != discSrc || got["contextKey"] != discCtx {
+		t.Fatalf("unexpected discovered archived notice: %+v", got)
+	}
+
+	// Deduplication: wait >3 intervals and send a barrier via bridge.sessions.sync — no duplicate archive frames.
+	time.Sleep(80 * time.Millisecond)
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.sessions.sync",
+		"activeSessionIds": []string{},
+		"accountSessions":  []AccountSessionHint{},
+	})
+	_ = peer.conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	for {
+		var frame map[string]any
+		line, err := peer.readRawTimeout()
+		if err != nil {
+			break
+		}
+		if json.Unmarshal(line, &frame) == nil && frame["type"] == "bridge.session.archived" {
+			t.Fatalf("duplicate bridge.session.archived emitted: %+v", frame)
+		}
+	}
+}
+
+func (p *testWsPeer) readRawTimeout() ([]byte, error) {
+	var head [2]byte
+	if _, err := io.ReadFull(p.br, head[:]); err != nil {
+		return nil, err
+	}
+	plen := int(head[1] & 0x7F)
+	if plen == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(p.br, ext[:]); err != nil {
+			return nil, err
+		}
+		plen = int(binary.BigEndian.Uint16(ext[:]))
+	}
+	var mask [4]byte
+	if (head[1] & 0x80) != 0 {
+		if _, err := io.ReadFull(p.br, mask[:]); err != nil {
+			return nil, err
+		}
+	}
+	payload := make([]byte, plen)
+	if _, err := io.ReadFull(p.br, payload); err != nil {
+		return nil, err
+	}
+	if (head[1] & 0x80) != 0 {
+		for i := range payload {
+			payload[i] ^= mask[i&3]
+		}
+	}
+	return payload, nil
+}
+
+func TestBridgeReactiveDeliverySessionArchivedEmitsAckAndSessionArchived(t *testing.T) {
+	useTestBridgeProfile(t)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	sid, conv, turnID := NewOperationID(), NewOperationID(), NewOperationID()
+	source, route := "source_key_reactive_1", "context_key_reactive_1"
+	peers := make(chan *testWsPeer, 1)
+	url := startTestBridgeServer(t, 0, func(p *testWsPeer) { peers <- p })
+	adapter := &stubVoiceAdapter{
+		kind: AdapterCodex,
+		onDeliver: func(context.Context, BindingTarget, InboundVoiceTurn, VoiceTurnEventSink) (VoiceDeliveryStatus, error) {
+			return DeliverySessionArchived, errors.New("session is archived")
+		},
+	}
+	bridge, err := NewConnectorVoiceBridge(VoiceBridgeOptions{
+		Endpoint: url,
+		Adapter:  adapter,
+		AuthProvider: func(context.Context) (VoiceBridgeAuth, error) {
+			return VoiceBridgeAuth{BearerToken: "test", PrivateKey: priv, KeyID: "k"}, nil
+		},
+		InitialSessions: []BridgeSessionBinding{{
+			SessionID: sid, SourceKey: source, ContextKey: route,
+			ConversationID: conv, Platform: "codex", VoiceWakeCapable: true,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	peer := <-peers
+	_ = peer.readJSON(t) // bridge.hello
+	_ = peer.writeJSON(map[string]any{
+		"type":             "bridge.ready",
+		"acceptedSessions": []string{sid},
+		"activeSessionIds": []string{sid},
+		"accountSessions":  []AccountSessionHint{{SessionID: sid, SourceKey: source, ContextKey: route, Generation: 3}},
+	})
+
+	_ = peer.writeJSON(map[string]any{
+		"type":          "bridge.turn.deliver",
+		"origin":        "question",
+		"sessionId":     sid,
+		"turnId":        turnID,
+		"questionId":    NewOperationID(),
+		"answerId":      NewOperationID(),
+		"generation":    3,
+		"midWorkPolicy": "steer",
+		"transcript":    "Вопрос Nearic: Статус?\nОтвет владельца: «Ок»",
+	})
+
+	ack := peer.readJSON(t)
+	if ack["type"] != "bridge.turn.ack" || ack["deliveryStatus"] != "session_archived" ||
+		ack["reason"] != "session_archived" || ack["turnId"] != turnID || ack["sessionId"] != sid {
+		t.Fatalf("unexpected reactive archive ack: %+v", ack)
+	}
+	archived := peer.readJSON(t)
+	if archived["type"] != "bridge.session.archived" || archived["sessionId"] != sid ||
+		archived["sourceKey"] != source || archived["contextKey"] != route {
+		t.Fatalf("unexpected reactive bridge.session.archived: %+v", archived)
+	}
+	helloAfter := peer.readJSON(t)
+	if helloAfter["type"] != "bridge.hello" || len(helloAfter["sessions"].([]any)) != 0 {
+		t.Fatalf("expected updated bridge.hello with 0 sessions after archive, got %+v", helloAfter)
 	}
 }

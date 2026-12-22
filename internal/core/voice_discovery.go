@@ -215,6 +215,99 @@ func ScanLocalConversations(platform string) []LocalConversationCandidate {
 	return out
 }
 
+// ScanArchivedConversations discovers archived Codex conversations on the host filesystem.
+// Passing "", "auto", or "codex" scans $CODEX_HOME/archived_sessions and ~/.codex/archived_sessions
+// for .jsonl and .jsonl.zst rollout files while excluding any UUID still present in active sessions.
+func ScanArchivedConversations(platform string) []LocalConversationCandidate {
+	normPlatform := normalizePlatformKey(platform)
+	if normPlatform == "auto" {
+		normPlatform = ""
+	}
+	if normPlatform != "" && normPlatform != "codex" {
+		return nil
+	}
+
+	active := make(map[string]bool)
+	for _, c := range ScanLocalConversations("codex") {
+		if c.ConversationID != "" {
+			active[c.ConversationID] = true
+		}
+	}
+
+	var roots []string
+	seenRoot := make(map[string]bool)
+	addRoot := func(dir string) {
+		clean := filepath.Clean(dir)
+		if !seenRoot[clean] {
+			seenRoot[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
+		addRoot(filepath.Join(codexHome, "archived_sessions"))
+	}
+	if home, _ := os.UserHomeDir(); home != "" {
+		addRoot(filepath.Join(home, ".codex", "archived_sessions"))
+	}
+
+	byID := make(map[string]LocalConversationCandidate)
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			isJSONL := strings.HasSuffix(name, ".jsonl")
+			isZst := strings.HasSuffix(name, ".jsonl.zst")
+			if !isJSONL && !isZst {
+				return nil
+			}
+			matches := trailingUUIDInFilename.FindAllString(name, -1)
+			if len(matches) == 0 {
+				return nil
+			}
+			convID := strings.ToLower(strings.TrimSpace(matches[len(matches)-1]))
+			if !channelUUID.MatchString(convID) || active[convID] {
+				return nil
+			}
+			projectDir := ""
+			if isJSONL {
+				projectDir = extractJSONLCwd(path)
+			}
+			existing, ok := byID[convID]
+			if !ok || (existing.ProjectDir == "" && projectDir != "") {
+				byID[convID] = LocalConversationCandidate{
+					ConversationID: convID,
+					ProjectDir:     projectDir,
+					Platform:       "codex",
+				}
+			}
+			return nil
+		})
+	}
+
+	out := make([]LocalConversationCandidate, 0, len(byID))
+	for _, c := range byID {
+		out = append(out, c)
+	}
+	return out
+}
+
+// ArchivedConversationSet returns the set of locally archived Codex conversation UUIDs.
+func ArchivedConversationSet(platform string) map[string]bool {
+	candidates := ScanArchivedConversations(platform)
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		if c.ConversationID != "" {
+			out[c.ConversationID] = true
+		}
+	}
+	return out
+}
+
 func extractJSONLCwd(path string) string {
 	f, err := os.Open(path)
 	if err != nil {
