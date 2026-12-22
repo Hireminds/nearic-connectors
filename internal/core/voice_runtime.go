@@ -52,6 +52,7 @@ const (
 	DeliveryInterruptedAndStarted VoiceDeliveryStatus = "interrupted_and_started"
 	DeliveryRuntimeOffline        VoiceDeliveryStatus = "runtime_offline"
 	DeliveryContextMismatch       VoiceDeliveryStatus = "context_mismatch"
+	DeliverySessionArchived       VoiceDeliveryStatus = "session_archived"
 )
 
 type OutboundEventKind string

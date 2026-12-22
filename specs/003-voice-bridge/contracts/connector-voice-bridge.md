@@ -14,7 +14,8 @@
   3. `bridge.turn.prewarm` (`Service -> Connector`) — проверка доступности локального рантайма разговора в момент пробуждения колонки.
   4. `bridge.turn.deliver` (`Service -> Connector`) -> `bridge.turn.ack` (`Connector -> Service`) — доставка голосовой реплики владельца с фиксацией `targetSessionId` и возвратом `deliveryStatus`.
   5. `bridge.agent.event` (`Connector -> Service`) — мгновенная отправка `inter_tick_progress`, `assistant_delta`, `turn_completed` и `turn_failed` с монотонным `seq` для **всех** ходов текущей активной сессии колонки (как голосовых, так и начатых владельцем с клавиатуры в чате, с дедупликацией по ID хода).
-  6. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
+  6. `bridge.session.archived` (`Connector -> Service`) — уведомление об архивации привязанного разговора (`sessionId`, `sourceKey`, `contextKey`). Мост отправляет его проактивно при обнаружении перенесённой в `archived_sessions` (`.jsonl` или `.jsonl.zst`, если нет активной копии в `sessions`) сессии Codex на `bridge.ready`, `bridge.sessions.sync` и по периодическому таймеру (с дедупликацией по `(sessionId, generation)` на текущем соединении), а также реактивно после `bridge.turn.ack` с `deliveryStatus: "session_archived"`, снимая локальную привязку и обновляя `bridge.hello`.
+  7. При коде закрытия `4401` / `4403` (`auth_revoked`) мост немедленно прекращает реконнекты и переводит статус в `auth_revoked`.
 
 При `bridge.sessions.sync` изменение `voiceWakeCapable`, платформы, идентификатора разговора или ключей маршрута существующей сессии вызывает повторный `bridge.hello`. Локальный адрес разговора остаётся на машине. Временный сетевой сбой или таймаут HTTP-запроса статуса отдельного маршрута не сбрасывает ранее подтверждённую привязку маршрута из `routes.sqlite3`, не вызывает завершение `--auto-exit` / удаление автозапуска ОС при наличии неразрешённых локальных маршрутов и доразрешается фоновым повтором с экспоненциальной задержкой.
 
@@ -22,7 +23,7 @@
 
 ### Диагностика доставки
 
-В отрицательном `bridge.turn.ack` необязательное поле `reason` принимает только коды `binding_missing`, `wake_disabled`, `cli_no_waiter`, `invalid_turn`, `invalid_conversation_id`, `adapter_missing`, `codex_binary_missing`, `codex_spawn_failed`, `codex_dial_failed`, `codex_initialize_failed`, `codex_thread_resume_failed`, `codex_turn_start_failed`, `codex_steer_failed`, `rpc_timeout` или `transport_closed`. При успехе и неизвестной причине поле отсутствует.
+В отрицательном `bridge.turn.ack` поле `deliveryStatus` может принимать `runtime_offline`, `context_mismatch` или `session_archived`, а необязательное поле `reason` принимает только коды `binding_missing`, `wake_disabled`, `cli_no_waiter`, `invalid_turn`, `invalid_conversation_id`, `adapter_missing`, `session_archived`, `codex_binary_missing`, `codex_spawn_failed`, `codex_dial_failed`, `codex_initialize_failed`, `codex_thread_resume_failed`, `codex_turn_start_failed`, `codex_steer_failed`, `rpc_timeout` или `transport_closed`. При успехе и неизвестной причине поле отсутствует.
 
 Служба сохраняет `PATH`, `NEARIC_CODEX_BIN` и `NEARIC_CODEX_APP_SERVER_URL` при установке. Адрес сервера имеет приоритет перед запуском процесса. Явно заданный бинарь обязателен. Без него мост проверяет `PATH`, затем Codex.app и стандартные каталоги установки CLI.
 
@@ -38,6 +39,8 @@
 Ходы, начатые другим клиентом того же сервера, отслеживаются по `turn/started`, `item/started`, `item/completed` и `turn/completed`. К ним применяется `midWorkPolicy`, а озвучка остаётся у наблюдателя транскрипта до перехвата голосом через `steer`. Старт нового сообщения ассистента (`agentMessage`) снимает маркеры фоновых PTY-команд из `activeTools`, а ожидание завершения текущего шага инструмента в `steer` ограничено окном `800 мс` (с переходом к `turn/steer` либо постановке в очередь `queued`), чтобы `bridge.turn.ack` никогда не блокировался на длительных операциях.
 
 На третьем уровне действует временный обход **FIXME(codex-desktop-active-writer)**. Только если `thread/resume` отвечает `-32600` с текстом `already has an active writer` (тред открыт другим процессом, например локальным Codex Desktop), адаптер добавляет реплику через экспериментальный `thread/queue/add` и отвечает `started_idle`. Опрос очереди добавляет 0–10 с. Наблюдатель JSONL сопоставляет точный текст с ожидающей репликой того же треда и направляет ответ исходному `turnId`. Наблюдатель клавиатуры пропускает этот ход. Это временный обход до перехода Codex Desktop на общий сокет.
+
+Если `thread/resume` или запуск хода в Codex App Server отвечает JSON-RPC ошибкой `-32600` с сообщением `is archived`, адаптер возвращает `DeliverySessionArchived` (`deliveryStatus: "session_archived"`), а мост отправляет `bridge.turn.ack` со статусом `session_archived`, удаляет локальную привязку и отправляет `bridge.session.archived`.
 
 ### Канал Claude Code
 

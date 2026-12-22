@@ -71,7 +71,7 @@ func (a *VoiceAdapter) enqueueForLockedThread(
 		a.mu.Lock()
 		a.removeLockQueuedLocked(item)
 		a.mu.Unlock()
-		return core.DeliveryRuntimeOffline, deliveryError("codex_thread_resume_failed", err)
+		return a.deliveryFailureStatus(convID, err), deliveryError("codex_thread_resume_failed", err)
 	}
 	// The bridge logs this code for a positive ACK; it never reaches the ACK.
 	return core.DeliveryStartedIdle, &VoiceDeliveryError{reason: "codex_thread_locked_queued"}

@@ -538,3 +538,57 @@ func TestVoiceAdapterRPCFailureReasons(t *testing.T) {
 		})
 	}
 }
+
+func TestVoiceAdapterArchivedSessionReturnsDeliverySessionArchived(t *testing.T) {
+	const threadUUID = "11111111-2222-3333-4444-555555555555"
+	archivedMsg := "session " + threadUUID + " is archived. Run `codex unarchive " + threadUUID + "` to unarchive it first."
+	for _, failMethod := range []string{"thread/resume", "turn/start"} {
+		t.Run(failMethod, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			go func() {
+				scanner := bufio.NewScanner(server)
+				for scanner.Scan() {
+					var req struct {
+						ID     int
+						Method string
+					}
+					if json.Unmarshal(scanner.Bytes(), &req) != nil || req.ID == 0 {
+						continue
+					}
+					reply := map[string]any{"id": req.ID}
+					if req.Method == failMethod {
+						reply["error"] = map[string]any{"code": -32600, "message": archivedMsg}
+					} else {
+						reply["result"] = map[string]any{"turn": map[string]string{"id": "app-turn"}}
+					}
+					if json.NewEncoder(server).Encode(reply) != nil {
+						return
+					}
+				}
+			}()
+			adapter := NewVoiceAdapter(func(context.Context) (AppServerTransport, error) { return client, nil })
+			defer adapter.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			status, err := adapter.DeliverTurn(
+				ctx,
+				core.BindingTarget{ConversationID: threadUUID},
+				core.InboundVoiceTurn{Transcript: "Check status"},
+				func(core.OutboundEventKind, string) {},
+			)
+			if status != core.DeliverySessionArchived {
+				t.Fatalf("expected DeliverySessionArchived for %s, got %q (err=%v)", failMethod, status, err)
+			}
+			if !isArchivedSessionError(err) {
+				t.Fatalf("expected wrapped archived RPC error, got %v", err)
+			}
+			adapter.mu.Lock()
+			resumed := adapter.resumedThread[threadUUID]
+			adapter.mu.Unlock()
+			if resumed {
+				t.Fatalf("expected archived thread %s to be cleared from resumedThread", threadUUID)
+			}
+		})
+	}
+}
